@@ -1,4 +1,4 @@
-# VideoCaptioner
+# Jimaku Studio
 
 Windows 桌面字幕工具，支持从音视频转录对白、从画面提取日文硬字幕，也可以直接导入已有字幕。你可以在同一个工程里核对原文、翻译、逐句回听，最后导出单语或双语字幕，或把字幕合成到视频中。
 
@@ -123,7 +123,7 @@ SRT 支持「原文在上」「译文在上」「仅原文」「仅译文」。�
 | `review_drafts/` | 审校草稿 |
 | `translation_state.*.json` 和 `translation_context.*.json` | 翻译进度和项目上下文 |
 
-如果还要回到 VideoCaptioner 编辑双语字幕，移动 SRT 时请把对应的 `.srt.layout.json` 一起放在新目录中。
+如果还要回到 Jimaku Studio 编辑双语字幕，移动 SRT 时请把对应的 `.srt.layout.json` 一起放在新目录中。
 
 ## 常见问题
 

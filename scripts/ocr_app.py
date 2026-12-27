@@ -1,6 +1,7 @@
 """Non-modal GPU OCR job. Loaded only from the transcription page."""
 import json
 from pathlib import Path
+import sys
 
 from PyQt5.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
@@ -65,7 +66,9 @@ class OcrJob(QObject):
         env.insert("HF_HUB_DISABLE_TELEMETRY", "1")
         self.process.setProcessEnvironment(env)
         self.progress.emit(0, "正在初始化 NVDEC")
-        self.process.start(str(ROOT / "runtime/python.exe"), [
+        bundled = ROOT / "runtime/python.exe"
+        interpreter = str(bundled) if bundled.is_file() else sys.executable
+        self.process.start(interpreter, [
             "-B", "-X", "utf8", "-X", "faulthandler", str(ROOT / "scripts/ocr_worker.py"),
             str(self.task.file_path), str(self.model), "manga", self.options.encode()])
 

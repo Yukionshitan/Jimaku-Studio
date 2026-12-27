@@ -2001,8 +2001,15 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
 
     def show_video_player(self):
         """显示视频播放器窗口"""
-        # 创建视频播放器窗口
-        from ..components.MyVideoWidget import MyVideoWidget
+        try:
+            from ..components.MyVideoWidget import MyVideoWidget
+        except (ImportError, OSError, SystemExit):
+            InfoBar.warning(
+                self.tr("视频播放器不可用"),
+                self.tr("请检查 python-vlc 和 64 位 VLC 是否已安装，或使用字幕审校页的试听功能。"),
+                duration=5000, parent=self,
+            )
+            return
 
         self.video_player = MyVideoWidget()
         self.video_player.resize(800, 600)

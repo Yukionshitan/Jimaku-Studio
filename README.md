@@ -24,6 +24,30 @@ Windows 桌面字幕工具，支持从音视频转录对白、从画面提取日
 
 如需指定数据根目录，设置 `JIMAKU_STUDIO_DATA_ROOT`。程序仍支持原有的 `VIDEOCAPTIONER_DATA_ROOT` 和 `VIDEOCAPTIONER_MANGA_OCR_MODEL`。同时设置新旧变量时，优先使用非空的新变量。
 
+### 从源码运行
+
+在 Windows 64 位系统安装 Python 3.11 和 Git，克隆仓库后在仓库根目录打开 PowerShell。以下命令创建独立的桌面环境，已有便携版的用户可以跳过。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -B -X utf8 .\jimaku-studio.int
+```
+
+可先导入一个 SRT 文件，确认能编辑并另存。其他功能按需配置。
+
+| 功能 | 额外依赖 |
+| --- | --- |
+| 音频提取、试听和字幕压制 | 将支持所需编解码器和 libass 的 FFmpeg 放在 `resource/bin/ffmpeg.exe`，编码器需与所选合成模式匹配 |
+| 内置视频预览 | 安装 64 位 VLC 3.x。清单中的 `python-vlc` 只提供 Python 绑定 |
+| 下载和解压引擎 | 将 `aria2c.exe` 和 `7z.exe` 放入 `resource/bin/`。使用 WhisperCpp 时还需配套的 `whisper-cpp.exe`、动态库和模型 |
+| 本地 GPU 语音识别、人声分离和复听 | 按 [GPU 环境脚本](scripts/setup_gpu_runtime.py) 的 `--help` 配置独立的 `runtime-gpu/`，另备对应模型和显卡驱动 |
+| 可选的 Qwen3-ASR CPU 复听 | 在 `AppData/gap-review-runtime/` 中准备支持 Qwen3-ASR 的 `sherpa-onnx` 和 `numpy`，另备 ONNX 模型和分词器 |
+| 硬字幕 OCR | 在独立的 `runtime-ocr/` 中安装 [OCR 依赖](requirements-ocr.txt)，按下文配置 CUDA 和 MangaOCR 权重 |
+
+桌面环境的 [requirements.txt](requirements.txt) 不包含 GPU 工作进程的 PyTorch、CUDA 或模型文件。不要将两份依赖清单混装到同一环境。
+
 ### 第一次制作日中双语字幕
 
 1. **创建任务**。拖入视频，选择识别方式。需要中文译文时，开启翻译，选择「简体中文」并配置翻译服务。只提取原文时保持翻译关闭。
@@ -87,7 +111,7 @@ OCR 只提取文字和时间轴，原视频中的硬字幕仍会保留。再次�
 <details>
 <summary>开发环境与 GPU 依赖</summary>
 
-OCR 由内置 Python 在独立进程运行。优先加载 `runtime-ocr/Lib/site-packages`，该目录不存在时使用现有的 `runtime-gpu/Lib/site-packages`。按 [requirements-ocr.txt](requirements-ocr.txt) 在独立目录准备 OCR 依赖，可避免改动语音识别环境。独立目录需要包含所有依赖，模型权重另行配置。
+OCR 在独立进程运行，优先使用便携版的 `runtime/python.exe`，源码环境没有该文件时使用启动桌面程序的 Python。优先加载 `runtime-ocr/Lib/site-packages`，该目录不存在时使用现有的 `runtime-gpu/Lib/site-packages`。按 [requirements-ocr.txt](requirements-ocr.txt) 在独立目录准备 OCR 依赖，可避免改动语音识别环境。独立目录需要包含所有依赖，模型权重另行配置。
 
 当前测试环境为 Windows、Python 3.11、RTX 5080 Laptop GPU、PyAV 18.1.1 和 PyTorch 2.9.1+cu128。更换环境时需确认 Python ABI 兼容，且 PyAV 支持 CUDA 设备帧和 DLPack。无 NVIDIA GPU 的电脑仍可使用原有语音引擎和字幕编辑功能。
 
@@ -168,3 +192,11 @@ try {
     Remove-Item Env:JIMAKU_STUDIO_TEST_OCR_GPU
 }
 ```
+
+## 许可证与来源
+
+jimaku-studio 基于 [WEIFENG2333/VideoCaptioner](https://github.com/WEIFENG2333/VideoCaptioner) 修改，沿用上游的 GNU 通用公共许可证第 3 版（GPLv3）。完整条款见 [LICENSE](LICENSE)。原项目的版权归原作者和贡献者所有。
+
+本分支在原项目基础上调整了转录、翻译、字幕审校、OCR 和批处理流程，并于 2026 年 12 月 27 日更名为 jimaku-studio。此版本由本仓库独立维护。
+
+第三方组件、外部程序和模型权重各自适用其许可条款。分发或商用前请核对所用版本的授权，包括 [PyQt](https://www.riverbankcomputing.com/software/pyqt/intro) 和 [PyQt-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets#license)。

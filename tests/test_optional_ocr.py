@@ -15,6 +15,29 @@ def cue(start, end, text, score=0.96):
 
 
 class OptionalOcrTests(unittest.TestCase):
+    def test_ocr_job_uses_source_python_only_without_portable_runtime(self):
+        import sys
+        from types import SimpleNamespace
+        from scripts import ocr_app
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(ocr_app, "ROOT", Path(folder)):
+            root = Path(folder)
+            for name in ("config.json", "vocab.txt", "model.safetensors"):
+                (root / name).touch()
+            for package in ("torch", "av", "PIL", "scipy", "numpy", "transformers"):
+                (root / "runtime-ocr/Lib/site-packages" / package).mkdir(parents=True)
+            bundled = root / "runtime/python.exe"
+            job = ocr_app.OcrJob(SimpleNamespace(file_path="test.mp4"), root)
+            with patch.object(job.process, "start") as start:
+                job.start()
+                self.assertEqual(start.call_args.args[0], sys.executable)
+                worker_args = start.call_args.args[1]
+                self.assertIn(str(root / "scripts/ocr_worker.py"), worker_args)
+                bundled.parent.mkdir()
+                bundled.touch()
+                job.start()
+                start.assert_called_with(str(bundled), worker_args)
+
     def test_manga_fade_and_punctuation(self):
         from scripts.ocr_worker import _filter_manga_transitions
         rows = [cue(0, 800, "何…？"), cue(800, 1000, "何・・・？"), cue(1000, 2000, "何…？"),

@@ -1757,13 +1757,11 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 ))
         self._all_items.sort(key=review_sort_key)
 
-    def _merge_repetition_alerts(self) -> List[ReviewQueueItem]:
-        if self._queue_filter in ("all", "high"):
-            items, self._merged_repetition_dismissals = deduplicate_row_alerts(self._all_items, self.model._data)
-        else:
-            items, rep_map = merge_repetition_alerts(self._all_items, self.model._data)
-            self._merged_repetition_dismissals = {k: (v,) for k, v in rep_map.items()}
-        return items
+    def _translation_alerts(self):
+        # Filter before merging so a higher-priority ASR card cannot hide a proposal.
+        return deduplicate_row_alerts(
+            [it for it in self._all_items if it.category == CATEGORY_TRANSLATION], self.model._data
+        )
 
     def _filtered_items(self, display_items: Sequence[ReviewQueueItem]) -> List[ReviewQueueItem]:
         return filter_review_items(
@@ -1784,11 +1782,15 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self.filter_all_btn.setChecked(True)
             self.filter_semantic_btn.setChecked(False)
         dedup_items, dedup_dismissals = deduplicate_row_alerts(self._all_items, self.model._data)
+        translation_items, translation_dismissals = self._translation_alerts()
         raw_items, rep_map = merge_repetition_alerts(self._all_items, self.model._data)
         self._same_cause_repetition_dismissals = dict(rep_map)
         if self._queue_filter in ("all", "high"):
             display_items = dedup_items
             self._merged_repetition_dismissals = dedup_dismissals
+        elif self._queue_filter == "translation":
+            display_items = translation_items
+            self._merged_repetition_dismissals = translation_dismissals
         else:
             display_items = raw_items
             self._merged_repetition_dismissals = {k: (v,) for k, v in rep_map.items()}
@@ -1814,7 +1816,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         )
         self.filter_semantic_btn.setText(self.tr(f"语义疑点 ({semantic_count})"))
         self.filter_semantic_btn.setVisible(has_scan)
-        tr_cnt = sum(1 for it in self._all_items if not it.is_dismissed and it.category == CATEGORY_TRANSLATION)
+        tr_cnt = sum(not it.is_dismissed for it in translation_items)
         miss_cnt = sum(1 for it in raw_active if it.category == CATEGORY_MISSING)
         asr_cnt = sum(1 for it in raw_active if it.category in (CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT))
         low_folded = sum(1 for it in active_items if it.is_low_risk)
@@ -1842,7 +1844,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             _, groups = delivery_groups(self, self._queue_filter)
             items = groups[self._queue_filter]
         else:
-            items = self._filtered_items(self._all_items if self._queue_filter == "translation" else display_items)
+            items = self._filtered_items(display_items)
         for control in (self.high_priority_only_checkbox, self.hide_low_risk_checkbox, self.hide_dismissed_checkbox):
             control.setEnabled(not delivery)
         self._visible_items = items
@@ -1912,7 +1914,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                     restore_row = r
                 key = (item.priority, item.start_ms, item.end_ms, item.title, item.plain_reason,
                        item.source, item.official_text, item.translated_text, item.candidate_a_text,
-                       item.candidate_b_text)
+                       item.candidate_b_text, item.candidate_b_label, item.candidate_b_is_correction)
                 render_keys.append(key)
                 if r < len(previous_keys) and previous_keys[r] == key:
                     continue
@@ -1931,13 +1933,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 title_cell.setToolTip(f"{review_method(item)} · {item.plain_reason}")
                 self.queue_table.setItem(r, 2, title_cell)
 
-                if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
-                    corr_diff = f"{item.official_text} → {item.candidate_b_text}"
-                    preview = f"{item.translated_text}  ｜  校正：{corr_diff}" if item.translated_text else f"校正：{corr_diff}"
-                else:
-                    preview = item.translated_text or item.official_text or item.candidate_a_text or item.candidate_b_text or "（无文本）"
-                    if item.candidate_b_text and item.candidate_b_text != item.official_text:
-                        preview = f"{preview}  ⇄  {item.candidate_b_text}"
+                preview = item.preview_text() or "（无文本）"
                 prev_cell = QTableWidgetItem(preview)
                 prev_cell.setToolTip(preview)
                 self.queue_table.setItem(r, 3, prev_cell)
@@ -2162,9 +2158,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
         preview_lines = []
         for item in items[:6]:
-            snippet = item.translated_text or item.official_text or item.candidate_b_text or ""
-            if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
-                snippet = f"{item.official_text} → {item.candidate_b_text}"
+            snippet = item.preview_text(compact=True)
             if len(snippet) > 48:
                 snippet = snippet[:45] + "…"
             preview_lines.append(f"• [{_fmt_ms_short(item.start_ms)}] {item.title}" + (f"：{snippet}" if snippet else ""))
@@ -2371,11 +2365,16 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             curr_parts.append(f"{item.candidate_a_label or '候选 A'}：{item.candidate_a_text}")
         if item.candidate_b_text and item.candidate_b_text != item.official_text:
             curr_parts.append(f"{item.candidate_b_label or '候选 B'}：{item.candidate_b_text}")
+        # ASR-only filters and dismissed translation cards can hide the proposal
+        # while the row's adopt button is still available.
+        proposal = (row_seg.get("corrected_text") or "").strip() if row_seg else ""
+        if proposal and not item.candidate_b_is_correction:
+            curr_parts.append(f"AI 校正建议原文：{proposal}")
         self.context_curr_label.setText("当前项：" + ("  ｜  ".join(curr_parts) if curr_parts else "（该时段暂无字幕原文）"))
 
         is_gap = item.source == "gap"
         has_row = row_seg is not None
-        has_corr = bool(row_seg and (row_seg.get("corrected_text") or "").strip())
+        has_corr = bool(proposal)
         has_note = bool(row_seg and (row_seg.get("translation_note") or "").strip())
         is_ignored = bool(row_seg and row_seg.get("review_status") == "ignored")
 
@@ -3733,14 +3732,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             prev_prio = cand.category_priorities.get(bucket)
             if prev_prio is None or PRIORITY_ORDER.get(item.priority, 99) < PRIORITY_ORDER.get(prev_prio, 99):
                 cand.category_priorities[bucket] = item.priority
-                if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
-                    corr_diff = f"{item.official_text} → {item.candidate_b_text}"
-                    preview = f"{item.translated_text} ｜ 校正：{corr_diff}" if item.translated_text else f"校正：{corr_diff}"
-                else:
-                    preview = item.translated_text or item.official_text or item.candidate_a_text or item.candidate_b_text or ""
-                    if item.candidate_b_text and item.candidate_b_text != item.official_text:
-                        preview = f"{preview} ⇄ {item.candidate_b_text}"
-                cand.category_details[bucket] = (item.title, preview)
+                cand.category_details[bucket] = (item.title, item.preview_text())
 
         for row_idx in sorted(preselected):
             cand = _ensure_candidate(row_idx)
@@ -3844,14 +3836,14 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
     def adopt_selected_queue_corrections(self) -> int:
         if self.is_processing:
             return 0
+        selected = self._selected_queue_items()
         rows = [
-            r for r in self._editable_rows_from_items(self._selected_queue_items())
+            r for r in self._editable_rows_from_items(selected)
             if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
         ]
         if not rows:
             return 0
-        self.adopt_corrected_rows(rows)
-        return len(rows)
+        return self.adopt_corrected_rows(rows, skip_high_risk=len(selected) > 1)
 
     def reject_selected_queue_corrections(self) -> int:
         if self.is_processing:
@@ -4891,11 +4883,12 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         keys = (dismiss_key, rep_key) if (rep_key and rep_key != dismiss_key) else (dismiss_key,)
         self.review_service.dismiss_review_items(keys)
 
-    def adopt_corrected_rows(self, rows, *, skip_high_risk: bool = False) -> None:
+    def adopt_corrected_rows(self, rows, *, skip_high_risk: bool = False) -> int:
         if self.is_processing:
-            return
+            return 0
         self._commit_subtitle_editor()
         rows_list = list(rows)
+        skip_high_risk = skip_high_risk or len(rows_list) > 1
         skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
         updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
         if updated and skipped:
@@ -4914,6 +4907,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 duration=3500,
                 parent=self,
             )
+
+        return updated
 
     def adopt_all_corrected_rows(self) -> None:
         self.adopt_corrected_rows(range(self.model.rowCount()), skip_high_risk=True)

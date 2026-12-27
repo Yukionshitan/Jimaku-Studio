@@ -279,8 +279,7 @@ class BaseTranslator(ABC):
                     seg.translation_language = self.target_language
 
             # 全轨连续重复 / 符号循环风险复核标记（不跨批漏检，不覆盖已冻结行）
-            if selected_keys is None:
-                apply_sequence_risk_notes(new_segments)
+            apply_sequence_risk_notes(new_segments, selected_keys=selected_keys)
             return ASRData(new_segments)
         except FatalAPIError as e:
             self.stop()
@@ -1777,6 +1776,7 @@ class OpenAITranslator(BaseTranslator):
             self.target_language,
             source_language=self.source_language,
             verified_glossary=l2_verified,
+            glossary_entries=self.glossary_entries,
             do_not_translate_rules=self.do_not_translate_rules,
             cast_pairs=active_cast_pairs,
             auto_verified_cast_positions=auto_verified_cast_positions,
@@ -1817,6 +1817,7 @@ class OpenAITranslator(BaseTranslator):
                     self.target_language,
                     source_language=self.source_language,
                     verified_glossary=l2_verified,
+                    glossary_entries=self.glossary_entries,
                     do_not_translate_rules=self.do_not_translate_rules,
                     cast_pairs=active_cast_pairs,
                     auto_verified_cast_positions=auto_verified_cast_positions,
@@ -1919,6 +1920,7 @@ class OpenAITranslator(BaseTranslator):
                 self.target_language,
                 source_language=self.source_language,
                 verified_glossary=verified,
+                glossary_entries=self.glossary_entries,
                 do_not_translate_rules=self.do_not_translate_rules,
                 cast_pairs=self._active_cast_pairs,
             )

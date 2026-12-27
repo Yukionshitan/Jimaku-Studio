@@ -30,9 +30,11 @@ from app.core.bk_asr.asr_data import (
 from app.core.subtitle_processor.errors import stage_display_name
 from app.core.subtitle_processor.translation_alignment import (
     _JAPANESE,
+    REPEATED_CORRECTION_MSG,
     assess_content_risks,
     is_failed_translation,
     is_high_risk_correction_note,
+    live_proposal_notes,
     make_translation_row,
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
@@ -334,33 +336,48 @@ class SubtitleTableModel(QAbstractTableModel):
             groups = self.review_groups()
         return {"total": self.rowCount(), **{mode: len(rows) for mode, rows in groups.items()}}
 
-    def _is_protected_for_bulk_adopt(self, seg: dict) -> bool:
-        return (
-            seg.get("review_status") in ("frozen", "ignored")
-            or seg.get("edit_origin") == "user_edited"
-            or seg.get("correction_decision") == "rejected"
-            or is_high_risk_correction_note(seg.get("translation_note") or "")
-        )
+    def _bulk_adopt_skips(self, rows) -> set[int]:
+        # Snapshot the whole track before the first adoption changes either neighbour.
+        notes = live_proposal_notes(self._data)
+        skipped = set()
+        for row in rows:
+            key = str(row + 1)
+            seg = self._data.get(key)
+            if seg and seg.get("corrected_text") and (
+                seg.get("review_status") in ("frozen", "ignored")
+                or seg.get("edit_origin") == "user_edited"
+                or seg.get("correction_decision") == "rejected"
+                or is_high_risk_correction_note(notes.get(key, seg.get("translation_note") or ""))
+            ):
+                skipped.add(row)
+        return skipped
 
     def count_bulk_adopt_skipped(self, rows) -> int:
-        skipped = 0
-        for row in sorted(set(rows)):
-            seg = self._data.get(str(row + 1))
-            if seg and seg.get("corrected_text") and self._is_protected_for_bulk_adopt(seg):
-                skipped += 1
-        return skipped
+        return len(self._bulk_adopt_skips(rows))
+
+    @staticmethod
+    def _take_proposal(seg: dict) -> str:
+        # This warning describes a pending pair. Once resolved it must not
+        # reappear from the saved note or erase unrelated review evidence.
+        note = seg.get("translation_note") or ""
+        if REPEATED_CORRECTION_MSG in note:
+            seg["translation_note"] = "\n".join(
+                line for line in note.splitlines() if line != REPEATED_CORRECTION_MSG
+            )
+        return seg.pop("corrected_text")
 
     def adopt_corrected_text(self, rows, *, skip_high_risk: bool = False) -> int:
         changed = []
-        for row in sorted(set(rows)):
+        selected = set(rows)
+        if skip_high_risk:
+            selected.difference_update(self._bulk_adopt_skips(selected))
+        for row in sorted(selected):
             seg = self._data.get(str(row + 1))
             if not seg or not seg.get("corrected_text"):
                 continue
             if seg.get("review_status") in ("frozen", "ignored"):
                 continue
-            if skip_high_risk and self._is_protected_for_bulk_adopt(seg):
-                continue
-            adopted = seg.pop("corrected_text")
+            adopted = self._take_proposal(seg)
             if not seg.get("original_asr_text"):
                 seg["original_asr_text"] = seg["original_subtitle"]
             seg["original_subtitle"] = adopted
@@ -407,7 +424,7 @@ class SubtitleTableModel(QAbstractTableModel):
             seg = self._data.get(str(row + 1))
             if not seg or not seg.get("corrected_text"):
                 continue
-            rejected = seg.pop("corrected_text", None) or ""
+            rejected = self._take_proposal(seg)
             seg["correction_decision"] = "rejected"
             seg["correction_decision_text"] = rejected
             current_src = seg.get("original_subtitle", "")

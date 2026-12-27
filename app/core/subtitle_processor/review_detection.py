@@ -48,7 +48,7 @@ def _plain(text):
 
 
 def _lines(indices):
-    return "、".join(str(i + 1) for i in indices[:6]) + (f" 等 {len(indices)} 行" if len(indices) > 6 else "")
+    return "、".join(str(i + 1) for i in indices[:6]) + (f" 等 {len(indices)}" if len(indices) > 6 else "")
 
 
 def timing_evidence(rows, evidence):

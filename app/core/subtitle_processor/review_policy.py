@@ -265,6 +265,23 @@ class ReviewQueueItem:
     review_context_hash: str | None = None
     text_only_issue: bool = False
     related_rows: tuple[int, ...] = ()
+    candidate_b_is_correction: bool = False
+
+    def preview_text(self, *, compact=False) -> str:
+        alternative = self.candidate_b_text if self.candidate_b_text != self.official_text else ""
+        if alternative and self.candidate_b_is_correction:
+            change = f"{self.official_text} → {alternative}"
+            if compact:
+                return change
+            prefix = f"{self.translated_text}  ｜  " if self.translated_text else ""
+            return f"{prefix}校正：{change}"
+        preview = self.translated_text or self.official_text or self.candidate_a_text
+        if alternative and alternative != preview and not compact:
+            if self.source not in ("translation", "semantic"):
+                return f"{preview}  ⇄  {alternative}" if preview else alternative
+            label = self.candidate_b_label or "候选 B"
+            return (f"{preview}  ｜  " if preview else "") + f"{label}：{alternative}"
+        return preview or self.candidate_b_text
 
     @property
     def acoustic_gap(self) -> bool:
@@ -456,8 +473,16 @@ def deduplicate_row_alerts(
         primary = ordered[0]
         best_priority = min(group, key=lambda it: PRIORITY_ORDER.get(it.priority, 2)).priority
         reasons: List[str] = [primary.plain_reason] if primary.plain_reason else []
-        cand_a_label, cand_a_text = primary.candidate_a_label, primary.candidate_a_text
-        cand_b_label, cand_b_text = primary.candidate_b_label, primary.candidate_b_text
+        seen_reasons = set(reasons)
+        # Priority determines which issue is dismissed. The adopt button always
+        # writes the row's proposal, so it must take precedence over a relisten.
+        candidate = next((it for it in ordered if it.candidate_b_is_correction and it.candidate_b_text),
+                         None)
+        if candidate is None:
+            candidate = next((it for it in ordered if it.candidate_b_text), primary)
+        original = candidate if candidate.candidate_b_is_correction else next(
+            (it for it in ordered if it.candidate_a_text), primary
+        )
         badges = list(primary.meta_badges)
         bucket = extra_dismissals.setdefault(primary.item_id, [])
 
@@ -470,15 +495,21 @@ def deduplicate_row_alerts(
                 for sub_key in extra_dismissals.pop(other.item_id):
                     if sub_key and sub_key not in bucket:
                         bucket.append(sub_key)
-            if other.plain_reason and other.plain_reason not in reasons:
+            if other.plain_reason and other.plain_reason not in seen_reasons:
+                seen_reasons.add(other.plain_reason)
                 reasons.append(f"另含提示：{other.plain_reason}")
-            if not cand_a_text and other.candidate_a_text:
-                cand_a_label, cand_a_text = other.candidate_a_label, other.candidate_a_text
-            if not cand_b_text and other.candidate_b_text:
-                cand_b_label, cand_b_text = other.candidate_b_label, other.candidate_b_text
             for badge in other.meta_badges:
                 if badge not in badges:
                     badges.append(badge)
+
+        if candidate.candidate_b_is_correction:
+            shown = {primary.official_text, original.candidate_a_text, candidate.candidate_b_text}
+            for item in ordered:
+                for label, reading in ((item.candidate_a_label, item.candidate_a_text),
+                                       (item.candidate_b_label, item.candidate_b_text)):
+                    if reading and reading not in shown:
+                        reasons.append(f"{label or '其他候选'}：{reading}")
+                        shown.add(reading)
 
         merged_by_id[primary.item_id] = replace(
             primary,
@@ -486,10 +517,11 @@ def deduplicate_row_alerts(
             text_only_issue=all(it.text_only_issue for it in group),
             related_rows=tuple(sorted({idx for it in group for idx in it.related_rows})),
             plain_reason="\n".join(reasons),
-            candidate_a_label=cand_a_label,
-            candidate_a_text=cand_a_text,
-            candidate_b_label=cand_b_label,
-            candidate_b_text=cand_b_text,
+            candidate_a_label=original.candidate_a_label,
+            candidate_a_text=original.candidate_a_text,
+            candidate_b_label=candidate.candidate_b_label,
+            candidate_b_text=candidate.candidate_b_text,
+            candidate_b_is_correction=candidate.candidate_b_is_correction,
             meta_badges=badges,
         )
 

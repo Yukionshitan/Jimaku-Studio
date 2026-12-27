@@ -251,6 +251,7 @@ class RiskFlag:
             "symbol_repetition_loop",
             "inline_repetition",
             "repeated_translation",
+            "repeated_correction",
         }
 
 
@@ -260,6 +261,8 @@ HIGH_RISK_PHONETIC_MSG = (
 MEDIUM_RISK_PHONETIC_MSG = (
     "校正原文与原 ASR 文本存在读音或语义偏移风险，请点击「试听」确认原声"
 )
+NAME_EXPANSION_MSG = "校正疑似将简称补成全名或替换后续对白（高风险改写），请试听原声确认称呼"
+REPEATED_CORRECTION_MSG = "相邻不同原文被校正成同一句（高风险改写），请逐行试听，确认是否确有重复"
 UNVERIFIED_PHONETIC_MSG = (
     "日语假名读音校验当前不可用，无法验证校正原文与原 ASR 读音一致性，请试听确认原声"
 )
@@ -342,6 +345,14 @@ def is_high_risk_correction_note(note: str) -> bool:
     text = str(note or "")
     if not text.strip():
         return False
+    # Old projects can have two independent medium warnings from R5 and the
+    # whole-track scan. Neither warning on its own proves a bad correction.
+    if MEDIUM_RISK_PHONETIC_MSG in text and any(
+        line.startswith(("连续重复 ", "单句内出现连续重复片段", "疑似识别为无意义符号/长音循环"))
+        or "行译文完全相同" in line
+        for line in text.splitlines()
+    ):
+        return True
     return any(
         marker in text
         for marker in (
@@ -605,11 +616,56 @@ def _is_japanese_language(source_language: str, sources: Sequence[str]) -> bool:
     return any(_JAPANESE.search(s or "") for s in sources)
 
 
+def _name_extensions(entries: Sequence[Any]) -> set[tuple[str, str]]:
+    """Use paired spellings only as evidence of a possible expansion, never as proof."""
+    pairs = set()
+    for entry in entries:
+        if isinstance(entry, (tuple, list)):
+            continue
+        fields = entry if isinstance(entry, dict) else getattr(entry, "__dict__", {})
+        if not fields.get("enabled", True) or fields.get("status") in ("rejected", "disabled"):
+            continue
+        category = f"{fields.get('category', '')} {fields.get('note', '')}"
+        if not re.search("人名|角色|人物|姓名|称呼|person|name", category, re.I):
+            continue
+        aliases = {_plain(s) for s in (fields.get("aliases") or ()) if isinstance(s, str)}
+        for short in aliases:
+            for full in aliases:
+                if len(short) >= 2 and full.startswith(short) and full != short:
+                    pairs.add((short, full[len(short):]))
+    return pairs
+
+
+def _adds_unheard_name(
+    src: str, corr: str, extensions: Iterable[tuple[str, str]] = (),
+) -> bool:
+    """Detect an unsupported given name after a retained surname, including a replaced word."""
+    a, b = _plain(src), _plain(corr)
+    start, end_a, end_b = _diff_bounds(a, b)
+    if start < 2 or end_b == start:
+        return False
+    prefix, added = b[:start], b[start:end_b]
+    known = any(prefix.endswith(short) and added == extra for short, extra in extensions)
+    if not known:
+        # Without a glossary keep this narrow: a new katakana block immediately
+        # after a multi-kanji stem. Retain the script information lost by _plain.
+        surface = re.sub(r"[\W_ー]+", "", unicodedata.normalize("NFKC", corr).casefold())
+        if not (re.fullmatch(r"[㐀-鿿]{2}", prefix[-2:])
+                and re.fullmatch(r"[ァ-ヺ]{3,}", surface[start:end_b])):
+            return False
+    if added in {"さん", "くん", "ちゃん", "さま", "様", "君", "氏"}:
+        return False
+    old = _strip_kana_voicing(japanese_text_reading(a[start:end_a]))
+    new = _strip_kana_voicing(japanese_text_reading(added))
+    return bool(new and (not old or _ratio(old, new) < 0.5))
+
+
 def _classify_proposed_correction_risk(
     src: str,
     corr: str,
     *,
     is_japanese: bool,
+    name_extensions: Iterable[tuple[str, str]] = (),
 ) -> Optional[Tuple[str, str, str]]:
     """Classify proposed correction phonetic/semantic risk into None / medium / high."""
     plain_src = _plain(src)
@@ -638,12 +694,19 @@ def _classify_proposed_correction_risk(
         return None
 
     ra, rb, kakasi_ok = ja_reading_pair if ja_reading_pair is not None else _japanese_reading_pair(src, corr)
+    if (not kakasi_ok or ra != rb) and _adds_unheard_name(src, corr, name_extensions):
+        return ("phonetic_divergence", "high", NAME_EXPANSION_MSG)
     if not kakasi_ok:
         if whole_lit < 0.85:
             return ("phonetic_divergence", "medium", UNVERIFIED_PHONETIC_MSG)
         return None
 
     whole_read = _ratio(ra, rb)
+    # NFKC composes valid voiced kana. Stray voicing marks disappear in
+    # _plain and can otherwise make a rewritten short utterance look safer.
+    if (re.search(r"[\u3099\u309a]", unicodedata.normalize("NFKC", src))
+            and whole_read < 0.75 and whole_lit < 0.75):
+        return ("phonetic_divergence", "high", HIGH_RISK_PHONETIC_MSG)
     sa, sb = _changed_spans(src, corr)
     loc_lit = _ratio(sa, sb) if (sa or sb) else 1.0
     if sa or sb:
@@ -760,6 +823,7 @@ def assess_content_risks(
     *,
     source_language: str = "",
     verified_glossary: Optional[Sequence[Any]] = None,
+    glossary_entries: Optional[Sequence[Any]] = None,
     do_not_translate_rules: Optional[Sequence[Any]] = None,
     cast_pairs: Optional[Sequence[Any]] = None,
     auto_verified_cast_positions: Optional[Iterable[int]] = None,
@@ -782,6 +846,7 @@ def assess_content_risks(
     flags: Dict[int, List[RiskFlag]] = {}
     verified_cast_set = set(auto_verified_cast_positions or ())
     is_japanese_ctx = _is_japanese_language(source_language, sources)
+    name_extensions = _name_extensions(glossary_entries or ()) | _name_extensions(verified_glossary or ())
     dnt_list = list(do_not_translate_rules or ())
 
     # Normalize verified glossary items (accepts legacy (src, tgt) tuples OR GlossaryEntry/dicts)
@@ -843,7 +908,7 @@ def assess_content_risks(
             # Only a high-confidence Role–VA phonetic+association match may bypass generic divergence.
             if pos not in verified_cast_set:
                 phonetic_risk = _classify_proposed_correction_risk(
-                    src, corr, is_japanese=is_japanese_ctx,
+                    src, corr, is_japanese=is_japanese_ctx, name_extensions=name_extensions,
                 )
                 if phonetic_risk is not None:
                     code, severity, message = phonetic_risk
@@ -1012,6 +1077,103 @@ def assess_content_risks(
     return flags
 
 
+class _SequenceCue(NamedTuple):
+    source: str
+    translation: str
+    start: Optional[int]
+    end: Optional[int]
+    status: str
+    proposal: str
+
+
+def _sequence_cue(item: Any) -> _SequenceCue:
+    if isinstance(item, dict):
+        source = item.get("original_subtitle") or item.get("text")
+        translation = item.get("translated_subtitle") or item.get("translated_text")
+        start, end = item.get("start_time"), item.get("end_time")
+        status, decision = item.get("review_status"), item.get("correction_decision")
+        proposal = item.get("corrected_text")
+    else:
+        source = getattr(item, "text", "")
+        translation = getattr(item, "translated_text", "")
+        start, end = getattr(item, "start_time", None), getattr(item, "end_time", None)
+        status = getattr(item, "review_status", "")
+        decision = getattr(item, "correction_decision", "")
+        proposal = getattr(item, "corrected_text", "")
+    if status in ("ignored", "frozen") or decision == "rejected":
+        proposal = ""
+    return _SequenceCue(str(source or "").strip(), str(translation or "").strip(),
+                        start, end, status or "", str(proposal or "").strip())
+
+
+def _asr_wording(text: str) -> str:
+    # Preserve stray voicing marks that _plain would discard.
+    folded = unicodedata.normalize("NFKC", text).casefold().translate(_KANA)
+    return re.sub(r"[^\w\u3099\u309a]|[_ー]", "", folded)
+
+
+def _repeated_corrections(records: Sequence[_SequenceCue], max_gap_ms: int) -> set[int]:
+    """Flag only changed cues in a run of equal outputs from distinct sources."""
+    flagged = set()
+    run = []
+
+    def check_run():
+        if len(run) < 2 or not any(records[i].proposal for i in run):
+            return
+        if len({_asr_wording(records[i].source) for i in run}) < 2:
+            return
+        for i in run:
+            cue = records[i]
+            if not cue.proposal or same_wording(cue.source, cue.proposal):
+                continue
+            if _JAPANESE.search(cue.source + cue.proposal):
+                ra, rb, ok = _japanese_reading_pair(cue.source, cue.proposal)
+                if ok and ra and ra == rb:
+                    continue
+            flagged.add(i)
+
+    previous = ""
+    for i, cue in enumerate(records):
+        if cue.status == "ignored":
+            continue
+        target = _plain(cue.proposal or cue.source)
+        if run:
+            end = records[run[-1]].end
+            gap = cue.start - end if cue.start is not None and end is not None else 0
+            if not target or target != previous or not -300 <= gap <= max_gap_ms:
+                check_run()
+                run.clear()
+        if target:
+            run.append(i)
+        previous = target
+    check_run()
+    return flagged
+
+
+def live_proposal_notes(model_data: Dict[str, dict]) -> Dict[str, str]:
+    """Re-evaluate pending proposals after edits or loading an older draft, without mutating it."""
+    if not any(row.get("corrected_text") for row in model_data.values()):
+        return {}
+    # Saved mappings can have lexicographic key order ("1", "10", "2").
+    keys = sorted((key for key in model_data if key.isdigit()), key=int)
+    records = [_sequence_cue(model_data[key]) for key in keys]
+    repeated = _repeated_corrections(records, max_gap_ms=6000)
+    notes = {}
+    for i, key in enumerate(keys):
+        cue = records[i]
+        if not cue.proposal:
+            continue
+        # A neighbouring proposal can be rejected, edited or deleted independently.
+        lines = [line for line in (model_data[key].get("translation_note") or "").splitlines()
+                 if line.strip() and line != REPEATED_CORRECTION_MSG]
+        if i in repeated:
+            lines.append(REPEATED_CORRECTION_MSG)
+        if NAME_EXPANSION_MSG not in lines and _adds_unheard_name(cue.source, cue.proposal):
+            lines.append(NAME_EXPANSION_MSG)
+        notes[key] = "\n".join(lines)
+    return notes
+
+
 def assess_sequence_risks(
     segments: Sequence[Any],
     *,
@@ -1029,28 +1191,19 @@ def assess_sequence_risks(
         if all(existing.code != flag.code for existing in bucket):
             bucket.append(flag)
 
-    def _extract(item: Any) -> Tuple[str, str, Optional[int], Optional[int], bool, bool]:
-        if isinstance(item, dict):
-            src = str(item.get("original_subtitle") or item.get("text") or "").strip()
-            tr = str(item.get("translated_subtitle") or item.get("translated_text") or "").strip()
-            start = item.get("start_time")
-            end = item.get("end_time")
-            status = str(item.get("review_status") or "")
-            return src, tr, start, end, status == "ignored", status == "frozen"
-        src = str(getattr(item, "text", "") or "").strip()
-        tr = str(getattr(item, "translated_text", "") or "").strip()
-        start = getattr(item, "start_time", None)
-        end = getattr(item, "end_time", None)
-        status = str(getattr(item, "review_status", "") or "")
-        return src, tr, start, end, status == "ignored", status == "frozen"
+    records = [_sequence_cue(seg) for seg in (segments or ())]
+    active_indices = [i for i, rec in enumerate(records) if rec.status != "ignored"]
 
-    records = [_extract(seg) for seg in (segments or ())]
-    active_indices = [i for i, rec in enumerate(records) if not rec[4]]
+    for idx in _repeated_corrections(records, max_gap_ms):
+        _add(idx, RiskFlag(
+            code="repeated_correction", tier="L2", column="corrected_text",
+            severity="high", message=REPEATED_CORRECTION_MSG,
+        ))
 
     # 1. Single-cue symbol/wave-dash loops & inline phrase loops
     for idx in active_indices:
-        src, _tr, _st, _en, _ign, frozen = records[idx]
-        if frozen or not src:
+        src = records[idx].source
+        if records[idx].status == "frozen" or not src:
             continue
         if len(src) >= 4 and _SYMBOL_LOOP_RE.fullmatch(src) and len(_ELONGATION_CHAR_RE.findall(src)) >= 3:
             _add(
@@ -1075,8 +1228,8 @@ def assess_sequence_risks(
             )
 
     def _gap_ok(prev_idx: int, curr_idx: int) -> bool:
-        prev_end = records[prev_idx][3]
-        curr_start = records[curr_idx][2]
+        prev_end = records[prev_idx].end
+        curr_start = records[curr_idx].start
         if prev_end is None or curr_start is None:
             return True
         return (curr_start - prev_end) <= max_gap_ms
@@ -1097,7 +1250,7 @@ def assess_sequence_risks(
         if len(src_run) >= min_run:
             msg = f"连续重复 {len(src_run)} 次，疑似语音识别幻觉/循环，建议试听原声或点击「重听」重新识别"
             for r_idx in src_run:
-                if not records[r_idx][5]:
+                if records[r_idx].status != "frozen":
                     _add(
                         r_idx,
                         RiskFlag(
@@ -1109,7 +1262,7 @@ def assess_sequence_risks(
                     )
 
     for idx in active_indices:
-        norm = _plain(records[idx][0])
+        norm = _plain(records[idx].source)
         if not norm:
             _flush_src_run()
             src_run = []
@@ -1140,7 +1293,7 @@ def assess_sequence_risks(
             return
         msg = f"连续 {len(tr_run)} 行译文完全相同，疑似识别重复或翻译异常，请试听原声或点击「重听」复核"
         for r_idx in tr_run:
-            if records[r_idx][5]:
+            if records[r_idx].status == "frozen":
                 continue
             existing_codes = {f.code for f in flags.get(r_idx, ())}
             if "consecutive_repetition" in existing_codes or "symbol_repetition_loop" in existing_codes:
@@ -1156,7 +1309,7 @@ def assess_sequence_risks(
             )
 
     for idx in active_indices:
-        norm_tr = _plain(records[idx][1])
+        norm_tr = _plain(records[idx].translation)
         if len(norm_tr) < 3:
             _flush_tr_run()
             tr_run = []
@@ -1177,11 +1330,23 @@ def apply_sequence_risk_notes(
     segments: Sequence[Any],
     *,
     max_gap_ms: int = 6000,
+    selected_keys: Optional[set[str]] = None,
 ) -> int:
     """Attach whole-track sequence repetition/loop review notes onto ASRDataSeg objects."""
+    if selected_keys is not None and not any(
+        str(i) in selected_keys and getattr(seg, "corrected_text", "")
+        for i, seg in enumerate(segments, 1)
+    ):
+        return 0
     seq_flags = assess_sequence_risks(segments, max_gap_ms=max_gap_ms)
     flagged_count = 0
     for idx, risk_list in seq_flags.items():
+        if selected_keys is not None:
+            # A partial retry may read neighbours but must not update them or
+            # resurrect previously cleared source-only notes.
+            if str(idx + 1) not in selected_keys:
+                continue
+            risk_list = [flag for flag in risk_list if flag.code == "repeated_correction"]
         seg = segments[idx]
         if getattr(seg, "review_status", "") in ("ignored", "frozen"):
             continue

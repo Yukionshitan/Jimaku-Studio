@@ -36,7 +36,7 @@ from app.core.subtitle_processor.review_policy import (
     _same_subtitle_text,
     review_sort_key, OVERLONG_ALIGNMENT_MS,
 )
-from app.core.subtitle_processor.translation_alignment import is_failed_translation
+from app.core.subtitle_processor.translation_alignment import is_failed_translation, live_proposal_notes
 
 # Overlong single cues (>= 7s) are noticeable even without understanding Japanese.
 LONG_REVIEW_GAP_MS = 30_000
@@ -558,6 +558,7 @@ def build_review_queue(
     ignored_intervals: List[Tuple[int, int]] = []
     rep_noted_rows: set[int] = set()
     accepted_gap_ids = set()
+    proposal_notes = live_proposal_notes(model_data or {})
     # An ignored row is not proof that translation has begun.
     has_translations = any(
         seg.get("review_status") != "ignored" and (seg.get("translated_subtitle") or "").strip()
@@ -595,7 +596,7 @@ def build_review_queue(
             continue
         trans = (seg.get("translated_subtitle") or "").strip()
         corr = (seg.get("corrected_text") or "").strip()
-        note = (seg.get("translation_note") or "").strip()
+        note = proposal_notes.get(key, seg.get("translation_note") or "").strip()
         if note and _REPETITION_NOTE_HINT_RE.search(note):
             rep_noted_rows.add(row_idx)
         row_err = errors_map.get(key)
@@ -659,6 +660,7 @@ def build_review_queue(
                     candidate_a_text=orig if corr else "",
                     candidate_b_label=cand_b_label,
                     candidate_b_text=corr,
+                    candidate_b_is_correction=bool(corr),
                     is_dismissed=iid in dismissed,
                     meta_badges=(["语气词重复"] if low_value_rep else (["需复核"] + (["有校正原文"] if corr else []))),
                 )
@@ -688,6 +690,7 @@ def build_review_queue(
                     candidate_a_text=orig,
                     candidate_b_label="AI 校正建议原文",
                     candidate_b_text=corr,
+                    candidate_b_is_correction=True,
                     is_dismissed=iid in dismissed,
                     meta_badges=["校正建议"],
                 )
@@ -1077,7 +1080,10 @@ def build_review_queue(
         ))
     audio_hash = getattr(shadow_report, "audio_hash", "")
     for item in items:
-        row = (model_data or {}).get(str(item.row_index + 1), {})
+        key = str(item.row_index + 1)
+        row = (model_data or {}).get(key, {})
+        if item.source == "translation" and key in proposal_notes:
+            row = dict(row, translation_note=proposal_notes[key])
         item.dismissal_key = _review_dismissal_key(item, row, error_revision, audio_hash)
         item.is_dismissed |= item.dismissal_key in dismissed
 

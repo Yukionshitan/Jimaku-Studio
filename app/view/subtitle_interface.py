@@ -2301,6 +2301,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             return
         self._commit_subtitle_editor()
         rows_list = list(rows)
+        skip_high_risk = skip_high_risk or len(rows_list) > 1
         skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
         updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
         if updated and skipped:

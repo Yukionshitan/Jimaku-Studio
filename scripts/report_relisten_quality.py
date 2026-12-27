@@ -141,7 +141,7 @@ def main():
         parser.error("未找到有状态文件的项目")
     success = True
     with TemporaryDirectory(prefix="relisten-report-") as profile:
-        os.environ["VIDEOCAPTIONER_DATA_ROOT"] = profile
+        os.environ["JIMAKU_STUDIO_DATA_ROOT"] = profile
         try:
             for path in states:
                 try:

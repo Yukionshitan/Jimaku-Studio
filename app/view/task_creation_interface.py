@@ -58,7 +58,7 @@ from app.components.page_style import (
     mono_font,
     rgba_css,
 )
-from app.config import APPDATA_PATH, ASSETS_PATH, VERSION
+from app.config import APP_NAME, APPDATA_PATH, ASSETS_PATH, VERSION
 from app.core.entities import (
     LLMServiceEnum,
     SupportedAudioFormats,
@@ -703,7 +703,7 @@ class TaskCreationInterface(QWidget):
         setFont(self.log_button, 12)
 
         self.info_label = CaptionLabel(
-            f"VideoCaptioner {VERSION}", bottom_container
+            f"{APP_NAME} {VERSION}", bottom_container
         )
         self.info_label.setAlignment(Qt.AlignCenter)
 

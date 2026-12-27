@@ -1,7 +1,7 @@
 """Bootstrap a portable, relocatable GPU worker Python runtime inside the app folder.
 
 Everything (standalone Python, PyTorch cu128, Qwen3-ASR, audio-separator, caches,
-and temp build files) stays inside the VideoCaptioner directory with zero writes
+and temp build files) stays inside the jimaku-studio directory with zero writes
 to C:\\Users\\... or system site-packages.
 """
 
@@ -51,7 +51,7 @@ NATIVE_CHECK_PACKAGES = [
     ("ctranslate2", "4.9.1"),
 ]
 
-USER_AGENT = "VideoCaptioner-GPU-Setup/1.0"
+USER_AGENT = "jimaku-studio-GPU-Setup/1.0"
 
 
 def _http_json(url: str, timeout: int = 30) -> dict:

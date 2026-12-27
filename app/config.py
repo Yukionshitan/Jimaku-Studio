@@ -2,15 +2,18 @@ import logging
 import os
 from pathlib import Path
 
+from app import APP_NAME as APP_NAME
+
 VERSION = "v1.3.4-local.1"
 YEAR = 2025
-APP_NAME = "VideoCaptioner"
 
 # 路径
 ROOT_PATH = Path(__file__).parent
 
 RESOURCE_PATH = ROOT_PATH.parent / "resource"
-_DATA_ROOT = Path(os.environ.get("VIDEOCAPTIONER_DATA_ROOT") or ROOT_PATH.parent)
+_DATA_ROOT = Path(
+    os.environ.get("JIMAKU_STUDIO_DATA_ROOT") or os.environ.get("VIDEOCAPTIONER_DATA_ROOT") or ROOT_PATH.parent
+)
 APPDATA_PATH = _DATA_ROOT / "AppData"
 WORK_PATH = _DATA_ROOT / "work-dir"
 

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from urllib3.exceptions import InsecureRequestWarning
 
+from app import APP_NAME, LEGACY_APP_NAME
 from ...config import LOG_LEVEL, LOG_PATH
 
 _HANDLER_LOCK = threading.Lock()
@@ -97,7 +98,7 @@ def setup_logger(
     - log_file: 日志文件路径
     """
 
-    logger = logging.getLogger(name)
+    logger = logging.getLogger(APP_NAME if name == LEGACY_APP_NAME else name)
     logger.setLevel(level)
 
     if not logger.handlers:

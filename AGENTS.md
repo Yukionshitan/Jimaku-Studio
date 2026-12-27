@@ -1,4 +1,4 @@
-# AGENTS.md — VideoCaptioner Engineering Guide
+# AGENTS.md — jimaku-studio Engineering Guide
 
 Project-specific rules, runtime conventions, and architectural invariants learned from auditing and maintaining this repository.
 

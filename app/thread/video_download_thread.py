@@ -16,6 +16,7 @@ from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("video_download_thread")
+_DOWNLOAD_PREFIX = "JIMAKU_STUDIO_DOWNLOAD "
 
 
 class VideoDownloadThread(CancellableThread):
@@ -58,7 +59,7 @@ class VideoDownloadThread(CancellableThread):
             with process.stdout:
                 for line in process.stdout:
                     check_cancelled()
-                    if not line.startswith("VIDEOCAPTIONER_DOWNLOAD "):
+                    if not line.startswith(_DOWNLOAD_PREFIX):
                         messages.append(line.strip())
                         continue
                     event, payload = json.loads(line.partition(" ")[2])
@@ -265,7 +266,7 @@ class VideoDownloadThread(CancellableThread):
 
 def download_worker():
     def send(event, payload):
-        print("VIDEOCAPTIONER_DOWNLOAD " + json.dumps([event, payload], ensure_ascii=False), flush=True)
+        print(_DOWNLOAD_PREFIX + json.dumps([event, payload], ensure_ascii=False), flush=True)
 
     request = json.load(sys.stdin)
     downloader = VideoDownloadThread(request["url"], request["work_dir"])

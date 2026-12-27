@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-@unittest.skipUnless(os.environ.get("VIDEOCAPTIONER_TEST_OCR_GPU") == "1",
+@unittest.skipUnless((os.environ.get("JIMAKU_STUDIO_TEST_OCR_GPU") or os.environ.get("VIDEOCAPTIONER_TEST_OCR_GPU")) == "1",
                      "requires NVIDIA NVENC, NVDEC, CUDA and local MangaOCR weights")
 class GpuVideoTests(unittest.TestCase):
     def test_video_matrix(self):

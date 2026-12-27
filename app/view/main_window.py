@@ -14,12 +14,12 @@ from qfluentwidgets import (
 )
 
 from app.common.config import cfg
-from app.config import APPDATA_PATH, ASSETS_PATH, CACHE_PATH, LOG_PATH
+from app.config import APP_NAME, APPDATA_PATH, ASSETS_PATH, CACHE_PATH, LOG_PATH
 from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_root
 from app.core.subtitle_media import prune_stale_links
 from app.core.storage.constants import CACHE_CONFIG
 from app.core.utils.cancellation import terminate_tracked_processes
-from app.qt_runtime import enable_gui_fault_log
+from app.qt_runtime import configure_application, enable_gui_fault_log
 from app.thread.cancellable_thread import CancellableThread
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.glossary_interface import GlossaryInterface
@@ -35,6 +35,7 @@ class MainWindow(FluentWindow):
 
     def __init__(self):
         enable_gui_fault_log()
+        configure_application(QApplication.instance(), cfg.get(cfg.language).value)
         super().__init__()
         self._close_on_ready = False
         self.initWindow()
@@ -201,9 +202,9 @@ class MainWindow(FluentWindow):
 
     def switchTo(self, interface):
         if interface.windowTitle():
-            self.setWindowTitle(interface.windowTitle())
+            self.setWindowTitle(f"{interface.windowTitle()} - {APP_NAME}")
         else:
-            self.setWindowTitle("VideoCaptioner")
+            self.setWindowTitle(APP_NAME)
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
 
     def open_glossary_page(self):
@@ -323,7 +324,7 @@ class MainWindow(FluentWindow):
         self.resize(1050, 800)
         self.setMinimumWidth(700)
         self.setWindowIcon(QIcon(str(LOGO_PATH)))
-        self.setWindowTitle("VideoCaptioner")
+        self.setWindowTitle(APP_NAME)
 
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))
 

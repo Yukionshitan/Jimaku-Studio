@@ -16,7 +16,7 @@ import wave
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
-from app.config import CACHE_PATH
+from app.config import APP_NAME, CACHE_PATH
 from app.core.bk_asr.row_retranscriber import MultiPassRowResult, _extract_row_clip, _finish_row_clip, _row_clip_bounds
 from app.core.subtitle_processor.agent_review.models import (
     AGENT_AUDIO_PADDING_MS,
@@ -366,7 +366,7 @@ def _build_prompt_markdown(
         if audio_clip_count > 0
         else "本包未附带音频切片，请严格依据 `manifest.json` 中的前后中文语境、多路 ASR 候选、时长与幻觉特征做出保守裁决；无法确定的条目请标为 `needs_human` 或低把握。"
     )
-    return f"""# VideoCaptioner 字幕 Agent 裁判任务说明
+    return f"""# {APP_NAME} 字幕 Agent 裁判任务说明
 
 你正在协助一位**不懂外语（例如不懂日语）**的用户核查字幕。本目录包含待裁判的 **{item_count}** 条疑难/异常字幕项。
 
@@ -395,7 +395,7 @@ def _build_prompt_markdown(
    {{"kind":"linked","item_id":"对应单行的实际 item_id"}}，不要根据重叠猜测。其他不确定情形不附 suggestion。
 
 ## 3. 置信度分级规则（重要！）
-VideoCaptioner 将根据你标注的 `confidence` 决定是否自动落表：
+{APP_NAME} 将根据你标注的 `confidence` 决定是否自动落表：
 - **`high`（高把握）**：**系统会自动写入正式字幕表**（用户支持一键撤销）。只有在证据充分（例如听清切片中的对白、明显幻觉/套话、或前后语境+多模型候选高度吻合）时才标 `high`。
 - **`medium` / `low`（中/低把握）**：**绝不自动改写正式字幕**，系统会把你的建议展示在右侧核查栏，由用户一键采纳或忽略。拿不准时宁可标 `medium` / `low` 或 `needs_human`，**严禁脑补或编造不存在的台词**。
 

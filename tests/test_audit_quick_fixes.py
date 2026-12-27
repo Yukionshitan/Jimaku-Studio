@@ -222,7 +222,7 @@ class TestQuickFixesCon(unittest.TestCase):
                 cm2.db_manager.close()
 
     def test_tst14_localappdata_and_appdata_are_isolated(self):
-        data_root = Path(os.environ["VIDEOCAPTIONER_DATA_ROOT"]).resolve()
+        data_root = Path(os.environ["JIMAKU_STUDIO_DATA_ROOT"]).resolve()
         local_app = Path(os.environ["LOCALAPPDATA"]).resolve()
         roaming_app = Path(os.environ["APPDATA"]).resolve()
         self.assertTrue(str(local_app).startswith(str(data_root)))

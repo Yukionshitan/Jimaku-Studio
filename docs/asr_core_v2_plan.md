@@ -1,4 +1,4 @@
-# VideoCaptioner ASR Core v2 与长期知识引擎优化规划
+# jimaku-studio ASR Core v2 与长期知识引擎优化规划
 
 > 版本：`v2.0-locked-constraints`
 > 日期：2026-11-25

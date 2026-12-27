@@ -54,7 +54,7 @@ def main():
         raise RuntimeError("Matrix results do not exist yet")
     candidate = performance_candidate(summary)
     lines = [
-        "# VideoCaptioner v1.3.4-local.1 开发与验收记录", "",
+        "# jimaku-studio v1.3.4-local.1 开发与验收记录", "",
         "本报告汇总 XXL 引擎升级时采集的本地基准。解码模式来自对应测量记录，当前转录设置见 README。", "",
         "## 安装、备份与使用", "",
         "用户已要求结束自动长时间测试；已完成的数据保留，后续新影片测试由用户手动启动。", "",

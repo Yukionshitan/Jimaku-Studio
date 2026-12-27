@@ -1,11 +1,11 @@
 ---
 name: review-sub
-description: Adjudicate a VideoCaptioner `agent_review_pack` directory (`PROMPT.md`, `manifest.json`, and `clips/*.wav`) by listening to audio clips natively when available and writing `decisions.json` with high-precision actions.
+description: Adjudicate a jimaku-studio `agent_review_pack` directory (`PROMPT.md`, `manifest.json`, and `clips/*.wav`) by listening to audio clips natively when available and writing `decisions.json` with high-precision actions.
 ---
 
-# VideoCaptioner Subtitle Adjudication Skill (`review-sub`)
+# jimaku-studio Subtitle Adjudication Skill (`review-sub`)
 
-Use this skill when the user supplies an exported VideoCaptioner review batch or asks for subtitle decisions. Work inside the exact batch directory given in the copied instruction.
+Use this skill when the user supplies an exported jimaku-studio review batch or asks for subtitle decisions. Work inside the exact batch directory given in the copied instruction.
 
 ## Procedure
 
@@ -23,7 +23,7 @@ Use this skill when the user supplies an exported VideoCaptioner review batch or
      - `insert_gap`: for `source == "gap"` with confirmed real dialogue; provide both `new_original` and `new_translation`.
      - `needs_human`: genuinely ambiguous even after listening.
    - Calibration for `confidence`:
-     - Set `high` **only** when clearly supported by the audio and/or unmistakable hallucination/context evidence (VideoCaptioner auto-applies `high` items with 1-click undo).
+     - Set `high` **only** when clearly supported by the audio and/or unmistakable hallucination/context evidence (jimaku-studio auto-applies `high` items with 1-click undo).
      - Set `medium` or `low` whenever uncertain — never invent dialogue.
 4. Write valid UTF-8 JSON to `<pack_dir>/decisions.json` using the schema in this batch. Copy `schema_version` and `batch_id` exactly from its manifest, identify the backend in `agent_name`, and set `audio_listened` to true only if you heard every required clip.
-5. Summarize high-confidence decisions and deferred items. Remind the user to click **「更多工具 → 导入并应用裁决」** in VideoCaptioner.
+5. Summarize high-confidence decisions and deferred items. Remind the user to click **「更多工具 → 导入并应用裁决」** in jimaku-studio.

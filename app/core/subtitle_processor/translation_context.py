@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from app.config import APPDATA_PATH, CACHE_PATH, WORK_PATH
+from app.config import APP_NAME, APPDATA_PATH, CACHE_PATH, WORK_PATH
 from app.core.subtitle_processor.cast_validator import CastPair, parse_cast_pairs_from_text
 from app.core.subtitle_processor.term_rules import (
     find_dnt_spans,
@@ -605,7 +605,7 @@ class ProjectTranslationContext:
             self.target_language if target_language is None else target_language
         )
         return {
-            "format": "videocaptioner_term_rules_v1",
+            "format": f"{APP_NAME}_term_rules_v1",
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "project_label": self.project_label,
             "target_language": lang_key,

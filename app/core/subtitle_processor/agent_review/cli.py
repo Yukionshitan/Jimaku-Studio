@@ -90,7 +90,7 @@ def _run_cli_process(argv: Sequence[str], *, run_process_fn: Callable = run_proc
     for idx, arg in enumerate(argv):
         if any(char in arg for char in ('"', "\r", "\n")):
             raise ValueError("Windows 批处理命令的单个参数不能包含引号或换行，请改用可执行文件。")
-        name = f"VIDEOCAPTIONER_CLI_ARG_{idx}"
+        name = f"JIMAKU_STUDIO_CLI_ARG_{idx}"
         env[name] = arg
         arg_refs.append(f'"%{name}%"')
     command = " ".join(arg_refs)

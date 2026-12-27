@@ -5,6 +5,8 @@ import os
 from hashlib import sha256
 from time import monotonic, sleep
 
+from app import APP_NAME, LEGACY_APP_NAME
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes
@@ -34,12 +36,30 @@ if os.name == "nt":
 
 
 def _canonical_path(path: str) -> str:
-    return os.path.normcase(os.path.realpath(path))
+    path = os.path.normcase(os.path.realpath(path))
+    # Old shortcuts and the new launcher must share both the mutex and window lookup.
+    if os.path.basename(path) == os.path.normcase(f"{APP_NAME}.exe"):
+        return os.path.join(os.path.dirname(path), os.path.normcase(f"{LEGACY_APP_NAME}.exe"))
+    return path
+
+
+def _matches_launcher(executable: str, process_path: str, title: str) -> bool:
+    actual = _canonical_path(process_path)
+    if actual == executable:
+        return True
+    # Python is also used by workers. Only activate a studio window running
+    # from the bundled interpreter in this particular installation.
+    return (
+        os.path.basename(actual) in ("python.exe", "pythonw.exe")
+        and os.path.dirname(actual) == os.path.join(os.path.dirname(executable), "runtime")
+        and (title == APP_NAME or title.endswith(f" - {APP_NAME}"))
+    )
 
 
 def _find_running_window(executable: str) -> int | None:
     match = None
-    checked_pids = {os.getpid()}
+    own_pid = os.getpid()
+    process_paths = {}
 
     def visit(window, _):
         nonlocal match
@@ -49,13 +69,14 @@ def _find_running_window(executable: str) -> int | None:
             if (
                 not win32gui.IsWindowVisible(window)
                 or win32gui.GetWindow(window, win32con.GW_OWNER)
-                or not win32gui.GetWindowText(window)
+                or not (title := win32gui.GetWindowText(window))
             ):
                 return True
             pid = wintypes.DWORD()
-            if _get_window_pid(window, ctypes.byref(pid)) and pid.value not in checked_pids:
-                checked_pids.add(pid.value)
-                if _canonical_path(psutil.Process(pid.value).exe()) == executable:
+            if _get_window_pid(window, ctypes.byref(pid)) and pid.value != own_pid:
+                if pid.value not in process_paths:
+                    process_paths[pid.value] = psutil.Process(pid.value).exe()
+                if _matches_launcher(executable, process_paths[pid.value], title):
                     match = window
         except (win32gui.error, psutil.Error, OSError):
             # A window can disappear during enumeration or belong to another account.
@@ -96,7 +117,7 @@ def claim_launch(executable: str) -> bool:
     executable = _canonical_path(executable)
     install_id = sha256(os.fsencode(executable)).hexdigest()[:32]
     ctypes.set_last_error(0)
-    handle = _create_mutex(None, False, f"Local\\VideoCaptioner-{install_id}")
+    handle = _create_mutex(None, False, f"Local\\{LEGACY_APP_NAME}-{install_id}")
     error = ctypes.get_last_error()
     if handle and error != winerror.ERROR_ALREADY_EXISTS:
         # A copy launched before this guard was added can still have a window.

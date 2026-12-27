@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 
-_profile = tempfile.TemporaryDirectory(prefix="videocaptioner-tests-", ignore_cleanup_errors=True)
+_profile = tempfile.TemporaryDirectory(prefix="jimaku-studio-tests-", ignore_cleanup_errors=True)
+os.environ["JIMAKU_STUDIO_DATA_ROOT"] = _profile.name
 os.environ["VIDEOCAPTIONER_DATA_ROOT"] = _profile.name
 _local_appdata = Path(_profile.name) / "localappdata"
 _roaming_appdata = Path(_profile.name) / "appdata"

@@ -372,7 +372,7 @@ def compare_reports(args) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VideoCaptioner translation core benchmark & A/B harness")
+    parser = argparse.ArgumentParser(description="jimaku-studio translation core benchmark & A/B harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     run_p = sub.add_parser("run", help="Run a single translation evaluation pass")

@@ -1,4 +1,4 @@
-# VideoCaptioner 代码、运行与界面检查记录
+# jimaku-studio 代码、运行与界面检查记录
 
 后续状态：下列问题已在用户授权后修复，见 [修复与验证记录](D:/VideoCaptioner/docs/bugfix-2026-11-12.md)。本文保留修复前的观察结果和证据。
 

@@ -90,9 +90,11 @@ class UpdateAndLauncherSafetyTests(_CfgBackupCase):
         self.assertFalse(hasattr(app_config, "AUTHOR"))
 
     def test_con07_launcher_has_no_cwd_pyd_cleanup_loop(self):
-        launcher = (ROOT / "_pystand_static.int").read_text(encoding="utf-8")
-        self.assertNotIn('endswith(".pyd")', launcher)
-        self.assertNotIn("os.remove", launcher)
+        for name in ("_pystand_static.int", "jimaku-studio.int"):
+            with self.subTest(launcher=name):
+                launcher = (ROOT / name).read_text(encoding="utf-8")
+                self.assertNotIn('endswith(".pyd")', launcher)
+                self.assertNotIn("os.remove", launcher)
 
 
 class TranscriptionOverwriteProtectionTests(_CfgBackupCase):

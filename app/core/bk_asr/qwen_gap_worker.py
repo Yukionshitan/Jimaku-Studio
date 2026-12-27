@@ -21,7 +21,7 @@ def result_with_readings(index, text, language, whisper, converter):
 
 
 def decode(model, manifest, output):
-    data_root = os.environ.get("VIDEOCAPTIONER_DATA_ROOT")
+    data_root = os.environ.get("JIMAKU_STUDIO_DATA_ROOT") or os.environ.get("VIDEOCAPTIONER_DATA_ROOT")
     default_deps = Path(__file__).resolve().parents[3] / "AppData" / "gap-review-runtime"
     dependencies = (
         Path(data_root) / "AppData" / "gap-review-runtime"

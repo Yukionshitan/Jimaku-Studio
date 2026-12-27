@@ -9,7 +9,8 @@ def package_path(root):
 
 
 def model_path(root, models):
-    override = os.environ.get("VIDEOCAPTIONER_MANGA_OCR_MODEL")
+    override = (os.environ.get("JIMAKU_STUDIO_MANGA_OCR_MODEL")
+                or os.environ.get("VIDEOCAPTIONER_MANGA_OCR_MODEL"))
     local = models / "manga_ocr"
     if override or local.is_dir():
         return Path(override or local)

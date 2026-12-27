@@ -550,7 +550,7 @@ def render_report(
     lines.extend([
         "## 三、人工真实语音起止点参考覆盖情况与真实声学对齐误差",
         "",
-        f"- **已导出待标注异常词清单**：[human_reference_manifest.json](file:///D:/VideoCaptioner/benchmarks/phase3c1-acoustic-refiner/human_reference_manifest.json)（共 **{len(manifest_rows)}** 条拉长/冲突异常词，人工逐词起止点已确认数 = **{verified_cnt} / {len(manifest_rows)}**）。",
+        f"- **已导出待标注异常词清单**：[human_reference_manifest.json](human_reference_manifest.json)（共 **{len(manifest_rows)}** 条拉长/冲突异常词，人工逐词起止点已确认数 = **{verified_cnt} / {len(manifest_rows)}**）。",
         "- **真实素材逐词声学指标状态**：",
         "  - `Onset MAE`：**未计算**",
         "  - `Offset MAE`：**未计算**",

@@ -7,6 +7,7 @@ import re
 import stat
 import time
 
+from app import APP_NAME, LEGACY_APP_NAME
 from app.core.storage.constants import CACHE_CONFIG
 
 
@@ -50,9 +51,18 @@ def _prune_groups(groups, *, cutoff, max_bytes, max_groups=float("inf"), finishe
                 continue
 
 
-def managed_agent_root():
+def managed_agent_roots():
+    """Search both stores on upgrades. Use the first one for new batches and cleanup."""
     local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
-    return local_data / "VideoCaptioner" / "agent_review"
+    current = local_data / APP_NAME / "agent_review"
+    legacy = local_data / LEGACY_APP_NAME / "agent_review"
+    if not legacy.is_dir():
+        return (current,)
+    return (current, legacy) if current.is_dir() else (legacy,)
+
+
+def managed_agent_root():
+    return managed_agent_roots()[0]
 
 
 def _entries(directory, pattern, *, folders=False):

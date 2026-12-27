@@ -90,7 +90,7 @@ class OptionalOcrTests(unittest.TestCase):
     def test_external_model_override_and_portable_default(self):
         import os
         from scripts import ocr_app
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, VIDEOCAPTIONER_MANGA_OCR_MODEL=""):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, JIMAKU_STUDIO_MANGA_OCR_MODEL="", VIDEOCAPTIONER_MANGA_OCR_MODEL=""):
             base = Path(folder)
             with patch.object(ocr_app, "ROOT", base), patch.object(ocr_app, "MODEL_PATH", base / "models"):
                 portable = base / "models" / "manga_ocr"
@@ -101,6 +101,8 @@ class OptionalOcrTests(unittest.TestCase):
                 self.assertEqual(ocr_app.default_model(), portable)
                 os.environ["VIDEOCAPTIONER_MANGA_OCR_MODEL"] = str(base / "override")
                 self.assertEqual(ocr_app.default_model(), base / "override")
+                os.environ["JIMAKU_STUDIO_MANGA_OCR_MODEL"] = str(base / "new")
+                self.assertEqual(ocr_app.default_model(), base / "new")
 
     def test_no_silent_loss(self):
         rows = [cue(0, 500, "東京"), cue(500, 700, "東北"), cue(900, 1300, "東北")]

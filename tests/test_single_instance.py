@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,24 @@ if claimed and len(sys.argv) == 4:
 
 @unittest.skipUnless(os.name == "nt", "The packaged launcher is Windows-only")
 class SingleInstanceTests(unittest.TestCase):
+    def test_python_entry_claims_the_packaged_launcher_identity(self):
+        with patch.object(sys, "path", sys.path.copy()), \
+                patch("app.single_instance.claim_launch", return_value=False) as claim:
+            with self.assertRaises(SystemExit) as exit_signal:
+                runpy.run_path(str(ROOT / "jimaku-studio.int"), run_name="__main__")
+        self.assertEqual(exit_signal.exception.code, 0)
+        claim.assert_called_once_with(str(ROOT / "jimaku-studio.exe"))
+
+    def test_only_activate_python_window_in_the_same_install(self):
+        from app import single_instance as guard
+
+        exe = guard._canonical_path(str(ROOT / "jimaku-studio.exe"))
+        python = str(ROOT / "runtime/python.exe")
+        self.assertTrue(guard._matches_launcher(exe, python, "设置 - jimaku-studio"))
+        self.assertTrue(guard._matches_launcher(exe, python, "jimaku-studio"))
+        self.assertFalse(guard._matches_launcher(exe, python, "worker"))
+        self.assertFalse(guard._matches_launcher(exe, str(ROOT / "other/runtime/python.exe"), "jimaku-studio"))
+
     def test_no_enumerable_windows_still_uses_the_mutex(self):
         from app import single_instance as guard
 
@@ -41,9 +60,7 @@ class SingleInstanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ready = root / "ready"
-            command = [
-                sys.executable, "-B", "-c", LAUNCH, str(ROOT), str(root / "VideoCaptioner.exe")
-            ]
+            command = [sys.executable, "-B", "-c", LAUNCH, str(ROOT), str(root / "jimaku-studio.exe")]
             primary = subprocess.Popen(
                 [*command, str(ready)], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -55,6 +72,9 @@ class SingleInstanceTests(unittest.TestCase):
                 self.assertTrue(ready.exists(), "First process did not claim the launcher")
                 duplicate = subprocess.run(command, capture_output=True, text=True, check=True, timeout=7)
                 self.assertEqual(duplicate.stdout.strip(), "existing")
+                old_command = [*command[:-1], str(root / "VideoCaptioner.exe")]
+                legacy = subprocess.run(old_command, capture_output=True, text=True, check=True, timeout=7)
+                self.assertEqual(legacy.stdout.strip(), "existing")
             finally:
                 try:
                     output, error = primary.communicate(input="q", timeout=5)

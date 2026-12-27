@@ -23,11 +23,11 @@ foreach ($entry in $manifest.VerifiedHashes) {
 }
 Write-Output "Snapshot verified: $($manifest.FileCount) files"
 if (-not $Apply) {
-    Write-Output 'Verification only. Close VideoCaptioner, then rerun with -Apply to restore.'
+    Write-Output 'Verification only. Close jimaku-studio, then rerun with -Apply to restore.'
     return
 }
-if (Get-Process -Name VideoCaptioner,faster-whisper-xxl -ErrorAction SilentlyContinue) {
-    throw 'Close VideoCaptioner and all transcription jobs before restoring'
+if (Get-Process -Name jimaku-studio,VideoCaptioner,faster-whisper-xxl -ErrorAction SilentlyContinue) {
+    throw 'Close jimaku-studio and all transcription jobs before restoring'
 }
 $checkpointPath = [IO.Path]::GetFullPath((Join-Path $workspacePath ('_backups\before-restore-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))))
 if (-not $checkpointPath.StartsWith($workspacePath + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid checkpoint path' }

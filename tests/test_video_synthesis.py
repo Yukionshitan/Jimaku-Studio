@@ -442,7 +442,7 @@ class FFmpegTests(unittest.TestCase):
                 add_subtitles(str(self.video), str(self.subtitle), str(output), vcodec="invalid_encoder",
                               progress_callback=lambda value, _: progress.append(value))
         self.assertEqual(output.read_bytes(), b"existing completed video")
-        self.assertFalse(list(self.root.glob(".videocaptioner-*")))
+        self.assertFalse(list(self.root.glob(".jimaku-studio-*")))
         self.assertNotIn(100, progress)
 
     def test_successful_export_replaces_existing_video_before_reporting_complete(self):
@@ -453,7 +453,7 @@ class FFmpegTests(unittest.TestCase):
                       progress_callback=lambda value, _: completed_sizes.append(output.stat().st_size) if value == 100 else None)
         self.assertEqual(completed_sizes, [output.stat().st_size])
         self.assertGreater(completed_sizes[0], 100)
-        self.assertFalse(list(self.root.glob(".videocaptioner-*")))
+        self.assertFalse(list(self.root.glob(".jimaku-studio-*")))
 
     def test_style_preview_with_unicode_and_quotes_really_contains_subtitles(self):
         from app.core.utils.subtitle_preview import generate_preview

@@ -1,4 +1,4 @@
-# VideoCaptioner
+# jimaku-studio
 
 Windows 桌面字幕工具，支持从音视频转录对白、从画面提取日文硬字幕，也可以直接导入已有字幕。你可以在同一个工程里核对原文、翻译、逐句回听，最后导出单语或双语字幕，或把字幕合成到视频中。
 
@@ -10,13 +10,19 @@ Windows 桌面字幕工具，支持从音视频转录对白、从画面提取日
 
 ## 快速开始
 
-使用完整的 Windows 便携版时，双击 `VideoCaptioner.exe`。也可以在程序根目录打开 PowerShell，使用内置 Python 启动。
+使用完整的 Windows 便携版时，双击 `jimaku-studio.exe`。也可以在程序根目录打开 PowerShell，使用内置 Python 启动。
 
 ```powershell
-.\runtime\python.exe -B -X utf8 .\_pystand_static.int
+.\runtime\python.exe -B -X utf8 .\jimaku-studio.int
 ```
 
 > 仅克隆仓库无法直接运行上述命令。仓库不包含便携版启动器、`runtime/`、`runtime-gpu/`、`resource/bin/` 下的 FFmpeg 等工具或模型权重。使用源码时需另行准备匹配的运行环境。
+
+从 VideoCaptioner 升级时，保留原安装目录中的 `AppData/`、`work-dir/` 和模型目录。旧启动器与新启动器共享同一实例，已有的双语 ASS、术语表和审校记录可继续使用。手动升级便携版时，可将原版 PyStand 启动器复制为 `jimaku-studio.exe`，与 `jimaku-studio.int` 放在同一目录。
+
+如需更新已有的 Windows 桌面快捷方式，在程序根目录运行 `.\scripts\update_desktop_shortcut.ps1`。脚本只处理指向本安装目录的旧快捷方式，保留原启动参数。
+
+如需指定数据根目录，设置 `JIMAKU_STUDIO_DATA_ROOT`。程序仍支持原有的 `VIDEOCAPTIONER_DATA_ROOT` 和 `VIDEOCAPTIONER_MANGA_OCR_MODEL`。同时设置新旧变量时，优先使用非空的新变量。
 
 ### 第一次制作日中双语字幕
 
@@ -68,7 +74,7 @@ OCR 只提取文字和时间轴，原视频中的硬字幕仍会保留。再次�
 
 未手动指定时，程序按以下顺序查找模型目录。
 
-1. 环境变量 `VIDEOCAPTIONER_MANGA_OCR_MODEL`。
+1. 环境变量 `JIMAKU_STUDIO_MANGA_OCR_MODEL`。
 2. 程序目录下的 `AppData/models/manga_ocr/`。
 3. 程序根目录的 `.ocr-model.local`，文件用 UTF-8 保存，单行填写模型目录的绝对路径。
 
@@ -123,7 +129,7 @@ SRT 支持「原文在上」「译文在上」「仅原文」「仅译文」。�
 | `review_drafts/` | 审校草稿 |
 | `translation_state.*.json` 和 `translation_context.*.json` | 翻译进度和项目上下文 |
 
-如果还要回到 VideoCaptioner 编辑双语字幕，移动 SRT 时请把对应的 `.srt.layout.json` 一起放在新目录中。
+如果还要回到 jimaku-studio 编辑双语字幕，移动 SRT 时请把对应的 `.srt.layout.json` 一起放在新目录中。
 
 ## 常见问题
 
@@ -155,10 +161,10 @@ SRT 支持「原文在上」「译文在上」「仅原文」「仅译文」。�
 常规测试默认跳过真实显卡验收。具备本地 MangaOCR 权重、MS Gothic 日文字体、支持 CUDA 的 FFmpeg 和可用的 NVIDIA 编解码器时，在单独的 Python 进程中运行下列测试。生成测试片使用 NVENC，正式识别只需要 NVDEC 和 CUDA。
 
 ```powershell
-$env:VIDEOCAPTIONER_TEST_OCR_GPU = "1"
+$env:JIMAKU_STUDIO_TEST_OCR_GPU = "1"
 try {
     .\runtime\python.exe -B -X utf8 -m unittest discover -s tests -t . -p "test_ocr_gpu.py" -v
 } finally {
-    Remove-Item Env:VIDEOCAPTIONER_TEST_OCR_GPU
+    Remove-Item Env:JIMAKU_STUDIO_TEST_OCR_GPU
 }
 ```

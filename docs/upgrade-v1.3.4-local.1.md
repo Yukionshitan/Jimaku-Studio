@@ -1,4 +1,4 @@
-# VideoCaptioner v1.3.4-local.1 开发与验收记录
+# jimaku-studio v1.3.4-local.1 开发与验收记录
 
 > 本文保留该版本的历史基准和当时的复测命令。当前版本的 Faster-Whisper 使用顺序解码。
 

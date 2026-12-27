@@ -5,6 +5,26 @@ import os
 from pathlib import Path
 
 
+def configure_application(app, locale):
+    """Set the same Qt identity and translations for both portable launchers."""
+    from PyQt5.QtCore import QTranslator
+    from app.config import APP_NAME, ROOT_PATH, VERSION
+
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(VERSION)
+    previous = getattr(app, "_studio_translator", None)
+    if previous is not None:
+        app.removeTranslator(previous)
+    language = locale.name()
+    if language in ("zh_HK", "zh_MO"):
+        language = "zh_TW"
+    translator = QTranslator()
+    if translator.load(str(ROOT_PATH / "translations" / f"{APP_NAME}_{language}.qm")):
+        app.installTranslator(translator)
+    app._studio_translator = translator
+
+
 def enable_gui_fault_log():
     """Keep a separate descriptor alive through Qt teardown and app.log rotation."""
     if faulthandler.is_enabled():

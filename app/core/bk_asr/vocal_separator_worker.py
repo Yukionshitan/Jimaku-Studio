@@ -50,7 +50,7 @@ def ensure_offline_index(model_dir: Path) -> None:
         "vr_download_list", "mdx_download_list", "mdx_download_vip_list",
         "demucs_download_list", "mdx23c_download_list", "mdx23c_download_vip_list",
     ), {})
-    catalog["roformer_download_list"] = {"VideoCaptioner BS-RoFormer": {MODEL_FILENAME: MODEL_CONFIG}}
+    catalog["roformer_download_list"] = {"jimaku-studio BS-RoFormer": {MODEL_FILENAME: MODEL_CONFIG}}
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=model_dir, delete=False) as staged:
         temp_path = Path(staged.name)
         try:

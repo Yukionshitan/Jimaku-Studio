@@ -129,7 +129,7 @@ from app.core.subtitle_processor.agent_reviewer import (
     validate_agent_manifest_items,
 )
 from app.core.subtitle_processor.agent_review.models import requires_review_audio
-from app.core.subtitle_processor.agent_review.packer import managed_cli_pack_root
+from app.core.storage.review_cleanup import managed_agent_roots
 from app.core.subtitle_processor.review_policy import (
     deduplicate_row_alerts,
     filter_review_items,
@@ -4584,11 +4584,10 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             root = default_agent_pack_dir(self.workspace.subtitle_path)
             folder = Path(self.workspace.last_agent_pack_dir) if self.workspace.last_agent_pack_dir else root
             if folder == root:
-                cli_root = managed_cli_pack_root(
-                    self.workspace.subtitle_path, self._resolve_audition_media(), self.workspace.agent_session_id,
-                )
+                project_id = self._current_agent_project_id()
+                cli_roots = [base / project_id for base in managed_agent_roots()]
                 folder = max(
-                    (p.parent for pack_root in (root, cli_root) for p in pack_root.glob("batch-*/manifest.json")),
+                    (p.parent for pack_root in (root, *cli_roots) for p in pack_root.glob("batch-*/manifest.json")),
                     default=root,
                     key=lambda path: path.name,
                 )

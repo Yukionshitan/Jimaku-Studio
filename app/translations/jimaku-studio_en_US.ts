@@ -1067,13 +1067,13 @@ Note: When using a small LLM model, it is recommended to keep the script within 
     </message>
     <message>
         <location filename="../../app/view/setting_interface.py" line="195"/>
-        <source>发现新功能并了解有关VideoCaptioner的使用技巧</source>
-        <translation>Discover new features and learn tips about using VideoCaptioner</translation>
+        <source>发现新功能并了解有关jimaku-studio的使用技巧</source>
+        <translation>Discover new features and learn tips about using jimaku-studio</translation>
     </message>
     <message>
         <location filename="../../app/view/setting_interface.py" line="203"/>
-        <source>提供反馈帮助我们改进VideoCaptioner</source>
-        <translation>Provide feedback to help us improve VideoCaptioner</translation>
+        <source>提供反馈帮助我们改进jimaku-studio</source>
+        <translation>Provide feedback to help us improve jimaku-studio</translation>
     </message>
     <message>
         <location filename="../../app/view/setting_interface.py" line="112"/>

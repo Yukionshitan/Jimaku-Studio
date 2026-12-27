@@ -479,6 +479,21 @@ class AgentReviewStateTests(_IsolatedCase):
         page.flag_rows_uncertain([0])
         self.assertIn("seg-1", {item.segment_id for item in self.export(page).items})
 
+    def test_legacy_batch_is_discoverable_after_a_new_review_directory_is_created(self):
+        local = self.base / "local"
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(local)}))
+        page = self.page()
+        page.model.update_all(rows())
+        project_id = page._current_agent_project_id()
+        (local / "jimaku-studio" / "agent_review" / project_id).mkdir(parents=True)
+        old = local / "VideoCaptioner" / "agent_review" / project_id / "batch-20261220-100000"
+        old.mkdir(parents=True)
+        (old / "manifest.json").write_text("{}", encoding="utf-8")
+        with patch("app.view.subtitle_review_interface.QFileDialog.getOpenFileName",
+                   return_value=("", "")) as dialog:
+            self.assertFalse(page.import_agent_decisions(choose_file=True))
+        self.assertEqual(Path(dialog.call_args.args[2]), old)
+
     def test_failed_worker_output_cannot_be_imported_and_successful_output_is_verified(self):
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "local")}))
         page = self.page()

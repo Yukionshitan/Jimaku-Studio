@@ -20,7 +20,7 @@ Windows 桌面字幕工具，支持从音视频转录对白、从画面提取日
 
 从 VideoCaptioner 升级时，保留原安装目录中的 `AppData/`、`work-dir/` 和模型目录。旧启动器与新启动器共享同一实例，已有的双语 ASS、术语表和审校记录可继续使用。手动升级便携版时，可将原版 PyStand 启动器复制为 `jimaku-studio.exe`，与 `jimaku-studio.int` 放在同一目录。
 
-如需更新已有的 Windows 桌面快捷方式，在程序根目录运行 `.\scripts\update_desktop_shortcut.ps1`。脚本只处理指向本安装目录的旧快捷方式，保留原启动参数。
+如需更新 Windows 桌面快捷方式，在程序根目录运行 `.\scripts\update_desktop_shortcut.ps1`。脚本会迁移本安装目录的旧快捷方式，或修复已有的 `jimaku-studio.lnk`，同步图标和任务栏分组，并保留原启动参数。
 
 如需指定数据根目录，设置 `JIMAKU_STUDIO_DATA_ROOT`。程序仍支持原有的 `VIDEOCAPTIONER_DATA_ROOT` 和 `VIDEOCAPTIONER_MANGA_OCR_MODEL`。同时设置新旧变量时，优先使用非空的新变量。
 

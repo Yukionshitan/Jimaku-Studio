@@ -9,6 +9,7 @@ YEAR = 2025
 
 # 路径
 ROOT_PATH = Path(__file__).parent
+APP_ICON_PATH = ROOT_PATH / "assets" / "jimaku-studio.ico"
 
 RESOURCE_PATH = ROOT_PATH.parent / "resource"
 _DATA_ROOT = Path(

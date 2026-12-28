@@ -3,7 +3,6 @@ import os
 import threading
 
 from PyQt5.QtCore import QEventLoop, QSize, QTimer, Qt
-from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
@@ -14,7 +13,7 @@ from qfluentwidgets import (
 )
 
 from app.common.config import cfg
-from app.config import APP_NAME, APPDATA_PATH, ASSETS_PATH, CACHE_PATH, LOG_PATH
+from app.config import APP_NAME, APPDATA_PATH, CACHE_PATH, LOG_PATH
 from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_root
 from app.core.subtitle_media import prune_stale_links
 from app.core.storage.constants import CACHE_CONFIG
@@ -27,8 +26,6 @@ from app.view.home_interface import HomeInterface
 from app.view.log_interface import LogInterface
 from app.view.setting_interface import SettingInterface
 from app.view.subtitle_style_interface import SubtitleStyleInterface
-
-LOGO_PATH = ASSETS_PATH / "logo.png"
 
 
 class MainWindow(FluentWindow):
@@ -326,9 +323,14 @@ class MainWindow(FluentWindow):
 
     def initWindow(self):
         """初始化窗口"""
+        # 整行留给标题栏，导航菜单从标题栏下方开始。
+        self.navigationInterface.setReturnButtonVisible(False)
+        self.hBoxLayout.setContentsMargins(0, self.titleBar.height(), 0, 0)
+        self.widgetLayout.setContentsMargins(0, 0, 0, 0)
+        self.titleBar.hBoxLayout.setContentsMargins(15, 0, 0, 0)
         self.resize(1050, 800)
         self.setMinimumWidth(700)
-        self.setWindowIcon(QIcon(str(LOGO_PATH)))
+        self.setWindowIcon(QApplication.windowIcon())
         self.setWindowTitle(APP_NAME)
 
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))
@@ -347,7 +349,8 @@ class MainWindow(FluentWindow):
         QApplication.processEvents()
 
     def resizeEvent(self, e):
-        super().resizeEvent(e)
+        # FluentWindow 默认在每次缩放时为返回按钮预留 46px。
+        self.titleBar.setGeometry(0, 0, self.width(), self.titleBar.height())
         if hasattr(self, "splashScreen"):
             self.splashScreen.resize(self.size())
         if hasattr(self, "homeInterface"):

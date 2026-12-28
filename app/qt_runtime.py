@@ -5,14 +5,30 @@ import os
 from pathlib import Path
 
 
+def configure_windows_taskbar():
+    """Group PyStand and Python windows under the desktop shortcut's app ID."""
+    if os.name != "nt":
+        return
+    import ctypes
+
+    try:
+        # Keep in sync with scripts/update_desktop_shortcut.ps1. Set before Qt creates any HWND.
+        ctypes.OleDLL("shell32").SetCurrentProcessExplicitAppUserModelID("JimakuStudio.Desktop")
+    except (AttributeError, OSError):
+        # The window icon still works without shell integration.
+        pass
+
+
 def configure_application(app, locale):
     """Set the same Qt identity and translations for both portable launchers."""
     from PyQt5.QtCore import QTranslator
-    from app.config import APP_NAME, ROOT_PATH, VERSION
+    from PyQt5.QtGui import QIcon
+    from app.config import APP_ICON_PATH, APP_NAME, ROOT_PATH, VERSION
 
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(VERSION)
+    app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
     previous = getattr(app, "_studio_translator", None)
     if previous is not None:
         app.removeTranslator(previous)

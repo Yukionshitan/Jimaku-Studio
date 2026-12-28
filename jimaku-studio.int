@@ -15,7 +15,8 @@ from app.single_instance import claim_launch
 if not claim_launch(os.path.join(project_root, f"{APP_NAME}.exe")):
     sys.exit(0)
 
-from app.qt_runtime import configure_qt_platform
+from app.qt_runtime import configure_qt_platform, configure_windows_taskbar
+configure_windows_taskbar()
 configure_qt_platform()
 
 from PyQt5.QtCore import Qt

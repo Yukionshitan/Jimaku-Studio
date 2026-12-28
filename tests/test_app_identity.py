@@ -53,6 +53,7 @@ class AppIdentityTests(unittest.TestCase):
         self.assertEqual(APP_NAME, "jimaku-studio")
         app = application
         old = app.applicationName(), app.applicationDisplayName(), app.applicationVersion()
+        old_icon = app.windowIcon()
         previous = getattr(app, "_studio_translator", None)
         try:
             for locale in ("en_US", "zh_CN", "zh_HK", "zh_TW"):
@@ -60,6 +61,9 @@ class AppIdentityTests(unittest.TestCase):
                 self.assertEqual(app.applicationName(), APP_NAME)
                 self.assertEqual(app.applicationDisplayName(), APP_NAME)
                 self.assertEqual(app.applicationVersion(), VERSION)
+                icon_sizes = {size.width() for size in app.windowIcon().availableSizes()}
+                self.assertTrue({16, 32, 48, 256} <= icon_sizes)
+                self.assertFalse(app.windowIcon().pixmap(48, 48).isNull())
                 self.assertFalse(app._studio_translator.isEmpty(), locale)
                 if locale != "zh_CN":
                     source = "提供反馈帮助我们改进jimaku-studio".encode("utf-8")
@@ -73,6 +77,7 @@ class AppIdentityTests(unittest.TestCase):
             app.setApplicationName(old[0])
             app.setApplicationDisplayName(old[1])
             app.setApplicationVersion(old[2])
+            app.setWindowIcon(old_icon)
 
     def test_bilingual_ass_roundtrip_and_hard_subtitles_under_both_names(self):
         data = ASRData([ASRDataSeg("原文", 100, 2100, translated_text="译文")])

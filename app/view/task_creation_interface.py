@@ -7,7 +7,7 @@ import sys
 from urllib.parse import urlparse
 
 from PyQt5.QtCore import QThread, QSize, QStandardPaths, Qt, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QColor, QFont, QPixmap
+from PyQt5.QtGui import QColor, QFont, QIcon
 from PyQt5.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -58,7 +58,7 @@ from app.components.page_style import (
     mono_font,
     rgba_css,
 )
-from app.config import APP_NAME, APPDATA_PATH, ASSETS_PATH, VERSION
+from app.config import APP_ICON_PATH, APP_NAME, APPDATA_PATH, VERSION
 from app.core.entities import (
     LLMServiceEnum,
     SupportedAudioFormats,
@@ -72,7 +72,6 @@ from app.core.subtitle_processor.translation_state import atomic_write_json
 from app.thread.video_download_thread import VideoDownloadThread
 from app.view.log_window import LogWindow
 
-LOGO_PATH = ASSETS_PATH / "logo.png"
 RECENT_TASKS_PATH = APPDATA_PATH / "recent_tasks.json"
 LAST_SESSION_PATH = APPDATA_PATH / "last_session.json"
 MAX_RECENT_TASKS = 5
@@ -522,9 +521,7 @@ class TaskCreationInterface(QWidget):
         hero_row.addStretch(1)
 
         self.logo_label = QLabel(self.drop_card)
-        self.logo_pixmap = QPixmap(str(LOGO_PATH)).scaled(
-            48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation
-        )
+        self.logo_pixmap = QIcon(str(APP_ICON_PATH)).pixmap(48, 48)
         self.logo_label.setPixmap(self.logo_pixmap)
         self.logo_label.setAlignment(Qt.AlignCenter)
         self.logo_label.setFixedSize(52, 52)

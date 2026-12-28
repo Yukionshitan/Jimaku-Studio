@@ -45,6 +45,8 @@ from app.core.bk_asr.row_retranscriber import (
     with_verification_spans,
 )
 from app.core.subtitle_media import find_media, remember_media
+from app.core.subtitle_processor.export_hallucinations import pending_hallucinations, review_draft_path, saved_review_queue
+from app.core.subtitle_processor.review_queue import build_review_queue
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_processor.subtitle_cleaner import ignore_untranslated_vocal_loops, recheck_ignored_cues
 from app.core.subtitle_processor.translation_context import (
@@ -763,7 +765,7 @@ class ProjectService:
         opened_role = state.output_status(file_path)
         if restore_reviewed and task is None and opened_role != "published":
             source = Path(resolve_project_source(file_path, resolved_video)) if opened_role == "draft" else Path(file_path)
-            destinations = state.review_destinations_for(source)
+            destinations = state.review_destinations_for(source, media=resolved_video)
             if destinations:
                 saved_work, saved_publish = destinations
                 if not work_output_path or Path(work_output_path).resolve() == saved_publish:
@@ -834,6 +836,29 @@ class ProjectService:
             row_count=self.model.rowCount(),
         )
 
+    def pending_export_hallucinations(self):
+        ws = self.workspace
+        if self.model is None or not self.model._data:
+            return []
+        ws.sync_segment_index()
+        # Export can happen before the background verifier has populated the page.
+        if ws.shadow_report is None and ws.subtitle_path:
+            queue = saved_review_queue(
+                self.model._data, ws.subtitle_path, self.resolve_media_path(persist_to_workspace=False),
+                ws.dismissed_review_ids,
+            )
+        else:
+            queue = build_review_queue(
+                self.model._data, shadow_report=ws.shadow_report, verification_regions=self.verification_regions() or (),
+                dismissed_ids=ws.dismissed_review_ids, deduplicate_asr=False,
+            )
+        return pending_hallucinations(self.model._data, queue, ws.dismissed_review_ids)
+
+    def _check_export_hallucinations(self):
+        risks = self.pending_export_hallucinations()
+        if risks:
+            raise ValueError(f"还有 {len(risks)} 行疑似幻觉待确认，请返回字幕审校后重新导出。")
+
     def export_all_layouts_to_dir(
         self,
         asr_data: ASRData,
@@ -843,6 +868,7 @@ class ProjectService:
         skip_path: Optional[Path] = None,
     ) -> List[Path]:
         _check_translation_basis(asr_data)
+        self._check_export_hallucinations()
         protected_paths = self.project_subtitle_paths()
         if skip_path is not None:
             protected_paths.add(skip_path.resolve())
@@ -925,6 +951,26 @@ class ProjectService:
             publish_target = self.resolve_save_target(publish=True) if not require_unchanged_source else None
             publishing = bool(publish_target and Path(publish_target).resolve() == output_path)
             export_all = is_main_output and cfg.export_all_layouts.value and getattr(sub_cfg, "need_translate", False)
+            state_source = self.workspace.subtitle_path or resolved_target
+            saving_source = output_path == Path(state_source).resolve()
+            save_to_draft = False
+            would_publish = (
+                publishing and is_main_output and not saving_source and not self.workspace.batch_review_file_path
+                and output_path.suffix.lower() != ".json"
+                and not (self.workspace.output_status == "draft" and not self.workspace.publish_output_path)
+            )
+            if freeze_all or (explicit_export and (export_all or output_path.suffix.lower() != ".json")):
+                self._check_export_hallucinations()
+            elif (would_publish or export_all) and self.pending_export_hallucinations():
+                # A raw project without a separate working copy can resolve Ctrl+S
+                # to the final SRT. Save the edits without touching that delivery.
+                export_all = False
+                if would_publish:
+                    draft = review_draft_path(state_source, self.resolve_media_path(), output_path.stem)
+                    resolved_target = str(draft)
+                    output_path = draft.resolve()
+                    publishing = False
+                    save_to_draft = True
             if freeze_all or export_all or (
                 not require_unchanged_source and resolved_layout != "仅原文" and output_path.suffix.lower() != ".json"
             ):
@@ -932,9 +978,7 @@ class ProjectService:
             _protect_raw_subtitle(resolved_target, asr_data, resolved_layout)
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)
             media_path = self.resolve_media_path()
-            state_source = self.workspace.subtitle_path or resolved_target
             canonical_source = Path(resolve_project_source(state_source, media_path)).resolve()
-            saving_source = output_path == Path(state_source).resolve()
             proj_state, state_path = ProjectTranslationState.load(state_source, media_path)
             if self.workspace.state_snapshot is not None and self.workspace.state_snapshot != (
                 state_path,
@@ -998,11 +1042,15 @@ class ProjectService:
                     proj_state.record_reviewed_subtitle(
                         canonical_source, output_path, [seg.segment_id for seg in asr_data.segments],
                         draft=is_working_copy or incomplete,
+                        deferred_output=publish_target if save_to_draft else None,
                     )
                 if saving_source:
                     saved_source_inputs = _subtitle_inputs(state_source)
 
             self.workspace.state_snapshot = (state_path, proj_state.state_revision)
+            if save_to_draft:
+                self.workspace.work_output_path = resolved_target
+                self.workspace.publish_output_path = publish_target
             if output_path != requested_path.absolute():
                 if publishing:
                     self.workspace.publish_output_path = resolved_target
@@ -1141,6 +1189,8 @@ class ProjectService:
         layout = self.delivery_layout
         if layout != "仅原文" and resolved.suffix.lower() != ".json":
             _check_translation_basis(asr_data)
+        if resolved.suffix.lower() != ".json":
+            self._check_export_hallucinations()
         _protect_raw_subtitle(file_path, asr_data, layout)
         if file_path.lower().endswith(".ass"):
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)

@@ -138,6 +138,8 @@ class ReviewDialogCoordinator(QObject):
         multipass_mode: bool = True,
         auto_chinese_gloss: bool = False,
         deep_whisper: bool = False,
+        force_fresh: bool = False,
+        approved_frozen_ids: frozenset[str] = frozenset(),
     ) -> RetranscribeDialogOutcome:
         """Run `RowRetranscribeDialog` and apply accepted replacements via `SubtitleEditService`."""
         model = self.workspace.model
@@ -185,7 +187,7 @@ class ReviewDialogCoordinator(QObject):
         audio = resolve_project_audio(source_path, media)
         audio_context = self._audio_context(media)
         verification_spans = self.workspace.project_service.relisten_verification_spans(media)
-        cached_results = self.workspace.project_service.load_relisten_cache(
+        cached_results = {} if force_fresh else self.workspace.project_service.load_relisten_cache(
             media_path=media, verification_spans=verification_spans,
         )
 
@@ -257,9 +259,11 @@ class ReviewDialogCoordinator(QObject):
                 reused_pairs.add((str(entry.get("text") or "").strip(), cleaned_gloss))
             sanitized_replacements.append(entry)
 
-        applied_rows = self.workspace.edit_service.apply_retranscribed_rows(
-            sanitized_replacements, write_guards=write_guards
-        )
+        edits = self.workspace.edit_service
+        with edits.record_edit(structural=any(item.get("is_merged") for item in sanitized_replacements)):
+            applied_rows = edits.apply_retranscribed_rows(
+                sanitized_replacements, write_guards=write_guards, approved_frozen_ids=approved_frozen_ids,
+            )
         if not applied_rows:
             InfoBar.warning(
                 self._page.tr("重听识别"),

@@ -35,6 +35,7 @@ from app.core.subtitle_processor.errors import (
     stage_display_name,
 )
 from app.core.subtitle_processor.optimize import SubtitleOptimizer, is_optimize_protected
+from app.core.subtitle_processor.export_hallucinations import pending_hallucinations, review_draft_path, saved_review_queue
 from app.core.subtitle_processor.segment_identity import ensure_segment_ids
 from app.core.subtitle_processor.split import SubtitleSplitter
 from app.core.subtitle_processor.subtitle_cleaner import (
@@ -734,10 +735,12 @@ class SubtitlePipelineRunner:
             current_stage = "save"
             check_cancelled()
             self._emit_progress(99, "正在保存字幕")
-            output_path = Path(task.output_path).resolve()
+            # Keep the requested filename intact until the locked SRT reservation
+            # checks it. Resolving a leaf symlink can redirect output elsewhere.
+            requested = Path(task.output_path)
+            output_path = requested.parent.resolve() / requested.name
             staged = bool(getattr(task, "stage_for_review", False))
             extra_layouts = bool(subtitle_config.need_translate and subtitle_config.export_all_layouts)
-            will_export_extra = extra_layouts and not staged
             exports_translations = (
                 (subtitle_config.subtitle_layout != "仅原文" and output_path.suffix.lower() != ".json")
                 or extra_layouts
@@ -776,6 +779,18 @@ class SubtitlePipelineRunner:
                     elif not seg.timing_origin:
                         seg.timing_origin = project_evidence_track.timing_origin
             project_state.sync_from_segments(asr_data.segments, action="translate", prune_missing=True)
+            review_target = None
+            pending = []
+            if not staged and (output_path.suffix.lower() != ".json" or extra_layouts):
+                rows = asr_data.to_json()
+                dismissed = project_state.agent_review_dismissals
+                queue = saved_review_queue(rows, subtitle_path, media_path, dismissed, track=project_evidence_track)
+                pending = pending_hallucinations(rows, queue, dismissed)
+                if pending:
+                    review_target = str(output_path)
+                    output_path = review_draft_path(subtitle_path, media_path, output_name)
+                    staged = True
+            will_export_extra = extra_layouts and not staged
             bound_evidence = None
 
             def save_bound_evidence():
@@ -802,7 +817,7 @@ class SubtitlePipelineRunner:
                 and not (seg.translated_text or "").strip()
             ]
             draft = staged or bool(untranslated_rows)
-            Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             output_snapshots: Dict[Path, Any] = {}
 
             def rollback_output():
@@ -824,7 +839,7 @@ class SubtitlePipelineRunner:
             ):
                 check_inputs()
                 output_path = project_state.prepare_subtitle_output(
-                    Path(task.output_path), source, raw_source, output_snapshots, draft=draft,
+                    output_path, source, raw_source, output_snapshots, draft=draft,
                 )
                 asr_data.save(
                     save_path=str(output_path),
@@ -834,6 +849,7 @@ class SubtitlePipelineRunner:
                 if raw_source != output_path and raw_source.is_file():
                     project_state.record_reviewed_subtitle(
                         raw_source, output_path, [seg.segment_id for seg in asr_data.segments], draft=draft,
+                        deferred_output=review_target,
                     )
                 try:
                     evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)
@@ -853,6 +869,10 @@ class SubtitlePipelineRunner:
                 check_inputs(written=output_path)
 
             task.output_path = str(output_path)
+            if review_target:
+                task.stage_for_review = True
+                task.hallucination_review_target = review_target
+                task.hallucination_rows = [str(risk.row + 1) for risk in pending]
             saved_snapshot = (state_path, project_state.state_revision)
             if self.callbacks.on_state_saved is not None:
                 self.callbacks.on_state_saved(saved_snapshot)

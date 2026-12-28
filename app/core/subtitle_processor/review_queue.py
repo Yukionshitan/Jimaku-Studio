@@ -546,6 +546,7 @@ def build_review_queue(
     gap_scan_rows: Optional[Sequence[Any]] = None,
     dismissed_ids: Optional[set] = None,
     error_revision: str = "",
+    deduplicate_asr: bool = True,
 ) -> List[ReviewQueueItem]:
     """Assemble and prioritize all review items across translation, Shadow verifier, and gap scan."""
     items: List[ReviewQueueItem] = []
@@ -1072,7 +1073,11 @@ def build_review_queue(
     region_items = list(verification_region_items(
         verification_regions, model_data, dismissed, index=time_index, matched_rows=region_rows,
     ))
-    items = _fuse_row_review_items(items, model_data or {}, region_rows)
+    # Scoring updates the items in place. The UI wants one card per row, but
+    # export checks need the underlying evidence even when another card wins.
+    fused = _fuse_row_review_items(items, model_data or {}, region_rows)
+    if deduplicate_asr:
+        items = fused
 
     if shadow_report is not None:
         items.extend(_repetition_regions(

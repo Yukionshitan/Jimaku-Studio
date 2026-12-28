@@ -1524,9 +1524,12 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
                 except Exception:
                     pass
             self._update_prompt_button_style()
+        review_target = getattr(self.task, "hallucination_review_target", None)
         if output_path:
             self.workspace.work_output_path = output_path
-            if not getattr(self.task, "stage_for_review", False) and Path(output_path).suffix.lower() == ".srt":
+            if review_target:
+                self.workspace.publish_output_path = review_target
+            elif not getattr(self.task, "stage_for_review", False) and Path(output_path).suffix.lower() == ".srt":
                 self.workspace.publish_output_path = output_path
             else:
                 self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
@@ -1567,11 +1570,13 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
                 else task_review_pref
             )
         )
-        if should_pause_for_review:
-            self._pending_synthesis = (video_path, output_path)
+        if review_target:
+            notes.insert(0, f"{len(self.task.hallucination_rows)} 行疑似幻觉待确认，已暂存草稿")
+        if should_pause_for_review or review_target:
+            self._pending_synthesis = (video_path or "", output_path)
             if self._delegate_review_to_parent:
                 self._clear_confirm_state()
-                self._pending_synthesis = (video_path, output_path)
+                self._pending_synthesis = (video_path or "", output_path)
                 self.task_progress.finish(self.tr("翻译完成，进入字幕审校"))
                 summary_msg = (
                     self.tr("翻译已完成（") + "，".join(notes) + self.tr("），已进入「字幕审校」")
@@ -1585,7 +1590,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
                     position=InfoBarPosition.BOTTOM,
                     parent=self.parent(),
                 )
-                self.review_requested.emit(video_path, output_path)
+                self.review_requested.emit(video_path or "", output_path)
                 return
             self._refresh_confirm_banner(counts)
             self.confirm_banner.show()

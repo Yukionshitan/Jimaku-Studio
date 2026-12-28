@@ -16,6 +16,7 @@ from app.core.subtitle_processor.semantic_review import semantic_coverage
 from app.core.subtitle_processor.translation_alignment import is_high_risk_correction_note
 from app.core.bk_asr.gap_verifier import WHISPER_OUTRO_RE
 from app.core.subtitle_processor.review_assistant import _OVERLONG_GREETING_RE, verification_region_items
+from app.components.export_hallucination_dialog import ExportHallucinationDialog
 
 
 class SubtitleFindDialog(QDialog):
@@ -230,7 +231,7 @@ class OutputReviewSummary:
         return (
             f"{status} · 缺译 {len(self.missing)} 行，过期 {len(self.stale)} 行\n"
             f"原文未核实 · {len(self.unverified)} 行\n"
-            f"高风险证据未处理 · {len(self.risks)} 项\n"
+            f"其他高优先提示 · {len(self.risks)} 项\n"
             f"语义体检覆盖 · {self.covered}/{self.total} 行{suffix}"
         )
 
@@ -427,7 +428,67 @@ def confirm_export_path(view, file_path, fmt):
     return confirm_subtitle_output(view, main_output=is_main)
 
 
+def confirm_export_hallucinations(view):
+    ws = view.workspace
+    service = getattr(ws, "project_service", None)
+    if service is None:
+        return True
+    risks = service.pending_export_hallucinations()
+    if not risks:
+        return True
+    generation = ws.project_generation
+    dialog = ExportHallucinationDialog(view, risks)
+    try:
+        if not dialog.exec_():
+            return False
+        actions = list(dialog.actions)
+    finally:
+        dialog.deleteLater()
+    if len(actions) != len(risks):
+        return False
+    plans = list(zip(risks, actions))
+    deletes = [risk.row for risk, action in plans if action == "删除"]
+    retries = [risk for risk, action in plans if action == "重新识别"]
+    if not retries and any(action not in ("保留", "删除") for action in actions):
+        return False
+    if any(risk.frozen for risk in retries):
+        if QMessageBox.question(
+            view, "重新识别已冻结字幕", "仅在采纳新结果时解冻对应行。继续重新识别？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return False
+    if ws.is_processing or ws.project_generation != generation or risks != service.pending_export_hallucinations():
+        InfoBar.warning("字幕或核验结果已变化", "本次选择未应用，请重新导出。", parent=view)
+        return False
+    keys = {key for risk, action in plans if action == "保留" for key in (risk.keep_key, *risk.alert_keys)}
+    retry_ids = [ws.segment_id_for_row(risk.row) for risk in retries]
+    frozen_ids = frozenset(sid for sid, risk in zip(retry_ids, retries) if risk.frozen)
+    with ws.edit_service.record_edit(structural=bool(deletes), dismissals=keys):
+        if deletes and ws.edit_service.delete_rows(deletes) != len(deletes):
+            return False
+        if keys:
+            ws.review_service.dismiss_review_items(keys)
+    if retries:
+        rows = [ws.row_index_for_segment(sid) for sid in retry_ids]
+        if any(row < 0 for row in rows):
+            return False
+        outcome = view.dialog_coordinator.open_row_retranscribe_dialog(
+            rows, multipass_mode=True, deep_whisper=True, force_fresh=True, approved_frozen_ids=frozen_ids,
+        )
+        targets = outcome.rows_to_retranslate or outcome.applied_rows
+        if outcome.should_retranslate and targets:
+            view.retranslate_selected_rows(targets)
+        return False
+    # Deleting a line can expose another cross-row loop. Never silently waive it.
+    if deletes and service.pending_export_hallucinations():
+        InfoBar.warning("还有疑似幻觉", "字幕变化后出现新的待确认行，请重新导出。", parent=view)
+        return False
+    return True
+
+
 def confirm_subtitle_output(view, *, all_layouts=False, main_output=False, finalizing=False):
+    if not confirm_export_hallucinations(view):
+        return False
     layout = getattr(view.workspace, "batch_review_layout", None) or cfg.subtitle_layout.value
     batch = getattr(view.workspace, "batch_review_file_path", None)
     if batch:
@@ -476,7 +537,7 @@ def confirm_subtitle_output(view, *, all_layouts=False, main_output=False, final
     else:
         proceed = prompt.addButton(view.tr("继续导出"), QMessageBox.AcceptRole)
     if summary.unverified or summary.risks:
-        notes.append("冻结只锁定编辑状态，仍需核实原文和高风险提示。")
+        notes.append("冻结只锁定编辑状态。其他提示可按需查看，无需逐条试听。")
     prompt.setInformativeText(view.tr("\n".join(notes)))
     jump = prompt.addButton(view.tr("跳转核查"), QMessageBox.ActionRole)
     cancel = prompt.addButton(view.tr("取消"), QMessageBox.RejectRole)

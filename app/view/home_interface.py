@@ -352,7 +352,7 @@ class HomeInterface(QWidget):
                 resolved_pub = str(last.get("publish_output_path") or "").strip()
         batch_layout = None
         if not batch_review and review_position.get("batch_file"):
-            from app.core.entities import BatchTaskStatus
+            from app.core.entities import BatchTaskStatus, BatchTaskType
 
             batch = getattr(self.window(), "batchProcessInterface", None)
             key = review_position["batch_file"]
@@ -360,9 +360,10 @@ class HomeInterface(QWidget):
             source = task.source_subtitle_path if task else None
             if task and (not source or not Path(source).is_file()):
                 source = task.subtitle_output_path
+            queue_path = subtitle_path if task and task.task_type == BatchTaskType.SUBTITLE else video_path
             if (not source or task.status != BatchTaskStatus.NEEDS_REVIEW
                     or Path(source).resolve() != Path(subtitle_path).resolve()
-                    or not video_path or Path(key).resolve() != Path(video_path).resolve()):
+                    or not queue_path or Path(key).resolve() != Path(queue_path).resolve()):
                 InfoBar.warning(self.tr("无法恢复批量审校"), self.tr("任务状态已变化，请从批量队列重新打开。"),
                                 duration=4000, parent=self)
                 return False
@@ -373,9 +374,10 @@ class HomeInterface(QWidget):
             batch_layout = review_position.get("batch_layout")
             if batch_layout not in ("原文在上", "译文在上", "仅原文", "仅译文"):
                 batch_layout = getattr(task.subtitle_config, "subtitle_layout", None) or cfg.subtitle_layout.value
+        standalone_batch = batch_review and video_path and Path(video_path).resolve() == Path(subtitle_path).resolve()
         if not self.subtitle_review_interface.load_subtitle_file(
             subtitle_path,
-            video_path=video_path or None,
+            video_path=None if standalone_batch else (video_path or None),
             target_language=resolved_lang or None,
             work_output_path=resolved_work or None,
             publish_output_path=resolved_pub or None,

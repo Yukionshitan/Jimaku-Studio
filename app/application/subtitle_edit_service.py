@@ -78,7 +78,8 @@ class SubtitleEditService:
         finally:
             self._recording = False
             after = self._row_signature()
-            if before != after:
+            dismissed = saved.get("dismissals", set()) & self.workspace.dismissed_review_ids
+            if before != after or dismissed:
                 saved["after"] = after
                 if advisory_id:
                     self.workspace.agent_advisories.pop(advisory_id, None)
@@ -110,6 +111,7 @@ class SubtitleEditService:
         previous = {row.get("segment_id"): row for row in self.model._data.values()}
         if saved.get("dismissals"):
             self.workspace.dismissed_review_ids.difference_update(saved["dismissals"])
+            self.workspace.review_metadata_dirty = True
         self.model.replace_review_rows(rows, saved["errors"])
         if saved.get("dismissals"):
             self.workspace.review_state_changed.emit()
@@ -495,6 +497,7 @@ class SubtitleEditService:
         replacements: Sequence[dict],
         *,
         write_guards: Optional[Dict[str, AsyncWriteGuard]] = None,
+        approved_frozen_ids: frozenset[str] = frozenset(),
     ) -> List[int]:
         """Apply single-row or merged-span retranscribe replacements via AsyncWriteGuard validation."""
         if self.workspace.is_processing or self.model is None or not replacements:
@@ -519,7 +522,8 @@ class SubtitleEditService:
                         break
                     key, _ = self.workspace.validate_write_guard(
                         guard, operation="retranscribe", check_translation_revision=False,
-                        allow_frozen=False, candidate_text=str(merged.get("text") or ""),
+                        allow_frozen=guard.segment_id in approved_frozen_ids,
+                        candidate_text=str(merged.get("text") or ""),
                     )
                     if not key or not key.isdigit():
                         break
@@ -590,7 +594,7 @@ class SubtitleEditService:
                     guard,
                     operation="retranscribe",
                     check_translation_revision=False,
-                    allow_frozen=False,
+                    allow_frozen=guard.segment_id in approved_frozen_ids,
                     candidate_text=new_text,
                 )
                 if live_key is None or not live_key.isdigit():
@@ -600,6 +604,9 @@ class SubtitleEditService:
                 row = self.workspace.row_index_for_segment(str(item["segment_id"]))
             if row in merged_members or not (0 <= row < self.model.rowCount()):
                 continue
+            if (guard is not None and guard.segment_id in approved_frozen_ids
+                    and new_text != data_list[row]["original_subtitle"]):
+                self.reopen_rows([row])
             new_translation = str(item.get("translated_text") or "").strip()
             choice_meta = item.get("relisten_choice") if isinstance(item.get("relisten_choice"), dict) else {}
             auto_ignore_nonverbal = (

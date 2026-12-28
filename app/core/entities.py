@@ -666,6 +666,9 @@ class SubtitleTask:
     skip_optimize_keys: List[str] = field(default_factory=list)
     skip_translate_keys: List[str] = field(default_factory=list)
     skip_failed_rows: bool = False
+    # Automatic publication was diverted to a working copy for a human decision.
+    hallucination_review_target: Optional[str] = None
+    hallucination_rows: List[str] = field(default_factory=list)
 
 
 @dataclass

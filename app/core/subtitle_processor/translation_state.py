@@ -444,7 +444,7 @@ class ProjectTranslationState:
         return ""
 
     def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str],
-                                 *, draft: bool = False) -> None:
+                                 *, draft: bool = False, deferred_output: Optional[str] = None) -> None:
         source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
         output_sha = hashlib.sha256(output.read_bytes()).hexdigest()
         target = str(output.resolve())
@@ -463,6 +463,11 @@ class ProjectTranslationState:
             saved = previous.get(other)
             if isinstance(saved, dict) and saved.get("path") != target:
                 record[other] = saved
+            if draft and previous.get("output_path") == target and not deferred_output:
+                deferred_output = previous.get("deferred_output")
+        # A deferred path is an intention, never proof that we own an existing file.
+        if draft and deferred_output:
+            record["deferred_output"] = str(deferred_output)
         record[record["status"]] = {"path": target, "sha256": output_sha}
         self.reviewed_subtitle = record
         logger.info("记录%s project=%s rows=%d output=%s sha256=%s",
@@ -481,14 +486,27 @@ class ProjectTranslationState:
                 outputs[role] = (Path(path), digest)
         return outputs
 
-    def review_destinations_for(self, source: Path) -> Optional[Tuple[Path, Path]]:
+    def review_destinations_for(self, source: Path, *, media=None) -> Optional[Tuple[Path, Path]]:
         """Restore a distinct pair only for the input that created it."""
         outputs = self.recorded_outputs()
-        if "draft" not in outputs or "published" not in outputs or not source.is_file():
+        if "draft" not in outputs or not source.is_file():
             return None
         if self.reviewed_subtitle.get("source_sha256") != hashlib.sha256(source.read_bytes()).hexdigest():
             return None
-        draft, published = outputs["draft"][0], outputs["published"][0]
+        draft = outputs["draft"][0]
+        if "published" in outputs:
+            published = outputs["published"][0]
+        else:
+            intended = self.reviewed_subtitle.get("deferred_output")
+            if not isinstance(intended, str) or not intended or self.reviewed_output_for(source) != draft:
+                return None
+            published = Path(intended)
+            allowed_dirs = {source.resolve().parent}
+            if media:
+                allowed_dirs.add(Path(media).resolve().parent)
+            if (not published.is_absolute() or published.parent not in allowed_dirs
+                    or published.suffix.lower() not in (".srt", ".ass") or published.is_symlink()):
+                return None
         if draft == published or source.resolve() in (draft, published):
             return None
         return draft, published

@@ -339,7 +339,7 @@ class BatchProcessInterface(QWidget):
         )
 
         if is_needs_review:
-            review_action = Action(FIF.EDIT, "打开审校补翻")
+            review_action = Action(FIF.EDIT, "打开字幕审校")
             review_action.triggered.connect(lambda: self._open_task_in_review(file_path))
             menu.addAction(review_action)
 
@@ -418,8 +418,13 @@ class BatchProcessInterface(QWidget):
             task = self.batch_thread.current_tasks.get(file_path)
             stale = len(getattr(task, "stale_rows", ()))
             label = f"待审校 · 缺译 {max(0, missing_count - stale)} · 过期 {stale}" if stale else f"待补翻（{missing_count} 行）"
+            risks = getattr(task, "hallucination_rows", ())
+            if risks:
+                label = (f"{label} · " if missing_count else "待审校 · ") + f"疑似幻觉 {len(risks)} 行"
             status_item.setText(self.tr(label))
             lines = []
+            if risks:
+                lines.append(f"高风险幻觉待确认：第 {', '.join(risks[:12])} 行")
             if task and task.untranslated_rows:
                 lines.append(f"缺译或译文已过期：第 {', '.join(task.untranslated_rows[:12])} 行")
             if task and task.review_rows:
@@ -428,7 +433,7 @@ class BatchProcessInterface(QWidget):
                     for entry in task.review_rows[:10]
                     if entry.get("row_key")
                 )
-            lines.append("双击打开审校，修订后点「保存并继续此批量任务」")
+            lines.append("双击打开审校，点「保存并继续此批量任务」核查并确认")
             status_item.setToolTip("\n".join(lines))
             self.task_table.cellWidget(row, 2).setValue(66)
         self._save_queue()
@@ -486,11 +491,14 @@ class BatchProcessInterface(QWidget):
             task = self.batch_thread.current_tasks.get(file_path)
             if notify and task is not None and task.status == BatchTaskStatus.FAILED and task.error_message:
                 InfoBar.warning(self.tr("无法继续合成"), task.error_message, duration=4500, parent=self)
+            elif notify and task is not None and task.hallucination_rows:
+                InfoBar.warning("仍有疑似幻觉待确认", "双击打开审校，点「保存并继续此批量任务」集中处理。",
+                                duration=4500, parent=self)
             elif notify and task is not None and task.untranslated_rows:
                 rows_preview = ", ".join(task.untranslated_rows[:10])
                 InfoBar.warning(
                     title="仍有缺译或过期译文",
-                    content=f"第 {rows_preview} 行需要补翻或重译，请右键「打开审校补翻」修订并保存后再继续合成",
+                    content=f"第 {rows_preview} 行需要补翻或重译，请右键「打开字幕审校」修订并保存后再继续合成",
                     duration=4500,
                     position=InfoBarPosition.TOP,
                     parent=self,
@@ -608,6 +616,7 @@ class BatchProcessInterface(QWidget):
                 "review_before_synthesis": task.review_before_synthesis,
                 "untranslated_rows": list(task.untranslated_rows),
                 "stale_rows": list(task.stale_rows),
+                "hallucination_rows": list(task.hallucination_rows),
                 "review_rows": list(task.review_rows),
                 "error": task.error_message,
                 "subtitle_config": subtitle,
@@ -645,6 +654,7 @@ class BatchProcessInterface(QWidget):
                     task.synthesis_only = bool(entry.get("synthesis_only"))
                     task.untranslated_rows = list(entry.get("untranslated_rows") or [])
                     task.stale_rows = list(entry.get("stale_rows") or [])
+                    task.hallucination_rows = list(entry.get("hallucination_rows") or [])
                     task.review_rows = list(entry.get("review_rows") or [])
                     task.error_message = str(entry.get("error") or "")
                     if entry.get("subtitle_config"):

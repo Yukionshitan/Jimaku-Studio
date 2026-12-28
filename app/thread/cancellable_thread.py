@@ -72,12 +72,8 @@ class CancellableThread(QThread):
         self.requestInterruption()
 
     @classmethod
-    def stop_pending(cls, *, wait=False):
-        """Cancel the entire snapshot before joining any one worker.
-
-        Poll with wait(0) during normal close. Only block if Qt is already
-        leaving its event loop and another timer tick is impossible.
-        """
+    def stop_pending(cls):
+        """Cancel the entire snapshot and poll without blocking the UI thread."""
         workers = []
         for worker in tuple(_running_threads):
             if not isinstance(worker, cls):
@@ -88,10 +84,6 @@ class CancellableThread(QThread):
             if worker.isRunning() and not worker.cancel_token.event.is_set():
                 worker.stop()
             workers.append(worker)
-        if wait:
-            for worker in workers:
-                worker.wait()
-            return False
         return any(not worker.wait(0) for worker in workers)
 
 

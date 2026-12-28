@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from urllib.parse import urlparse
 
-from PyQt5.QtCore import QThread, QSize, QStandardPaths, Qt, pyqtSignal
+from PyQt5.QtCore import QThread, QSize, QStandardPaths, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -1145,6 +1145,24 @@ class TaskCreationInterface(QWidget):
         if callback is not None and not cancelled:
             callback(*values)
 
+    @pyqtSlot(str, str)
+    def _download_succeeded(self, video, subtitle):
+        self._complete_download(self.sender(), self.on_video_download_finished, video, subtitle)
+
+    @pyqtSlot(int, str)
+    def _download_progress(self, value, status):
+        thread = self.sender()
+        if thread in self._download_threads and thread not in self._cancelled_downloads:
+            self.on_create_task_progress(value, status)
+
+    @pyqtSlot(str)
+    def _download_failed(self, error):
+        self._complete_download(self.sender(), self.on_create_task_error, error)
+
+    @pyqtSlot()
+    def _download_ended(self):
+        self._complete_download(self.sender())
+
     def _process_url(self, url):
         if any(thread.url == url for thread in self._download_threads):
             return
@@ -1161,12 +1179,13 @@ class TaskCreationInterface(QWidget):
         thread = VideoDownloadThread(url, cfg.work_dir.value)
         self.video_download_thread = thread
         self._download_threads.add(thread)
-        thread.download_finished.connect(lambda *paths: self._complete_download(thread, self.on_video_download_finished, *paths))
-        thread.progress.connect(lambda value, status: self.on_create_task_progress(value, status)
-                                if thread in self._download_threads and thread not in self._cancelled_downloads else None)
-        thread.error.connect(lambda error: self._complete_download(thread, self.on_create_task_error, error))
-        thread.cancelled.connect(lambda: self._complete_download(thread))
-        QThread.finished.__get__(thread).connect(lambda: self._complete_download(thread))
+        # Qt drops queued calls to these slots when the page is destroyed.
+        self.destroyed.connect(thread.stop)
+        thread.download_finished.connect(self._download_succeeded)
+        thread.progress.connect(self._download_progress)
+        thread.error.connect(self._download_failed)
+        thread.cancelled.connect(self._download_ended)
+        QThread.finished.__get__(thread).connect(self._download_ended)
         self.download_error.clear()
         self.on_create_task_progress(0, self.tr("正在准备下载"))
         self._update_download_ui()

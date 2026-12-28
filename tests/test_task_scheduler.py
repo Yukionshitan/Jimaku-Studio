@@ -278,6 +278,77 @@ class TaskSchedulerCoreTests(unittest.TestCase):
         self.assertEqual(ran, ["n1"])
 
 
+class BatchRestartTests(unittest.TestCase):
+    def test_clear_then_requeue_while_old_dispatch_is_still_running(self):
+        entered, release = threading.Event(), threading.Event()
+        started = []
+        batch = BatchProcessThread()
+        old = BatchTask("same.mp4", BatchTaskType.TRANSCRIBE)
+        new = BatchTask("same.mp4", BatchTaskType.TRANSCRIBE)
+
+        def dispatch(task, generation):
+            started.append(task)
+            if task is old:
+                entered.set()
+                release.wait(5)
+
+        with patch.object(batch, "_prepare_entry_stage", return_value=(ResourceLane.GPU, "transcribe")), \
+                patch.object(batch, "_handle_transcribe_task", side_effect=dispatch):
+            try:
+                self.assertTrue(batch.add_task(old))
+                self.assertTrue(entered.wait(3))
+                batch.stop_all()
+                self.assertTrue(batch.isRunning())
+                self.assertTrue(batch.add_task(new))
+                release.set()
+                self.assertTrue(_settle(lambda: len(started) == 2))
+                self.assertEqual(started, [old, new])
+                self.assertTrue(old.cancelled)
+                self.assertFalse(new.cancelled)
+            finally:
+                release.set()
+                batch.stop_all()
+                batch.wait(3000)
+
+    def test_add_after_loop_return_restarts_once_unless_cleared_again(self):
+        for clear_again in (False, True):
+            with self.subTest(clear_again=clear_again):
+                returning, release = threading.Event(), threading.Event()
+
+                class SlowExitBatch(BatchProcessThread):
+                    def run(self):
+                        super().run()
+                        returning.set()
+                        release.wait(5)
+
+                batch = SlowExitBatch()
+                started = []
+                with patch.object(batch, "_prepare_entry_stage", return_value=(ResourceLane.GPU, "transcribe")), \
+                        patch.object(batch, "_handle_transcribe_task",
+                                     side_effect=lambda task, generation: started.append(task.file_path)):
+                    try:
+                        batch.add_task(BatchTask("old.mp4", BatchTaskType.TRANSCRIBE))
+                        self.assertTrue(_settle(lambda: bool(started)))
+                        batch.stop_all(wait_for_scheduler=False)
+                        self.assertTrue(returning.wait(3))
+                        batch.add_task(BatchTask("new.mp4", BatchTaskType.TRANSCRIBE))
+                        if clear_again:
+                            batch.stop_all(wait_for_scheduler=False)
+                        release.set()
+                        self.assertTrue(batch.wait(3000))
+                        _qt_app.processEvents()
+                        if clear_again:
+                            self.assertFalse(batch.isRunning())
+                            self.assertEqual(started, ["old.mp4"])
+                        else:
+                            self.assertTrue(_settle(lambda: len(started) == 2))
+                            self.assertEqual(started, ["old.mp4", "new.mp4"])
+                    finally:
+                        release.set()
+                        batch.stop_all()
+                        batch.wait(3000)
+
+
 class BatchPipelineOverlapTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

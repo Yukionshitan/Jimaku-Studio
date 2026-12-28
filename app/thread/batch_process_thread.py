@@ -1,5 +1,5 @@
 from typing import Dict, Optional
-from PyQt5.QtCore import QThread, pyqtSignal, Qt
+from PyQt5.QtCore import QThread, pyqtSignal, pyqtSlot, Qt
 import os
 from pathlib import Path
 import queue
@@ -111,6 +111,7 @@ class BatchProcessThread(QThread):
         self.current_tasks: Dict[str, BatchTask] = {}
         self.max_concurrent_tasks = self.scheduler.effective_capacity(ResourceLane.GPU)
         self.is_running = False
+        self.finished.connect(self._start_if_needed, Qt.QueuedConnection)
         self.factory = TaskFactory()
         self.threads = []  # 保存所有创建的线程
         self._retiring_threads = set()
@@ -290,12 +291,21 @@ class BatchProcessThread(QThread):
         if task.review_before_synthesis is None:
             task.review_before_synthesis = bool(cfg.review_before_synthesis.value)
         self.current_tasks[task.file_path] = task
-        self.task_queue.put(task)
-        self.scheduler.notify()
-        if not self.isRunning():
-            self.is_running = True
-            self.start()
+        self._enqueue(task)
         return True
+
+    def _enqueue(self, task: BatchTask):
+        self.task_queue.put(task)
+        self.is_running = True
+        self.scheduler.notify()
+        self._start_if_needed()
+
+    @pyqtSlot()
+    def _start_if_needed(self):
+        # The previous loop may have passed its last while check but not yet
+        # finished. Recheck on the owner thread after native finished, too.
+        if self.is_running and not self.isRunning() and not self.task_queue.empty():
+            self.start()
 
     def run(self):
         while self.is_running:
@@ -922,11 +932,7 @@ class BatchProcessThread(QThread):
         task.synthesis_only = True
         task.force_synthesis = bool(force)
         task.status = BatchTaskStatus.WAITING
-        self.task_queue.put(task)
-        self.scheduler.notify()
-        if not self.isRunning():
-            self.is_running = True
-            self.start()
+        self._enqueue(task)
         return True
 
     @stage_transition

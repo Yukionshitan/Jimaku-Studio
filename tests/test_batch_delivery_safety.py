@@ -73,6 +73,7 @@ class BatchDeliveryTests(unittest.TestCase):
     def test_recheck_after_enqueue(self):
         with patch.object(self.worker, "isRunning", return_value=True):
             self.assertTrue(self.worker.resume_synthesis(str(self.video), force=True))
+            self.assertTrue(self.worker.is_running)
             self.set_basis("source_changed")
             with patch.object(self.worker, "_start_full_process_synthesis") as start:
                 self.worker._process_task(self.worker.task_queue.get_nowait())

@@ -4,14 +4,14 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
-from PyQt5.QtCore import QAbstractTableModel, QEvent, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5 import sip
+from PyQt5.QtCore import QAbstractTableModel, QEvent, QRectF, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QBrush, QColor, QDragEnterEvent, QDropEvent, QFont, QFontMetrics, QKeySequence, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemDelegate,
@@ -195,6 +195,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         self._retranslate_applied_count = 0
         self._retranslate_rejected_count = 0
         self._last_bottom_error = ""
+        self.video_player = None
         self._owns_audition_controller = audition_controller is None
         self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-sub-audition-"
@@ -1920,6 +1921,8 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         event.accept()
 
     def closeEvent(self, event):
+        if self.video_player is not None and not sip.isdeleted(self.video_player):
+            self.video_player.close()
         self.dialog_coordinator.close()
         for cfg_item, slot in (
             (cfg.need_translate, self._sync_translation_controls),
@@ -2001,45 +2004,71 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
 
     def show_video_player(self):
         """显示视频播放器窗口"""
-        try:
-            from ..components.MyVideoWidget import MyVideoWidget
-        except (ImportError, OSError, SystemExit):
-            InfoBar.warning(
-                self.tr("视频播放器不可用"),
-                self.tr("请检查 python-vlc 和 64 位 VLC 是否已安装，或使用字幕审校页的试听功能。"),
-                duration=5000, parent=self,
-            )
-            return
-
-        self.video_player = MyVideoWidget()
-        self.video_player.resize(800, 600)
-
-        def signal_update():
-            if not self.model._data:
+        player = self.video_player
+        creating = player is None or sip.isdeleted(player)
+        if creating:
+            try:
+                from ..components.MyVideoWidget import MyVideoWidget
+            except (ImportError, OSError, SystemExit):
+                InfoBar.warning(
+                    self.tr("视频播放器不可用"),
+                    self.tr("请检查 python-vlc、64 位 VLC 和 PyQt5.QtMultimedia 是否已安装，或使用字幕审校页的试听功能。"),
+                    duration=5000, parent=self,
+                )
                 return
-            subtitle_style_srt = get_subtitle_style(cfg.subtitle_style_name.value)
-            temp_srt_path = os.path.join(tempfile.gettempdir(), "temp_subtitle.ass")
-            asr_data = ASRData.from_json(self.model._data)
-            asr_data.save(
-                temp_srt_path,
+            try:
+                player = MyVideoWidget(self)
+            except Exception as error:
+                InfoBar.warning(self.tr("视频播放器不可用"), str(error), duration=5000, parent=self)
+                return
+            self.video_player = player
+            player.closed.connect(self._video_closed)
+            player.subtitle_refresh_requested.connect(self._refresh_video_subtitles)
+            signalBus.subtitle_layout_changed.connect(player.subtitle_refresh_requested)
+            self.model.dataChanged.connect(player.subtitle_refresh_requested)
+            self.model.layoutChanged.connect(player.subtitle_refresh_requested)
+            self.model.modelReset.connect(player.subtitle_refresh_requested)
+            self.workspace.project_loaded.connect(player.close)
+            self.workspace.media_link_changed.connect(player.close)
+
+        path = self._resolve_audition_media() or getattr(self.task, "file_path", None)
+        if path:
+            url = QUrl.fromLocalFile(str(path))
+            if player.player.source() != url and not player.setVideo(url):
+                player.close()
+                InfoBar.warning(self.tr("视频加载失败"), str(path), duration=5000, parent=self)
+                return
+        if creating:
+            player.subtitle_refresh_requested.emit()
+        player.show()
+        player.raise_()
+        player.activateWindow()
+        player.play()
+
+    @pyqtSlot()
+    def _video_closed(self):
+        if self.sender() is self.video_player:
+            self.video_player = None
+
+    @pyqtSlot()
+    def _refresh_video_subtitles(self):
+        player = self.video_player
+        if player is None or sip.isdeleted(player) or self.workspace.replacing_project_rows:
+            return
+        if self.sender() is not player:
+            return
+        try:
+            if not self.model._data:
+                player.clearPreviewSubtitle()
+                return
+            ASRData.from_json(self.model._data).save(
+                player.subtitle_path,
                 layout=self.project_service.delivery_layout,
-                ass_style=subtitle_style_srt,
+                ass_style=get_subtitle_style(cfg.subtitle_style_name.value),
             )
-            signalBus.add_subtitle(temp_srt_path)
-
-        # 如果有字幕文件,则添加字幕
-        signal_update()
-
-        signalBus.subtitle_layout_changed.connect(signal_update)
-        self.model.dataChanged.connect(signal_update)
-        self.model.layoutChanged.connect(signal_update)
-
-        # 如果有关联的视频文件,则自动加载
-        if self.task and hasattr(self.task, "file_path") and self.task.file_path:
-            self.video_player.setVideo(QUrl.fromLocalFile(self.task.file_path))
-
-        self.video_player.show()
-        self.video_player.play()
+            player.addSubtitle(player.subtitle_path)
+        except Exception as error:
+            InfoBar.warning(self.tr("视频字幕预览失败"), str(error), duration=5000, parent=self)
 
     def on_subtitle_clicked(self, index):
         """Selecting a subtitle cell never auto-plays audio; playback starts only on explicit 试听."""

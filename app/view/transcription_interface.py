@@ -917,13 +917,9 @@ class TranscriptionInterface(QWidget):
         if job is not None:
             job.stop()
 
-    def ocr_shutdown_pending(self, *, wait=False):
+    def ocr_shutdown_pending(self):
         job = self.video_info_card.ocr_job
-        if job is None or job.process.state() == QProcess.NotRunning:
-            return False
-        if wait:
-            job.process.waitForFinished(-1)
-        return job.process.state() != QProcess.NotRunning
+        return job is not None and job.process.state() != QProcess.NotRunning
 
     def closeEvent(self, event):
         self.video_info_thread = None

@@ -1,14 +1,15 @@
 # coding:utf-8
+import logging
 import sys
+import time
 from enum import Enum
 from pathlib import Path
 
 import vlc
-from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QTemporaryDir, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
 
-# from qfluentwidgets.multimedia.media_player import MediaPlayer, MediaPlayerBase
 from qfluentwidgets.common.icon import FluentIcon
 from qfluentwidgets.common.style_sheet import FluentStyleSheet
 from qfluentwidgets.components.widgets.label import CaptionLabel
@@ -125,25 +126,25 @@ class MediaPlayerBase(QObject):
 
 
 class MediaPlayer(MediaPlayerBase):
+    playbackFailed = pyqtSignal()
+
     def __init__(self, parent=None):
-        # 确保在主线程中初始化
-        if parent:
-            super().__init__(parent)
-        else:
-            super().__init__()
-
-        # 修改 VLC 参数以减少警告
-        vlc_args = [
-            "--no-xlib",
-            "--quiet",
-        ]
-
-        # 在主线程中创建 VLC 实例
-        self.moveToThread(QApplication.instance().thread())
-        self.instance = vlc.Instance(vlc_args)
-        self._player = self.instance.media_player_new()
+        super().__init__(parent)
+        self.instance = vlc.Instance(["--no-xlib", "--quiet"])
+        if not self.instance:
+            raise RuntimeError("VLC 初始化失败")
+        try:
+            self._player = self.instance.media_player_new()
+            if not self._player:
+                raise RuntimeError("无法创建 VLC 播放器")
+        except Exception:
+            self.instance.release()
+            raise
         self._media = None
         self._source = None
+        self._segment_end = None
+        self._seek_origin = None
+        self._seek_deadline = 0.0
         self._playback_rate = 1.0
 
         # 创建定时器用于更新状态
@@ -156,27 +157,61 @@ class MediaPlayer(MediaPlayerBase):
         self._last_position = 0
         self._last_duration = 0
         self._last_volume = 100
+        if parent is not None:
+            parent.destroyed.connect(self.release)
 
+    @pyqtSlot()
+    def release(self):
+        """Stop polling and release native handles before the window disappears."""
+        if self._player is None:
+            return
+        self._update_timer.stop()
+        self._segment_end = None
+        player, media, instance = self._player, self._media, self.instance
+        self._player = self._media = self.instance = self._source = None
+        for handle, method in ((player, "stop"), (player, "release"),
+                               (media, "release"), (instance, "release")):
+            if handle is not None:
+                try:
+                    getattr(handle, method)()
+                except Exception:
+                    logging.getLogger(__name__).exception("VLC 资源清理失败")
+
+    @pyqtSlot()
     def _on_timer_update(self):
         """定时更新状态并发送信号"""
-        if self._player:
-            # 更新位置
+        if not self._player:
+            return
+        try:
             position = self._player.get_time()
-            if position != self._last_position:
-                self._last_position = position
-                self.positionChanged.emit(position)
-
-            # 更新时长
             duration = self._player.get_length()
-            if duration != self._last_duration:
-                self._last_duration = duration
-                self.durationChanged.emit(duration)
-
-            # 更新音量
             volume = self._player.audio_get_volume()
-            if volume != self._last_volume:
-                self._last_volume = volume
-                self.volumeChanged.emit(volume)
+            # VLC can keep advancing the old timeline during a backward seek.
+            # Bound the wait in case the backend never acknowledges the seek.
+            if self._segment_end is not None:
+                if self._seek_origin is not None and 0 <= position < self._seek_origin:
+                    self._seek_origin = None
+                if self._seek_origin is not None:
+                    if time.monotonic() >= self._seek_deadline:
+                        self.pause()
+                elif position >= self._segment_end:
+                    self.pause()
+        except Exception:
+            logging.getLogger(__name__).exception("VLC 播放状态读取失败")
+            self.release()
+            self.mediaStatusChanged.emit(MediaStatus.InvalidMedia)
+            self.playbackFailed.emit()
+            return
+
+        if position != self._last_position:
+            self._last_position = position
+            self.positionChanged.emit(position)
+        if duration != self._last_duration:
+            self._last_duration = duration
+            self.durationChanged.emit(duration)
+        if volume != self._last_volume:
+            self._last_volume = volume
+            self.volumeChanged.emit(volume)
 
     def isPlaying(self):
         return bool(self._player and self._player.is_playing())
@@ -255,30 +290,51 @@ class MediaPlayer(MediaPlayerBase):
             return None
 
     def pause(self):
-        self._player.pause()
+        self._segment_end = None
+        if self._player:
+            self._player.set_pause(1)
 
     def play(self):
-        self._player.play()
+        if self._player:
+            self._player.play()
 
     def stop(self):
-        self._player.stop()
+        self._segment_end = None
+        if self._player:
+            self._player.stop()
 
     def playbackRate(self) -> float:
         return self._playback_rate
 
     def setPosition(self, position: int):
+        self._segment_end = None
         if self._player:
             self._player.set_time(position)
             self.positionChanged.emit(position)
 
-    def setSource(self, media: QUrl):
+    def setSource(self, media: QUrl) -> bool:
         """设置媒体源时重置状态"""
+        if not self._player:
+            return False
         path = media.toLocalFile() or media.toString()
-        self._media = self.instance.media_new(path)
-        self._player.set_media(self._media)
+        new_media = self.instance.media_new(path)
+        if not new_media:
+            self.mediaStatusChanged.emit(MediaStatus.InvalidMedia)
+            return False
+        try:
+            if self._media is not None:
+                self.stop()
+            self._player.set_media(new_media)
+        except Exception:
+            new_media.release()
+            raise
+        if self._media is not None:
+            self._media.release()
+        self._media = new_media
         self._source = media
         self.sourceChanged.emit(media)
         self.mediaStatusChanged.emit(self.mediaStatus())
+        return True
 
     def setPlaybackRate(self, rate: float):
         if self._player:
@@ -300,7 +356,7 @@ class MediaPlayer(MediaPlayerBase):
         return None  # VLC不需要这个
 
     def setVideoOutput(self, output: QObject) -> None:
-        if isinstance(output, QObject) and hasattr(output, "winId"):
+        if self._player and isinstance(output, QObject) and hasattr(output, "winId"):
             self._player.set_hwnd(output.winId())
 
     def hasMedia(self):
@@ -321,23 +377,11 @@ class MediaPlayer(MediaPlayerBase):
         if start_time < 0 or end_time > self.duration() or start_time >= end_time:
             return
 
-        # 创建事件管理器
-        event_manager = self._player.event_manager()
-
-        def on_time_changed(event):
-            # 当播放位置到达结束时间时停止播放
-            if self.position() >= end_time:
-                self.pause()
-                # 移除事件监听器
-                event_manager.event_detach(vlc.EventType.MediaPlayerTimeChanged)
-
-        # 注册时间变化事件
-        event_manager.event_attach(
-            vlc.EventType.MediaPlayerTimeChanged, on_time_changed
-        )
-
-        # 设置开始位置并播放
+        origin = self.position()
         self.setPosition(start_time)
+        self._seek_origin = origin if origin >= end_time else None
+        self._seek_deadline = time.monotonic() + 1.0
+        self._segment_end = end_time
         self.play()
 
     def add_subtitle(self, subtitle_file: str) -> bool:
@@ -466,17 +510,24 @@ class StandardMediaPlayBar(MediaPlayBarBase):
         h = int(time / 3600)
         return f"{h}:{m:02}:{s:02}"
 
-    def closeEvent(self, event):
-        self.release()
-        super().closeEvent(event)
-
 
 class MyVideoWidget(QWidget):
     """Video widget"""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    closed = pyqtSignal()
+    subtitle_refresh_requested = pyqtSignal()
 
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Window)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        try:
+            self._init_player()
+        except Exception:
+            # Even a partially constructed window is owned by the parent.
+            self.deleteLater()
+            raise
+
+    def _init_player(self):
         # 设置初始窗口大小
         self.resize(800, 600)
         self.setWindowTitle(APP_NAME)
@@ -507,6 +558,10 @@ class MyVideoWidget(QWidget):
 
         # 设置字幕文件
         self.subtitle_file = None
+        self._preview_dir = QTemporaryDir()
+        if not self._preview_dir.isValid():
+            raise OSError(self._preview_dir.errorString())
+        self.subtitle_path = self._preview_dir.filePath("preview.ass")
 
         # 创建垂直布局
         self.vBoxLayout = QVBoxLayout(self)
@@ -517,6 +572,7 @@ class MyVideoWidget(QWidget):
 
         # 创建播放器并传入优化参数
         self.vlc_player = MediaPlayer(self)
+        self.vlc_player.playbackFailed.connect(self.close)
 
         # 设置新的播放器
         self.playBar.setMediaPlayer(self.vlc_player)
@@ -548,36 +604,54 @@ class MyVideoWidget(QWidget):
         signalBus.video_segment_play.connect(self.playSegment)
         signalBus.video_subtitle_added.connect(self.addSubtitle)
 
+    @pyqtSlot(str)
     def addSubtitle(self, subtitle_file: str):
         """添加字幕文件的内部方法"""
         self.subtitle_file = subtitle_file
         self.vlc_player.add_subtitle(subtitle_file)
 
-    def setVideo(self, url: QUrl):
+    def clearPreviewSubtitle(self):
+        if self.subtitle_file == self.subtitle_path:
+            self.subtitle_file = None
+            self.vlc_player.set_subtitle_track(-1)
+
+    @pyqtSlot(QUrl)
+    def setVideo(self, url: QUrl) -> bool:
         """设置视频源
 
         Args:
             url: 视频文件的 QUrl
         """
+        try:
+            if not self.vlc_player.setSource(url):
+                return False
+        except Exception:
+            logging.getLogger(__name__).exception("VLC 视频加载失败")
+            self.vlc_player.mediaStatusChanged.emit(MediaStatus.InvalidMedia)
+            return False
         self.setWindowTitle(url.fileName())
-        self.vlc_player.setSource(url)
         if self.subtitle_file:
             self.vlc_player.add_subtitle(self.subtitle_file)
         # 隐藏提示标签
         self.tipLabel.hide()
+        return True
 
+    @pyqtSlot()
     def play(self):
         """播放视频"""
         self.playBar.play()
 
+    @pyqtSlot()
     def pause(self):
         """暂停视频"""
         self.playBar.pause()
 
+    @pyqtSlot()
     def stop(self):
         """停止视频"""
         self.playBar.stop()
 
+    @pyqtSlot(int, int)
     def playSegment(self, start_time: int, end_time: int):
         """播放指定时间段的视频
 
@@ -590,6 +664,11 @@ class MyVideoWidget(QWidget):
     def hideEvent(self, e):
         self.stop()
         e.accept()
+
+    def closeEvent(self, event):
+        self.vlc_player.release()
+        self.closed.emit()
+        super().closeEvent(event)
 
     def wheelEvent(self, e):
         return
@@ -641,8 +720,8 @@ class MyVideoWidget(QWidget):
                 self.vlc_player.add_subtitle(url.toLocalFile())
             elif file_path.endswith((".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv")):
                 # 处理视频文件
-                self.setVideo(url)
-                self.play()
+                if self.setVideo(url):
+                    self.play()
                 break  # 只处理第一个视频文件
 
     def eventFilter(self, obj, event):

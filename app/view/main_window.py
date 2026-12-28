@@ -2,7 +2,7 @@ import logging
 import os
 import threading
 
-from PyQt5.QtCore import QSize, QTimer, Qt
+from PyQt5.QtCore import QEventLoop, QSize, QTimer, Qt
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy
 from qfluentwidgets import FluentIcon as FIF
@@ -71,6 +71,11 @@ class MainWindow(FluentWindow):
         self._close_retry = QTimer(self)
         self._close_retry.setSingleShot(True)
         self._close_retry.timeout.connect(self.close)
+        self._shutdown_prompt = None
+        self._shutdown_timeout = QTimer(self)
+        self._shutdown_timeout.setInterval(10_000)
+        self._shutdown_timeout.setSingleShot(True)
+        self._shutdown_timeout.timeout.connect(self._offer_shutdown_choice)
         QApplication.instance().aboutToQuit.connect(self._finish_shutdown)
         if self._close_on_ready:
             self._close_retry.start(0)
@@ -354,32 +359,68 @@ class MainWindow(FluentWindow):
         self._exit_confirmed = True
         self._task_timer.stop()
         self.setEnabled(False)
+        self._shutdown_timeout.start()
         self.batchProcessInterface.begin_shutdown()
         self.settingInterface.stop_background_tasks()
         self.subtitleStyleInterface.stop_background_tasks()
         self.homeInterface.begin_shutdown()
 
-    def _shutdown_pending(self, *, wait=False):
+    def _shutdown_pending(self):
         # Check the producer first: it may still be constructing a worker
         # inside a slow media probe when stop_all() returns.
         scheduler = self.batchProcessInterface.batch_thread
-        scheduler_done = scheduler.wait() if wait else scheduler.wait(0)
-        workers_pending = CancellableThread.stop_pending(wait=wait)
-        ocr_pending = self.homeInterface.transcription_interface.ocr_shutdown_pending(wait=wait)
-        if wait:
-            self._cleanup_thread.join()
+        scheduler_done = scheduler.wait(0)
+        workers_pending = CancellableThread.stop_pending()
+        ocr_pending = self.homeInterface.transcription_interface.ocr_shutdown_pending()
         return not scheduler_done or workers_pending or ocr_pending or self._cleanup_thread.is_alive()
+
+    def _offer_shutdown_choice(self):
+        if self._pages_closed or self._shutdown_prompt is not None or not self._shutdown_pending():
+            return
+        prompt = QMessageBox(self)
+        self._shutdown_prompt = prompt
+        prompt.setAttribute(Qt.WA_DeleteOnClose)
+        prompt.setAttribute(Qt.WA_QuitOnClose, False)
+        prompt.setWindowTitle(self.tr("后台任务仍在停止"))
+        prompt.setIcon(QMessageBox.Warning)
+        prompt.setText(self.tr("后台任务尚未结束。强制退出可能导致未保存的修改丢失或输出文件不完整。"))
+        wait = prompt.addButton(self.tr("继续等待"), QMessageBox.RejectRole)
+        prompt.addButton(self.tr("强制退出"), QMessageBox.DestructiveRole)
+        prompt.setDefaultButton(wait)
+        prompt.setEscapeButton(wait)
+        prompt.finished.connect(self._shutdown_choice_made)
+        prompt.show()
+
+    def _shutdown_choice_made(self):
+        prompt = self._shutdown_prompt
+        self._shutdown_prompt = None
+        if self._pages_closed or not self._shutdown_pending():
+            return
+        if prompt.buttonRole(prompt.clickedButton()) == QMessageBox.DestructiveRole:
+            # Only an explicit force exit may bypass Qt teardown with live threads.
+            self.stop()
+            os._exit(1)
+        self._shutdown_timeout.start()
 
     def _finish_shutdown(self):
         # A direct QApplication.quit() can bypass closeEvent entirely.
         self._begin_shutdown()
-        self._shutdown_pending(wait=True)
+        self._close_retry.stop()
+        # Keep processing timers, QProcess completion and the timeout choice
+        # until all native workers have stopped, even during aboutToQuit.
+        loop = QEventLoop()
+        while self._shutdown_pending():
+            QTimer.singleShot(100, loop.quit)
+            loop.exec_()
         self._close_pages()
 
     def _close_pages(self):
         if self._pages_closed:
             return
         self._pages_closed = True
+        self._shutdown_timeout.stop()
+        if self._shutdown_prompt is not None:
+            self._shutdown_prompt.reject()
         for page in (self.homeInterface, self.glossaryInterface, self.logInterface,
                      self.batchProcessInterface, self.subtitleStyleInterface, self.settingInterface):
             page.close()

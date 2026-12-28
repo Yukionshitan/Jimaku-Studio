@@ -459,10 +459,21 @@ class MatchedGlossaryRule:
     status: str = "user_verified"
     reading: str = ""
     matched_samples: Tuple[str, ...] = ()
+    aliases: Tuple[str, ...] = ()
 
     @property
     def is_verified(self) -> bool:
         return self.status == "user_verified"
+
+
+def trusted_web_term(item: Any) -> bool:
+    return (
+        _attr(item, "status") == "web_verified"
+        and _attr(item, "trust_level") in ("high", "highest")
+        and _attr(item, "match_mode", "literal") == "literal"
+        and bool(_attr(item, "enabled", True))
+        and not _attr(item, "superseded_by")
+    )
 
 
 def _unpack_glossary_entry(item: Any) -> Optional[Tuple[str, str, str, str, str, str, bool]]:
@@ -479,7 +490,9 @@ def _unpack_glossary_entry(item: Any) -> Optional[Tuple[str, str, str, str, str,
     mode = normalize_match_mode(_attr(item, "match_mode", "literal"))
     status = str(_attr(item, "status", "user_verified") or "user_verified").strip()
     reading = str(_attr(item, "reading", "") or "").strip()
-    enabled = bool(_attr(item, "enabled", True))
+    enabled = bool(_attr(item, "enabled", True)) and not _attr(item, "superseded_by")
+    if status == "web_verified":
+        enabled = enabled and trusted_web_term(item)
     return (src, tgt or src, note, mode, status, reading, enabled)
 
 
@@ -603,6 +616,8 @@ def has_unprotected_kana(
         if isinstance(term, (tuple, list)) and len(term) >= 2:
             tgt = str(term[1] or "").strip()
         else:
+            if _attr(term, "status", "user_verified") != "user_verified" and not trusted_web_term(term):
+                continue
             tgt = str(_attr(term, "target", "") or "").strip()
         if tgt and tgt in translation and glossary_entry_matches_text(term, source, dnt_rules=dnt):
             translation = translation.replace(tgt, "")
@@ -646,7 +661,7 @@ def match_glossary_for_texts(
         src, tgt, note, mode, status, reading, enabled = unpacked
         if not enabled or status == "rejected":
             continue
-        if not include_suggested and status != "user_verified":
+        if not include_suggested and status not in ("user_verified", "web_verified"):
             continue
         key = (src, tgt, mode)
         if key in seen:
@@ -664,9 +679,8 @@ def match_glossary_for_texts(
                         samples.append(sample)
         else:
             for line in searchable_lines:
-                if _literal_term_matches_in_text(src, line):
+                if src not in samples and _literal_term_matches_in_text(src, line):
                     samples.append(src)
-                    break
                 for alias in _attr(item, "aliases", ()):
                     if _literal_term_matches_in_text(alias, line) and alias not in samples:
                         samples.append(alias)
@@ -681,21 +695,25 @@ def match_glossary_for_texts(
                     status=status,
                     reading=reading,
                     matched_samples=tuple(samples),
+                    aliases=tuple(_attr(item, "aliases", ()) or ()),
                 )
             )
 
-    matched.sort(key=lambda r: (0 if r.is_verified else 1, -len(r.source), r.source))
+    matched.sort(key=lambda r: ({"user_verified": 0, "web_verified": 1}.get(r.status, 2), -len(r.source), r.source))
     return matched
 
 
 def format_batch_glossary_prompt(matched_rules: Sequence[MatchedGlossaryRule]) -> str:
     """Format per-batch matched glossary entries into crisp verified & advisory prompt sections."""
     verified = [r for r in matched_rules if r.is_verified]
-    suggested = [r for r in matched_rules if not r.is_verified]
+    web = [r for r in matched_rules if r.status == "web_verified"]
+    suggested = [r for r in matched_rules if r.status == "model_suggested"]
     sections: List[str] = []
 
     def _format_rule(r: MatchedGlossaryRule) -> str:
         meta: List[str] = []
+        if r.match_mode == "literal" and any(x != r.source for x in r.matched_samples):
+            meta.append(f"本批原文出现：{' / '.join(r.matched_samples)}")
         if r.reading:
             meta.append(f"读音：{r.reading}")
         if r.note:
@@ -711,6 +729,13 @@ def format_batch_glossary_prompt(matched_rules: Sequence[MatchedGlossaryRule]) -
         sections.append(
             "【本批命中术语对照表（已人工确认，请严格遵守）】\n"
             + "\n".join(_format_rule(r) for r in verified)
+        )
+    if web:
+        sections.append(
+            "【联网核实（以人工确认为先）】仅在语境吻合时采用对应译名。"
+            "错听别名与标准名读音差异较大或存疑时，只在译文使用核实译名，"
+            "corrected_text 必须为 null，保留原始识别。锁定原文时同样适用。\n"
+            + "\n".join(_format_rule(r) for r in web)
         )
     if suggested:
         sections.append(
@@ -746,6 +771,8 @@ def compute_batch_rules_version(
                 "m": r.match_mode,
                 "st": r.status,
                 "r": r.reading,
+                "aliases": r.aliases,
+                "samples": r.matched_samples,
             }
             for r in matched_glossary
         ],
@@ -922,7 +949,7 @@ def compute_glossary_stats(
                         )
                     if matched:
                         hits.append(row_idx)
-                        if row_tr and tgt and tgt not in row_tr:
+                        if status != "web_verified" and row_tr and tgt and tgt not in row_tr:
                             unfollowed.append(row_idx)
         stats.append(
             GlossaryTermStats(
@@ -953,8 +980,8 @@ class AffectedRowImpact:
     protect_reason: str = ""
 
 
-def _active_glossary_signature(entries: Sequence[Any]) -> Dict[Tuple[str, str], Tuple[str, str, str, Any]]:
-    sig: Dict[Tuple[str, str], Tuple[str, str, str, Any]] = {}
+def _active_glossary_signature(entries: Sequence[Any]) -> Dict[Tuple[str, str], Tuple[str, str, str, tuple, Any]]:
+    sig: Dict[Tuple[str, str], Tuple[str, str, str, tuple, Any]] = {}
     for item in entries or ():
         unpacked = _unpack_glossary_entry(item)
         if unpacked is None:
@@ -962,7 +989,7 @@ def _active_glossary_signature(entries: Sequence[Any]) -> Dict[Tuple[str, str], 
         src, tgt, note, mode, status, _reading, enabled = unpacked
         if not enabled or status == "rejected":
             continue
-        sig[(src, mode)] = (tgt, note, status, item)
+        sig[(src, mode)] = (tgt, note, status, (_reading, tuple(_attr(item, "aliases", ()) or ())), item)
     return sig
 
 
@@ -990,16 +1017,22 @@ def find_affected_rows_for_glossary_changes(
 
     changed_glossary_items: List[Tuple[str, Any, Optional[str], str]] = []
     # Added or modified rules
-    for key, (new_tgt, new_note, new_status, new_item) in new_sig.items():
+    for key, (new_tgt, new_note, new_status, new_forms, new_item) in new_sig.items():
         old_val = old_sig.get(key)
         if old_val is None:
             changed_glossary_items.append((f"{key[0]} -> {new_tgt}（新增）", new_item, new_tgt, "added"))
+        elif old_val[3] != new_forms:
+            label = f"{key[0]}（读音或别名变更）"
+            for item in (old_val[4], new_item):
+                changed_glossary_items.append((label, item, new_tgt, "modified"))
         elif old_val[0] != new_tgt or old_val[1] != new_note:
             changed_glossary_items.append((f"{key[0]}：{old_val[0]} -> {new_tgt}", new_item, new_tgt, "modified"))
-        elif old_val[2] == "model_suggested" and new_status == "user_verified" and new_tgt:
-            changed_glossary_items.append((f"{key[0]} -> {new_tgt}（人工确认）", new_item, new_tgt, "confirmed"))
+        elif old_val[2] == "model_suggested" and new_status in ("user_verified", "web_verified") and new_tgt:
+            changed_glossary_items.append((f"{key[0]} -> {new_tgt}（确认）", new_item, new_tgt, "confirmed"))
+        elif old_val[2] != new_status:
+            changed_glossary_items.append((f"{key[0]}（状态变更）", new_item, new_tgt, "modified"))
     # Removed or disabled rules
-    for key, (old_tgt, _old_note, _old_status, old_item) in old_sig.items():
+    for key, (old_tgt, _old_note, _old_status, _old_forms, old_item) in old_sig.items():
         if key not in new_sig:
             changed_glossary_items.append((f"{key[0]} -> {old_tgt}（已停用/删除）", old_item, None, "removed"))
 

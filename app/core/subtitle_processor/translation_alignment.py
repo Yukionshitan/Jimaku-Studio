@@ -837,6 +837,7 @@ def assess_content_risks(
     from app.core.subtitle_processor.cast_validator import validate_self_intro
     from app.core.subtitle_processor.term_rules import (
         find_dnt_spans,
+        trusted_web_term,
         glossary_entry_matches_text,
         glossary_target_satisfied,
         normalize_match_mode,
@@ -873,6 +874,9 @@ def assess_content_risks(
             )
             if s and t:
                 glossary_items.append((s, t, m, item))
+
+    # Web evidence can explain kana, but never mandates a translation or overrides R5.
+    web_terms = [e for e in [*(glossary_entries or ()), *(verified_glossary or ())] if trusted_web_term(e)]
 
     ja_glossary_readings: List[Tuple[str, str, str]] = []
     if is_japanese_ctx and glossary_items and _get_kakasi() is not None:
@@ -979,8 +983,13 @@ def assess_content_risks(
                 tr_for_copy_check = tr_for_copy_check.replace(sp.text, "")
             tr_for_copy_check = tr_for_copy_check.strip()
 
+        web_targets = {
+            (e.get("target") if isinstance(e, dict) else e.target)
+            for e in web_terms if glossary_entry_matches_text(e, src, dnt_rules=dnt_list)
+        }
         if (
             tr
+            and tr not in web_targets
             and src_for_copy_check
             and same_wording(tr_for_copy_check, src_for_copy_check)
             and _source_script_mismatch_for_copy(src_for_copy_check, target_language)
@@ -995,6 +1004,8 @@ def assess_content_risks(
             )
         elif _CHINESE_TARGET.search(target_language or "") and _JAPANESE_IN_ZH_TRANSLATION.search(tr):
             unchecked = tr
+            for target in sorted(filter(None, web_targets), key=len, reverse=True):
+                unchecked = unchecked.replace(target, "")
             for sp in dnt_spans:
                 unchecked = unchecked.replace(sp.text, "")
             for g_src, g_tgt, _g_mode, g_raw in glossary_items:

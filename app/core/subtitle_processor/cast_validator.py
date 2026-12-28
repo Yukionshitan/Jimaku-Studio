@@ -729,7 +729,13 @@ def validate_self_intro(
         or (max(top_r, top_v) >= HIGH_CONFIDENCE_ANCHOR_STRONG and min(top_r, top_v) >= HIGH_CONFIDENCE_ANCHOR_OTHER)
     )
     if top_score >= HIGH_CONFIDENCE_THRESHOLD and both_sides_ok and margin >= HIGH_CONFIDENCE_MARGIN:
-        canonical_ja = intro.rebuild(top_pair.role_ja, top_pair.va_ja)
+        # A show title can run into the role without punctuation. Preserve the
+        # spoken title when the remainder alone reads exactly as the role.
+        role_text = top_pair.role_ja
+        title = re.match(r"^[ァ-ヶー]{4,}(?=[一-龯々])", intro.role)
+        if title and phonetic_similarity(intro.role[title.end():], role_text, top_pair.role_reading) == 1:
+            role_text = title.group() + role_text
+        canonical_ja = intro.rebuild(role_text, top_pair.va_ja)
         updated_tr = _sync_chinese_self_intro_translation(
             current_translation, intro, top_pair, target_language
         )

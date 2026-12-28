@@ -285,6 +285,10 @@ class SettingInterface(ScrollArea):
 
         self.aboutGroup.addSettingCard(self.aboutCard)
 
+    def _configure_web_research(self):
+        from app.components.web_research_dialog import WebSettingsDialog
+        WebSettingsDialog(self.window()).exec_()
+
     def __createLLMServiceCards(self):
         """创建LLM服务相关的配置卡片"""
         self.llmServiceCard = ComboBoxSettingCard(
@@ -403,6 +407,11 @@ class SettingInterface(ScrollArea):
                 "model": model_card,
             }
 
+        self.webResearchCard = PushSettingCard(
+            self.tr("配置"), FIF.LINK, self.tr("联网术语调查"),
+            self.tr("默认关闭自动调查。可指定官网、搜索服务和可信域名。"), self.llmGroup,
+        )
+        self.webResearchCard.clicked.connect(self._configure_web_research)
         self.checkLLMConnectionCard = PushSettingCard(
             self.tr("检查连接"),
             FIF.LINK,
@@ -529,6 +538,7 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
+        self.llmGroup.addSettingCard(self.webResearchCard)
 
         self.expandLayout.setSpacing(20)
         self.expandLayout.setContentsMargins(24, 0, 24, 24)

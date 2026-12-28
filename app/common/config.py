@@ -74,6 +74,15 @@ class LanguageSerializer(ConfigSerializer):
 class Config(QConfig):
     """应用配置"""
 
+    web_research_enabled = ConfigItem("WebResearch", "Automatic", False, BoolValidator())
+    web_search_provider = OptionsConfigItem(
+        "WebResearch", "Provider", "manual", OptionsValidator(["manual", "searxng", "tavily", "brave"])
+    )
+    web_searxng_endpoint = ConfigItem("WebResearch", "SearXNG", "")
+    web_tavily_key = ConfigItem("WebResearch", "TavilyKey", "")
+    web_brave_key = ConfigItem("WebResearch", "BraveKey", "")
+    web_official_domains = ConfigItem("WebResearch", "OfficialDomains", "")
+
     # LLM配置
     llm_service = OptionsConfigItem(
         "LLM",

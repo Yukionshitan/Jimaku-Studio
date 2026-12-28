@@ -35,7 +35,7 @@ from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v8"
+SEMANTIC_REVIEW_VERSION = "semantic-v9"
 RARE_HITS = 3
 BATCH_ROWS = 100
 BATCH_CHARS = 8000

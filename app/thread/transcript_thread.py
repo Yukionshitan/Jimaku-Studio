@@ -137,6 +137,20 @@ class TranscriptThread(CancellableThread):
             pre_state, _pre_state_path = ProjectTranslationState.load(str(output_path), str(video_path))
             self._validate_output_target(output_path, video_path, config, pre_state)
 
+            if self.task.need_next_task:
+                try:
+                    from app.common.config import cfg
+                    from app.core.entities import TranslatorServiceEnum
+                    if (cfg.web_research_enabled.value and cfg.need_translate.value
+                            and cfg.translator_service.value == TranslatorServiceEnum.OPENAI):
+                        from app.core.subtitle_processor.translation_context import ProjectTranslationContext
+                        from app.core.subtitle_processor.web_research import prefetch
+                        project, _ = ProjectTranslationContext.load(str(output_path), str(video_path))
+                        if project.glossary_enabled and project.auto_glossary_enabled:
+                            prefetch(video_path, self.cancel_token.event)
+                except Exception as exc:
+                    logger.debug("跳过联网预取 (%s)", type(exc).__name__)
+
             self.progress.emit(0, self.tr("提取音频中"))
             logger.info(f"开始转换音频")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -91,6 +92,7 @@ from app.core.subtitle_processor.translation_context import (
     ProjectTranslationContext,
     format_dnt_lines,
     format_glossary_lines,
+    resolve_glossary_conflicts,
     list_saved_project_contexts,
     load_default_context,
     normalize_glossary_language,
@@ -834,10 +836,10 @@ class GlossaryWorkbenchWidget(QWidget):
         self.pivot.setCurrentItem("glossary")
         self.pivot.currentItemChanged.connect(self._on_tab_changed)
         tab_bar_row.addWidget(self.pivot)
-        tab_bar_row.addStretch(1)
         self.summary_caption = CaptionLabel("", self)
         self.summary_caption.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        tab_bar_row.addWidget(self.summary_caption)
+        self.summary_caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        tab_bar_row.addWidget(self.summary_caption, 1)
         root.addLayout(tab_bar_row)
 
         self.stack = QStackedWidget(self)
@@ -985,6 +987,10 @@ class GlossaryWorkbenchWidget(QWidget):
         ctrl.addWidget(self.auto_glossary_check)
         ctrl.addStretch(1)
         ctrl.addWidget(self.edit_extract_prompt_btn)
+        self.web_research_btn = PushButton(FIF.LINK, self.tr("联网调查"), page)
+        self.web_research_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.web_research_btn.clicked.connect(lambda: self.investigate_web())
+        ctrl.addWidget(self.web_research_btn)
         ctrl.addWidget(self.extract_now_btn)
         lay.addLayout(ctrl)
 
@@ -1040,6 +1046,9 @@ class GlossaryWorkbenchWidget(QWidget):
         self.filter_verified_btn = SoftToggleButton(
             self.tr("人工确认"), parent=page, tone="success", pill=True, show_dot=True, compact=True
         )
+        self.filter_web_btn = SoftToggleButton(
+            self.tr("联网核实"), parent=page, tone="info", pill=True, compact=True
+        )
         self.filter_suggested_btn = SoftToggleButton(
             self.tr("自动待核对"), parent=page, tone="info", pill=True, show_dot=True, compact=True
         )
@@ -1055,6 +1064,7 @@ class GlossaryWorkbenchWidget(QWidget):
         self._filter_buttons = {
             "all": self.filter_all_btn,
             "verified": self.filter_verified_btn,
+            "web": self.filter_web_btn,
             "suggested": self.filter_suggested_btn,
             "unfollowed": self.filter_unfollowed_btn,
         }
@@ -1080,7 +1090,7 @@ class GlossaryWorkbenchWidget(QWidget):
         self.glossary_table = TableWidget(page)
         apply_table_polish(self.glossary_table, radius=RADIUS_MD)
         self.glossary_table.setMinimumHeight(92)
-        self.glossary_table.setColumnCount(8)
+        self.glossary_table.setColumnCount(9)
         headers = [
             (self.tr("启用"), self.tr("取消勾选可暂时停用该术语，但保留记录方便日后重新开启")),
             (self.tr("原文"), self.tr("字幕原文中要匹配的词（双击编辑；正则模式下填正则表达式）")),
@@ -1099,6 +1109,7 @@ class GlossaryWorkbenchWidget(QWidget):
                 self.tr("操作"),
                 self.tr("确认：升级为人工术语；转禁翻：改为原样保留不翻译；删除：移入「已忽略」防止自动提取再次加回"),
             ),
+            (self.tr("错听别名"), self.tr("用竖线 | 分隔多个别名。点击联网来源可打开网页核查。")),
         ]
         self.glossary_table.setHorizontalHeaderLabels([h[0] for h in headers])
         for col_idx, (_, tip) in enumerate(headers):
@@ -1119,6 +1130,9 @@ class GlossaryWorkbenchWidget(QWidget):
         gh.setSectionResizeMode(3, QHeaderView.Stretch)
         for col in range(4, 8):
             gh.setSectionResizeMode(col, QHeaderView.Fixed)
+        gh.setSectionResizeMode(8, QHeaderView.Interactive)
+        gh.moveSection(8, 4)
+        self.glossary_table.setColumnWidth(8, 110)
         self._glossary_empty = self._empty_label(self.glossary_table)
         lay.addWidget(self.glossary_table, 1)
 
@@ -1280,7 +1294,7 @@ class GlossaryWorkbenchWidget(QWidget):
 
         bg_header = QHBoxLayout()
         bg_header.setSpacing(8)
-        bg_header.addWidget(StrongBodyLabel(self.tr("作品背景与人物关系"), page))
+        bg_header.addWidget(StrongBodyLabel(self.tr("人工背景与人物关系"), page))
         self.bg_count_label = CaptionLabel(self.tr("0 字"), page)
         bg_header.addWidget(self.bg_count_label)
         bg_header.addStretch(1)
@@ -1305,7 +1319,7 @@ class GlossaryWorkbenchWidget(QWidget):
         self.background_edit.setPlaceholderText(
             self.tr("例如：日本漫改剧情片，男主被称作“宅男（オタク）”，女主叫“黑田（黒田）”。也可填写「角色役 = 声优」。")
         )
-        self.background_edit.setMinimumHeight(120)
+        self.background_edit.setMinimumHeight(78)
         self.background_edit.textChanged.connect(self._on_context_text_changed)
 
         style_header = QHBoxLayout()
@@ -1326,12 +1340,22 @@ class GlossaryWorkbenchWidget(QWidget):
         self.style_edit.setPlaceholderText(
             self.tr("示例：保持自然口语，保留问答方向与语气，不添加译注。")
         )
-        self.style_edit.setMinimumHeight(105)
+        self.style_edit.setMinimumHeight(72)
         self.style_edit.textChanged.connect(self._on_context_text_changed)
 
         lay.addLayout(bg_header)
         lay.addWidget(self.bg_hint_label)
         lay.addWidget(self.background_edit, 1)
+        web_row = QHBoxLayout()
+        self.web_summary = TextEdit(page)
+        self.web_summary.setReadOnly(True)
+        self.web_summary.setFixedHeight(64)
+        self.web_summary.setPlaceholderText(self.tr("联网检索摘要会单独保存在这里"))
+        self.adopt_web_btn = TransparentPushButton(self.tr("采纳摘要"), page)
+        self.adopt_web_btn.clicked.connect(self._adopt_summary)
+        web_row.addWidget(self.web_summary, 1)
+        web_row.addWidget(self.adopt_web_btn)
+        lay.addLayout(web_row)
         lay.addLayout(style_header)
         lay.addWidget(self.style_hint_label)
         lay.addWidget(self.style_edit, 1)
@@ -1431,7 +1455,13 @@ class GlossaryWorkbenchWidget(QWidget):
                 temp.do_not_translate_enabled = self.dnt_enable_check.isChecked()
                 temp.set_glossary_for_language(self._current_language, self._glossary_entries,
                                                claim_legacy_untagged=False)
+                from app.core.subtitle_processor.web_research import ResearchResult
                 for lang, entries in _ctx.glossary_by_language.items():
+                    evidence = [e for e in entries if e.source_urls and e.status in ("web_verified", "model_suggested")]
+                    if evidence or _ctx.web_background or _ctx.cast_pairs:
+                        temp.merge_web_research(lang, ResearchResult(
+                            evidence, _ctx.cast_pairs, _ctx.web_background,
+                        ))
                     if lang:
                         temp.merge_auto_glossary(lang, [
                             (e.source, e.target, e.effective_note()) for e in entries
@@ -1441,6 +1471,7 @@ class GlossaryWorkbenchWidget(QWidget):
             else:
                 self._ctx = deepcopy(_ctx)
                 self._loaded_revision = _ctx.context_revision
+            self.web_summary.setPlainText(self._ctx.web_background)
             self._before_save_snapshot = deepcopy(_ctx)
             self._glossary_entries = deepcopy(self._ctx.glossary_for_language(self._current_language))
             self.refresh_stats_only()
@@ -1551,6 +1582,8 @@ class GlossaryWorkbenchWidget(QWidget):
             self.auto_glossary_check.setEnabled(bool(ctx.glossary_enabled))
             self.dnt_enable_check.setChecked(bool(ctx.do_not_translate_enabled))
             self.background_edit.setPlainText(ctx.background or "")
+            self.web_summary.setPlainText(ctx.web_background)
+            self.web_research_btn.setEnabled(not self._using_global_scope and self._extract_thread is None)
             self.style_edit.setPlainText(ctx.style_notes or "")
 
             self._glossary_entries = deepcopy(ctx.glossary_for_language(self._current_language))
@@ -1587,7 +1620,8 @@ class GlossaryWorkbenchWidget(QWidget):
                 e.normalized_status(),
                 bool(e.enabled),
                 tuple(e.aliases),
-                e.reading,
+                e.reading, e.superseded_by, e.source_urls, e.source_kind, e.trust_level,
+                e.source_title, e.retrieved_at,
             )
             for e in entries
             if e.source.strip()
@@ -1620,6 +1654,8 @@ class GlossaryWorkbenchWidget(QWidget):
         if bool(self.dnt_enable_check.isChecked()) != bool(snap.do_not_translate_enabled):
             return True
         if self.background_edit.toPlainText().strip() != (snap.background or "").strip():
+            return True
+        if self._ctx.web_background != snap.web_background or self._ctx.cast_pairs != snap.cast_pairs:
             return True
         if self.style_edit.toPlainText().strip() != (snap.style_notes or "").strip():
             return True
@@ -1790,6 +1826,7 @@ class GlossaryWorkbenchWidget(QWidget):
         if c_item is not None:
             has_ctx_text = bool(
                 self.background_edit.toPlainText().strip() or self.style_edit.toPlainText().strip()
+                or self.web_summary.toPlainText().strip()
             )
             if has_ctx_text:
                 c_text = self.tr("背景与风格*") if self._compact else self.tr("背景与风格 · 已设")
@@ -1805,6 +1842,8 @@ class GlossaryWorkbenchWidget(QWidget):
         self.pivot.update()
 
     def _update_filter_pills(self):
+        web_count = sum(e.normalized_status() == "web_verified" for e in self._glossary_entries)
+        self.filter_web_btn.setText(f"联网 {web_count}" if self._compact else f"联网核实 {web_count}")
         total_non_rejected = sum(1 for e in self._glossary_entries if e.normalized_status() != "rejected")
         verified_cnt = sum(1 for e in self._glossary_entries if e.normalized_status() == "user_verified")
         suggested_cnt = sum(1 for e in self._glossary_entries if e.normalized_status() == "model_suggested")
@@ -1818,7 +1857,7 @@ class GlossaryWorkbenchWidget(QWidget):
         enabled_suggested = sum(
             1 for e in self._glossary_entries if e.enabled and e.normalized_status() == "model_suggested"
         )
-        if self._compact:
+        if self._compact or web_count:
             self.filter_all_btn.setText(self.tr(f"全部 {total_non_rejected}"))
             self.filter_verified_btn.setText(self.tr(f"人工 {verified_cnt}"))
             self.filter_suggested_btn.setText(self.tr(f"自动 {suggested_cnt}"))
@@ -1834,7 +1873,8 @@ class GlossaryWorkbenchWidget(QWidget):
             self.confirm_all_auto_btn.setText(
                 self.tr(f"全部确认 ({enabled_suggested})") if not self._compact else self.tr(f"确认全部({enabled_suggested})")
             )
-        self.glossary_edit_hint.setVisible(not self._compact and enabled_suggested == 0)
+        self.glossary_edit_hint.setVisible(not self._compact and not web_count and enabled_suggested == 0)
+        self.filter_web_btn.setVisible(bool(web_count) or self._glossary_filter == "web")
 
     def _update_status_banner(self, *, auto_g: int, unfollowed_total: int):
         dirty = self.has_unsaved_changes()
@@ -2023,7 +2063,9 @@ class GlossaryWorkbenchWidget(QWidget):
             and self._glossary_entries[idx].enabled
         )
         suffix = f" · 未遵守 {unfollowed_total} 处" if unfollowed_total else ""
-        detail = f"术语 {active_g}（人工 {verified_g} / 自动 {auto_g}） · 禁翻 {active_d}{suffix}"
+        web_g = sum(e.enabled and e.status == "web_verified" for e in self._glossary_entries)
+        web_label = f" / 联网 {web_g}" if web_g else ""
+        detail = f"术语 {active_g}（人工 {verified_g}{web_label} / 自动 {auto_g}） · 禁翻 {active_d}{suffix}"
         brief = f"术语 {active_g} · 禁翻 {active_d}{suffix}"
         if not self.glossary_enable_check.isChecked():
             brief = detail = f"术语表已停用 · 禁翻 {active_d}"
@@ -2151,6 +2193,9 @@ class GlossaryWorkbenchWidget(QWidget):
                 elif active_filter == "verified":
                     if status != "user_verified":
                         continue
+                elif active_filter == "web":
+                    if status != "web_verified":
+                        continue
                 elif active_filter == "suggested":
                     if status != "model_suggested":
                         continue
@@ -2159,7 +2204,7 @@ class GlossaryWorkbenchWidget(QWidget):
                     if status == "rejected" or not entry.enabled or not (stat and stat.unfollowed_count > 0):
                         continue
                 if query:
-                    hay = f"{entry.source} {entry.target} {entry.effective_note()}".lower()
+                    hay = f"{entry.source} {entry.target} {entry.effective_note()} {entry.aliases}".lower()
                     if query not in hay:
                         continue
                 visible_indices.append(idx)
@@ -2205,7 +2250,7 @@ class GlossaryWorkbenchWidget(QWidget):
                 cb_wrap = QWidget()
                 cb = CheckBox(cb_wrap)
                 cb.setChecked(bool(entry.enabled) and status != "rejected")
-                cb.setEnabled(status != "rejected")
+                cb.setEnabled(status != "rejected" and not entry.superseded_by)
                 cb.setToolTip(
                     self.tr("已忽略条目需先点击「恢复」才能重新启用")
                     if status == "rejected"
@@ -2244,6 +2289,13 @@ class GlossaryWorkbenchWidget(QWidget):
                 self.glossary_table.setItem(visual_row, 2, tgt_item)
                 self.glossary_table.setItem(visual_row, 3, note_item)
 
+                aliases = QTableWidgetItem(" | ".join(entry.aliases))
+                aliases.setData(Qt.UserRole, real_idx)
+                aliases.setToolTip(aliases.text())
+                if not entry.enabled:
+                    aliases.setForeground(DesignTokens.text_muted())
+                table.setItem(visual_row, 8, aliases)
+
                 # Col 4: Match mode
                 mode_combo = ComboBox()
                 mode_combo.addItems(["普通" if self._compact else "普通文本", "正则"])
@@ -2266,6 +2318,7 @@ class GlossaryWorkbenchWidget(QWidget):
                         "success",
                         self.tr("人工确认：翻译时严格遵循，若译文未使用指定译文会在右侧标出「未遵守」红标。"),
                     ),
+                    "web_verified": ("联网核实", "info", "按语境采用，点击查看来源"),
                     "model_suggested": (
                         "自动添加",
                         "info",
@@ -2277,6 +2330,10 @@ class GlossaryWorkbenchWidget(QWidget):
                         self.tr("已忽略：翻译时停用，且阻止「自动添加」再次把该词加回；点击「恢复」可重新启用。"),
                     ),
                 }[status]
+                if entry.superseded_by:
+                    label, tone, badge_tip = "已取代", "muted", f"已被 {entry.superseded_by} 取代，点击恢复可重新确认"
+                elif entry.source_urls and status == "model_suggested" and not entry.enabled:
+                    label, tone, badge_tip = "待确认", "muted", "核查来源后可人工确认"
                 pal = DesignTokens.semantic(tone)
                 badge = CaptionLabel(label if not self._compact or status == "rejected" else label[:2])
                 badge.setAlignment(Qt.AlignCenter)
@@ -2286,6 +2343,12 @@ class GlossaryWorkbenchWidget(QWidget):
                     f" border: 1px solid {rgba_css(pal['border'])}; border-radius: 9px;"
                     f" margin: 6px 4px; padding: 0px 4px; font-size: 11px; font-weight: 600; }}"
                 )
+                if entry.source_urls:
+                    from app.components.web_research_dialog import open_source
+                    badge.setTextFormat(Qt.RichText)
+                    badge.setText(f'<a href="source">{badge.text()}</a>')
+                    badge.setToolTip("\n".join([badge_tip, entry.source_title, *entry.source_urls, entry.retrieved_at]))
+                    badge.linkActivated.connect(lambda _, url=entry.source_urls[0]: open_source(url))
                 table.setCellWidget(visual_row, 5, badge)
 
                 # Col 6: Hit / Compliance clickable widget
@@ -2401,8 +2464,8 @@ class GlossaryWorkbenchWidget(QWidget):
                 act_lay = QHBoxLayout(act_wrap)
                 act_lay.setContentsMargins(4, 2, 4, 2)
                 act_lay.setSpacing(4)
-                if status == "model_suggested":
-                    confirm_btn = TransparentPushButton(self.tr("确认"), act_wrap)
+                if status in ("model_suggested", "web_verified"):
+                    confirm_btn = TransparentPushButton(self.tr("恢复" if entry.superseded_by else "确认"), act_wrap)
                     confirm_btn.setFixedHeight(24)
                     confirm_btn.setStyleSheet(
                         "QPushButton { border: none; border-radius: 5px; padding: 0 6px; font-weight: 600;"
@@ -2452,7 +2515,7 @@ class GlossaryWorkbenchWidget(QWidget):
             action.triggered.connect(invoke)
             menu.addAction(action)
         if status != "user_verified":
-            add(self.tr("恢复为人工术语") if status == "rejected" else self.tr("确认为人工术语"), self._confirm_glossary_entry)
+            add(self.tr("恢复为人工术语") if status == "rejected" or entry.superseded_by else self.tr("确认为人工术语"), self._confirm_glossary_entry)
         if status != "rejected":
             add(self.tr("移入禁翻表（原样保留）"), self._move_glossary_to_dnt)
         add(self.tr("彻底删除") if status == "rejected" else self.tr("删除（移入已忽略）"), self._delete_glossary_entry)
@@ -2476,8 +2539,9 @@ class GlossaryWorkbenchWidget(QWidget):
         elif col == 3:
             entry.note = val
             entry.category = val
-        # Any manual edit to an auto-suggested entry promotes it to user_verified
-        if entry.normalized_status() == "model_suggested":
+        elif col == 8:
+            entry.aliases = tuple(dict.fromkeys(x.strip() for x in re.split(r"[|｜]", val) if x.strip()))
+        if entry.normalized_status() in ("model_suggested", "web_verified") and not entry.superseded_by:
             entry.status = "user_verified"
         self._validate_all_regexes()
         self._update_glossary_test_preview()
@@ -2503,6 +2567,8 @@ class GlossaryWorkbenchWidget(QWidget):
         if 0 <= idx < len(self._glossary_entries):
             self._glossary_entries[idx].status = "user_verified"
             self._glossary_entries[idx].enabled = True
+            self._glossary_entries[idx].superseded_by = ""
+            resolve_glossary_conflicts(self._glossary_entries)
             self.refresh_stats_only()
 
     def _move_glossary_to_dnt(self, idx: int):
@@ -3044,6 +3110,71 @@ class GlossaryWorkbenchWidget(QWidget):
             self.extract_status_label.setText(self.tr("正在取消术语提取，请稍候…"))
             self._extract_thread.stop()
 
+    def _adopt_summary(self):
+        if self._ctx and self._ctx.web_background:
+            text = self.background_edit.toPlainText().strip()
+            self.background_edit.setPlainText((text + "\n" + self._ctx.web_background).strip())
+            self._ctx.web_background = ""
+            self.web_summary.clear()
+            self._update_summary_caption()
+
+    def investigate_web(self, keyword=""):
+        from app.components.web_research_dialog import QueryDialog, ResearchThread
+        if self._using_global_scope or not self._ctx or self._extract_thread is not None:
+            InfoBar.warning("暂时无法核查", "请切换到当前项目，并等待正在执行的提取结束。", parent=self)
+            return
+        origin = self._extraction_scope()
+        sub, vid = self._active_paths()
+        media = vid or sub or self._ctx.project_label
+        dialog = QueryDialog(media, keyword, self.window())
+        if not dialog.exec_() or origin != self._extraction_scope():
+            return
+        texts = self._research_texts()
+        options = dialog.options()
+        options.update(background=self.background_edit.toPlainText(),
+                       blocked=[x for e in self._glossary_entries if e.status in ("user_verified", "rejected")
+                                for x in (e.source, *e.aliases)],
+                       dnt=deepcopy(self._dnt_entries) if self.dnt_enable_check.isChecked() else [])
+        self._extract_origin = origin
+        self._extract_thread = ResearchThread(media, texts, self._current_language, options)
+        self._extract_thread.ready.connect(self._on_web_result)
+        self._extract_thread.error.connect(self._on_extract_error)
+        self._extract_thread.finished.connect(self._on_extract_finished)
+        self.extract_now_btn.setEnabled(False)
+        self.web_research_btn.setEnabled(False)
+        self.cancel_extract_btn.setEnabled(True)
+        self.extract_status_label.setText("正在核查来源、专名和错听别名…")
+        self.glossary_guide_label.hide()
+        self.extract_progress_card.show()
+        self.extract_busy_bar.start()
+        self._extract_thread.start()
+
+    def _research_texts(self):
+        return [str(r.get("original_subtitle") or "").strip() for r in self._workspace_rows()
+                if r.get("review_status") != "ignored" and r.get("original_subtitle")]
+
+    def _on_web_result(self, result):
+        from app.components.web_research_dialog import ResultDialog
+        worker, origin = self.sender(), self._extract_origin
+        if (not self._ctx or worker is not self._extract_thread or origin != self._extraction_scope()
+                or worker.cancel_token.event.is_set() or worker.texts != self._research_texts()):
+            return
+        if not result:
+            InfoBar.info("没有可核实的结果", "请检查搜索配置或补充官网链接和关键词。", parent=self)
+            return
+        save = not self.has_unsaved_changes()
+        dlg = ResultDialog(result, self.window(), save=save)
+        if not dlg.exec_() or origin != self._extraction_scope() or worker.texts != self._research_texts():
+            return
+        save = save and not self.has_unsaved_changes()
+        self._sync_widgets_into_ctx()
+        if self._ctx.merge_web_research(self._current_language, dlg.selected()):
+            self._load_ctx_into_widgets()
+            if save:
+                self.save_changes(prompt_retranslate=True)
+        else:
+            InfoBar.info("没有新增术语", "现有确认、忽略和禁翻规则已保留。", parent=self)
+
     def extract_terms_now(self):
         rows = self._workspace_rows()
         texts = [
@@ -3136,6 +3267,7 @@ class GlossaryWorkbenchWidget(QWidget):
         self.extract_progress_card.hide()
         self.extract_now_btn.setEnabled(not self._using_global_scope)
         self.extract_now_btn.setText(self.tr("立即提取"))
+        self.web_research_btn.setEnabled(not self._using_global_scope)
 
     # ------------------------------------------------------------------ Import / Export
 
@@ -3204,6 +3336,9 @@ class GlossaryWorkbenchWidget(QWidget):
     def _clear_background_and_style(self):
         self.background_edit.clear()
         self.style_edit.clear()
+        self.web_summary.clear()
+        if self._ctx:
+            self._ctx.web_background = ""
         self._update_context_counts()
         self._update_summary_caption()
 
@@ -3221,6 +3356,7 @@ class GlossaryWorkbenchWidget(QWidget):
 
         cleaned_g = [e for e in self._glossary_entries if e.source.strip()]
         cleaned_d = [e for e in self._dnt_entries if e.pattern.strip()]
+        resolve_glossary_conflicts(cleaned_g)
         self._ctx.set_glossary_for_language(self._current_language, cleaned_g)
         self._ctx.do_not_translate = cleaned_d
 

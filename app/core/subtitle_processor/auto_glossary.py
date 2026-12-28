@@ -39,10 +39,10 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("auto_glossary")
 
-AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v8"
+AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v9"
 _CONFIRMED_GLOSSARY_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)(?:（([^）]+)）)?(?:\s*(?:->|→)\s*\S+)?$")
 _PERSON_NOTE_RE = re.compile(r"人名|角色|人物|姓名|称呼")
-_SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考")
+_SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考|联网核实|联网摘要")
 _KATA_TO_HIRA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 _KANA_RE = re.compile(r"[ぁ-ゖァ-ヺ]")
 _KANJI_ONLY_RE = re.compile(r"^[一-龥々]+$")

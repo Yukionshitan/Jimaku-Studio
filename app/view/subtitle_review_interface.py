@@ -3960,6 +3960,10 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             aud_act.triggered.connect(self._audition_selected_item)
             menu.addAction(aud_act)
             selected = items[0]
+            if selected.row_index >= 0 and self.workspace.subtitle_path:
+                web_action = Action(FIF.LINK, self.tr("带本片背景联网核查该词…"))
+                web_action.triggered.connect(lambda: self._research_term_from_row(selected.row_index))
+                menu.addAction(web_action)
             payload = [(it.row_index, "", it.start_ms, it.end_ms, "") for it in self._all_items
                        if it.row_index >= 0 and not it.is_dismissed]
             for group in group_relisten_rows(set(payload)):
@@ -5425,6 +5429,17 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         add_glossary_act.setEnabled(bool(self.workspace.subtitle_path))
         add_glossary_act.triggered.connect(lambda: self._quick_add_term_from_row(rows[0], mode="glossary"))
         menu.addAction(add_glossary_act)
+        web_action = Action(FIF.LINK, self.tr("带本片背景联网核查该词…"))
+        web_action.setEnabled(bool(self.workspace.subtitle_path))
+        editor = QApplication.focusWidget()
+        selected = ""
+        if editor and self.subtitle_table.isAncestorOf(editor):
+            if hasattr(editor, "selectedText"):
+                selected = editor.selectedText()
+            elif hasattr(editor, "textCursor"):
+                selected = editor.textCursor().selectedText()
+        web_action.triggered.connect(lambda: self._research_term_from_row(rows[0], selected))
+        menu.addAction(web_action)
 
         add_dnt_act = Action(FIF.TAG, self.tr("添加到禁翻表…"))
         add_dnt_act.setEnabled(bool(self.workspace.subtitle_path))
@@ -5471,6 +5486,15 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         menu.addAction(del_act)
 
         menu.exec(self.subtitle_table.viewport().mapToGlobal(pos))
+
+    def _research_term_from_row(self, row_index, selected=""):
+        row = self.model._data.get(str(row_index + 1), {})
+        text = str(row.get("original_subtitle") or "").strip()
+        win = self.window()
+        workbench = getattr(getattr(win, "glossaryInterface", None), "workbench", None)
+        if text and workbench is not None:
+            self._open_glossary_workbench()
+            workbench.investigate_web(selected if selected and selected in text else text)
 
     def _open_glossary_workbench(self) -> None:
         win = self.window()

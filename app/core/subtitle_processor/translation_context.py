@@ -19,12 +19,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from app.config import APP_NAME, APPDATA_PATH, CACHE_PATH, WORK_PATH
 from app.core.subtitle_processor.cast_validator import CastPair, parse_cast_pairs_from_text
 from app.core.subtitle_processor.term_rules import (
     find_dnt_spans,
+    trusted_web_term,
     normalize_match_mode,
     parse_auto_glossary_prompt_block,
     validate_match_pattern,
@@ -42,7 +44,7 @@ from app.core.utils.logger import setup_logger
 logger = setup_logger("translation_context")
 
 CONTEXT_SCHEMA_VERSION = 2
-VALID_GLOSSARY_STATUSES = ("user_verified", "model_suggested", "rejected")
+VALID_GLOSSARY_STATUSES = ("user_verified", "web_verified", "model_suggested", "rejected")
 _GLOSSARY_SPLIT_RE = re.compile(r"\s*(?:->|=>|→|＝|=)\s*")
 
 
@@ -80,8 +82,21 @@ class GlossaryEntry:
     match_mode: str = "literal"
     enabled: bool = True
 
-    # Only generated multi-form candidates have aliases. Literal user terms (e.g. AC/DC) stay intact.
     aliases: Tuple[str, ...] = ()
+    source_kind: str = ""
+    trust_level: str = ""
+    source_urls: Tuple[str, ...] = ()
+    source_title: str = ""
+    retrieved_at: str = ""
+    superseded_by: str = ""
+
+    def __post_init__(self):
+        if not self.source_kind:
+            self.source_kind = {"user_verified": "manual", "web_verified": "web_other"}.get(
+                self.status, "asr_inferred"
+            )
+        if not self.trust_level:
+            self.trust_level = "highest" if self.status == "user_verified" else "low"
 
     def normalized_status(self) -> str:
         return self.status if self.status in VALID_GLOSSARY_STATUSES else "model_suggested"
@@ -103,6 +118,12 @@ class GlossaryEntry:
             "match_mode": self.normalized_match_mode(),
             "enabled": bool(self.enabled),
             "status": self.normalized_status(),
+            "source_kind": self.source_kind,
+            "trust_level": self.trust_level,
+            "source_urls": list(self.source_urls),
+            "source_title": self.source_title,
+            "retrieved_at": self.retrieved_at,
+            "superseded_by": self.superseded_by,
         }
 
     @classmethod
@@ -115,6 +136,8 @@ class GlossaryEntry:
             return None
         cat = str(item.get("category", "") or "").strip()
         note = str(item.get("note", "") or "").strip() or cat
+        status = str(item.get("status") or "model_suggested").strip()
+        urls = item.get("source_urls")
         return cls(
             source=src,
             target=tgt or src,
@@ -123,7 +146,13 @@ class GlossaryEntry:
             else (_generated_aliases(src) if item.get("status") == "model_suggested" else ()),
             reading=str(item.get("reading", "") or "").strip(),
             category=cat,
-            status=str(item.get("status", "model_suggested") or "model_suggested").strip(),
+            status=status,
+            source_kind=str(item.get("source_kind") or ""),
+            trust_level=str(item.get("trust_level") or ""),
+            source_urls=tuple(x for x in urls if isinstance(x, str)) if isinstance(urls, (list, tuple)) else (),
+            source_title=str(item.get("source_title") or ""),
+            retrieved_at=str(item.get("retrieved_at") or ""),
+            superseded_by=str(item.get("superseded_by") or ""),
             note=note,
             match_mode=normalize_match_mode(item.get("match_mode", "literal")),
             enabled=bool(item.get("enabled", True)),
@@ -255,6 +284,51 @@ def _entry_sources(entry: GlossaryEntry) -> Set[str]:
     return {entry.source, *entry.aliases}
 
 
+def _term_keys(entry: GlossaryEntry) -> Set[str]:
+    # Fold written kana and explicit readings. Do not guess readings of arbitrary
+    # kanji here: unrelated people can share a dictionary reading.
+    forms = _entry_sources(entry) | {entry.reading}
+    forms.update(re.sub(r"(?:ちゃん|さん|くん|君|様)$", "", x) for x in list(forms)
+                 if re.fullmatch(r"[ぁ-ゖァ-ヶー]{2,12}(?:ちゃん|さん|くん|君|様)", x))
+    return {
+        "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c
+                for c in unicodedata.normalize("NFKC", form).strip())
+        for form in forms if form.strip()
+    }
+
+
+def resolve_glossary_conflicts(entries: Sequence[GlossaryEntry]) -> int:
+    """Keep the user's decisions and record losers in place, without re-enabling anything."""
+    owners = {}
+    changed = 0
+    for entry in entries:
+        if entry.match_mode == "literal" and (
+            entry.status == "rejected" or (entry.enabled and entry.status == "user_verified")
+        ):
+            for key in _term_keys(entry):
+                owners[key] = entry
+    for status in ("web_verified", "model_suggested"):
+        for entry in entries:
+            if entry.status != status or not entry.enabled or entry.match_mode != "literal":
+                continue
+            if status == "web_verified" and not trusted_web_term(entry):
+                entry.enabled = False
+                changed += 1
+                continue
+            keys = _term_keys(entry)
+            owner = next((owners[k] for k in sorted(keys) if k in owners and
+                          (owners[k].status == "rejected" or owners[k].target != entry.target
+                           or owners[k].source == entry.source)), None)
+            if owner is not None:
+                entry.enabled = False
+                entry.superseded_by = owner.source
+                changed += 1
+            elif status == "web_verified":
+                for key in keys:
+                    owners.setdefault(key, entry)
+    return changed
+
+
 @dataclass
 class ProjectTranslationContext:
     """Project-scoped background, style notes, language-isolated glossary, and shared DNT rules."""
@@ -281,6 +355,7 @@ class ProjectTranslationContext:
     migrated_legacy_auto_glossary_langs: List[str] = field(default_factory=list)
     schema_version: int = CONTEXT_SCHEMA_VERSION
     exists_on_disk: bool = False
+    web_background: str = ""
 
     @property
     def has_context(self) -> bool:
@@ -366,10 +441,10 @@ class ProjectTranslationContext:
             return []
         out: List[GlossaryEntry] = []
         for e in self.glossary_for_language(target_language):
-            if not bool(e.enabled):
+            if not bool(e.enabled) or e.superseded_by:
                 continue
             status = e.normalized_status()
-            if status == "user_verified":
+            if status == "user_verified" or trusted_web_term(e):
                 out.append(e)
             elif include_suggested and status == "model_suggested":
                 out.append(e)
@@ -417,6 +492,8 @@ class ProjectTranslationContext:
         bg = (self.background or "").strip()
         if bg:
             parts.append(f"【作品背景与人物关系】\n{bg}")
+        if self.web_background.strip():
+            parts.append(f"【联网摘要，仅作背景参考，人工背景优先】\n{self.web_background.strip()}")
         style = (self.style_notes or "").strip()
         if style:
             parts.append(f"【翻译风格与要求】\n{style}")
@@ -433,6 +510,8 @@ class ProjectTranslationContext:
         bg = (self.background or "").strip()
         if bg:
             parts.append(f"【作品背景与人物关系】\n{bg}")
+        if self.web_background.strip():
+            parts.append(f"【联网摘要，仅作背景参考，人工背景优先】\n{self.web_background.strip()}")
         verified = self.verified_glossary(target_language)
         if verified:
             lines = []
@@ -449,6 +528,9 @@ class ProjectTranslationContext:
                 else:
                     lines.append(f"{e.source}{suffix}")
             parts.append("【专有名词 / 术语对照表（已人工确认）】\n" + "\n".join(lines))
+        web = [e for e in self.active_glossary_entries(target_language) if trusted_web_term(e)]
+        if web:
+            parts.append("【联网核实】\n" + "\n".join(f"{e.source} -> {e.target}" for e in web))
         if include_suggested and self.glossary_enabled:
             suggested = [
                 e
@@ -478,6 +560,7 @@ class ProjectTranslationContext:
         )
         canonical = {
             "background": (self.background or "").strip(),
+            **({"web_background": self.web_background.strip()} if self.web_background.strip() else {}),
             "style_notes": (self.style_notes or "").strip(),
             "cast_pairs": [p.to_dict() for p in self.cast_pairs],
             "target_language": lang_key,
@@ -490,27 +573,13 @@ class ProjectTranslationContext:
         """Full context version hash (kept for backward-compatible callers and full diagnostics)."""
         canonical = {
             "background": (self.background or "").strip(),
+            **({"web_background": self.web_background.strip()} if self.web_background.strip() else {}),
             "style_notes": (self.style_notes or "").strip(),
             "glossary_enabled": bool(self.glossary_enabled),
-            "verified_glossary": [
-                {
-                    "source": e.source.strip(),
-                    "target": e.target.strip(),
-                    "reading": e.reading.strip(),
-                    "note": e.effective_note(),
-                    "match_mode": e.normalized_match_mode(),
-                }
-                for e in self.verified_glossary(target_language)
-            ],
-            "suggested_glossary": [
-                {
-                    "source": e.source.strip(),
-                    "target": e.target.strip(),
-                    "note": e.effective_note(),
-                    "match_mode": e.normalized_match_mode(),
-                }
-                for e in self.active_glossary_entries(target_language, include_suggested=True)
-                if e.normalized_status() == "model_suggested"
+            "glossary": [
+                (e.source, e.target, e.reading, e.effective_note(), e.normalized_match_mode(),
+                 e.normalized_status(), e.aliases)
+                for e in self.active_glossary_entries(target_language)
             ],
             "do_not_translate_enabled": bool(self.do_not_translate_enabled),
             "do_not_translate": [e.to_dict() for e in self.active_do_not_translate()],
@@ -523,6 +592,7 @@ class ProjectTranslationContext:
     def is_empty(self, target_language: Optional[str] = None) -> bool:
         return not (
             (self.background or "").strip()
+            or self.web_background.strip()
             or (self.style_notes or "").strip()
             or self.active_glossary_entries(target_language, include_suggested=True)
             or self.active_do_not_translate()
@@ -530,6 +600,54 @@ class ProjectTranslationContext:
         )
 
     # ------------------------------------------------------------------ Auto-Glossary Merge & Migration
+
+    def merge_web_research(self, target_language, result) -> int:
+        current = self.glossary_for_language(target_language)
+        dnt = self.active_do_not_translate()
+        blocked = {x for e in current if e.status in ("rejected", "user_verified")
+                   for x in _term_keys(e)}
+        changed = 0
+        for entry in result.entries:
+            if _term_keys(entry) & blocked or any(find_dnt_spans(x, dnt) for x in _entry_sources(entry)):
+                continue
+            previous = next((e for e in current if e.source == entry.source and
+                             (e.status == "web_verified" or e.source_kind in ("web_other", "wiki"))
+                             and e.status not in ("user_verified", "rejected")), None)
+            if previous:
+                if entry.status == "user_verified":
+                    current[current.index(previous)] = replace(entry)
+                    changed += 1
+                    continue
+                if (previous.superseded_by or not trusted_web_term(entry)
+                        or (previous.status == "web_verified" and not previous.enabled)):
+                    continue
+                if previous.target != entry.target and trusted_web_term(previous):
+                    continue
+                # Never promote old unverified aliases along with a newly grounded source.
+                prior = previous.aliases if trusted_web_term(previous) else ()
+                combined = tuple(dict.fromkeys((*prior, *entry.aliases)))
+                if previous.aliases == combined and trusted_web_term(previous):
+                    continue
+                current[current.index(previous)] = replace(entry, aliases=combined)
+            else:
+                current.append(replace(entry))
+            changed += 1
+        changed += resolve_glossary_conflicts(current)
+        self.set_glossary_for_language(target_language, current)
+        if result.background and result.background != self.web_background and result.background not in self.background:
+            self.web_background = result.background
+            changed += 1
+        roles = {p.role_ja for p in self.effective_cast_pairs(target_language)}
+        rejected = self.rejected_glossary_sources(target_language)
+        for pair in result.cast_pairs:
+            if pair.role_ja in roles or {pair.role_ja, pair.va_ja} & rejected:
+                continue
+            if any(find_dnt_spans(x, dnt) for x in (pair.role_ja, pair.va_ja)):
+                continue
+            self.cast_pairs.append(pair)
+            roles.add(pair.role_ja)
+            changed += 1
+        return changed
 
     def merge_auto_glossary(
         self,
@@ -552,7 +670,10 @@ class ProjectTranslationContext:
 
         protected_sources: Set[str] = set()
         for existing in current:
-            protected_sources.update(_entry_sources(existing))
+            # Preserve an incoming conflicting ASR suggestion as a disabled
+            # record. User decisions and prior suggestions remain immutable.
+            if not trusted_web_term(existing):
+                protected_sources.update(_entry_sources(existing))
 
         added = 0
         for item in entries or ():
@@ -577,6 +698,7 @@ class ProjectTranslationContext:
                     note=note,
                     category=note,
                     status="model_suggested",
+                    source_kind="asr_inferred",
                     match_mode="literal",
                     enabled=True,
                 )
@@ -584,6 +706,7 @@ class ProjectTranslationContext:
             protected_sources.update(variants)
             added += 1
 
+        resolve_glossary_conflicts(current)
         if added > 0 or (lang_key and lang_key not in self.glossary_by_language and current):
             self.set_glossary_for_language(lang_key, current)
         if mark_legacy_migrated and lang_key and lang_key not in self.migrated_legacy_auto_glossary_langs:
@@ -620,6 +743,7 @@ class ProjectTranslationContext:
             ],
             "do_not_translate": [e.to_dict() for e in self.do_not_translate],
             "background": self.background,
+            "web_background": self.web_background,
             "style_notes": self.style_notes,
         }
 
@@ -661,6 +785,10 @@ class ProjectTranslationContext:
             entry = GlossaryEntry.from_dict(item)
             if entry is None or entry.normalized_status() == "rejected":
                 continue
+            refs = payload.get("references")
+            if not entry.source_urls and isinstance(refs, dict) and isinstance(refs.get(entry.source), str):
+                entry.source_urls = (refs[entry.source],)
+                entry.source_kind = "web_other"
             imported_glossary.append(entry)
 
         imported_dnt: List[DoNotTranslateEntry] = []
@@ -669,27 +797,24 @@ class ProjectTranslationContext:
             if entry is not None:
                 imported_dnt.append(entry)
 
-        if merge:
-            cur_g = self.glossary_for_language(lang_key)
-            existing_g_keys = {(e.source, e.normalized_match_mode()) for e in cur_g if e.normalized_status() != "rejected"}
-            # Replace rejected with imported only if user explicitly imported it
-            cur_g = [
-                e for e in cur_g
-                if not (
-                    e.normalized_status() == "rejected"
-                    and (e.source, e.normalized_match_mode()) in {(x.source, x.normalized_match_mode()) for x in imported_glossary}
-                )
-            ]
-            g_added = 0
-            for entry in imported_glossary:
-                k = (entry.source, entry.normalized_match_mode())
-                if k in existing_g_keys:
-                    continue
-                cur_g.append(entry)
-                existing_g_keys.add(k)
-                g_added += 1
-            self.set_glossary_for_language(lang_key, cur_g)
+        cur_g = self.glossary_for_language(lang_key)
+        if not merge:
+            cur_g = [e for e in cur_g if e.status in ("user_verified", "rejected")]
+        existing = {(e.source, e.normalized_match_mode(), e.status) for e in cur_g}
+        blocked = {(e.source, e.normalized_match_mode()) for e in cur_g
+                   if e.status in ("user_verified", "rejected")}
+        g_added = 0
+        for entry in imported_glossary:
+            key = (entry.source, entry.normalized_match_mode())
+            if key in blocked or (*key, entry.status) in existing:
+                continue
+            cur_g.append(entry)
+            existing.add((*key, entry.status))
+            g_added += 1
+        resolve_glossary_conflicts(cur_g)
+        self.set_glossary_for_language(lang_key, cur_g)
 
+        if merge:
             existing_d_keys = {(e.pattern, e.normalized_match_mode(), e.case_sensitive) for e in self.do_not_translate}
             d_added = 0
             for entry in imported_dnt:
@@ -700,17 +825,14 @@ class ProjectTranslationContext:
                 existing_d_keys.add(k)
                 d_added += 1
         else:
-            rejected_keep = [
-                e for e in self.glossary_for_language(lang_key) if e.normalized_status() == "rejected"
-            ]
-            self.set_glossary_for_language(lang_key, imported_glossary + rejected_keep)
             self.do_not_translate = list(imported_dnt)
-            g_added = len(imported_glossary)
             d_added = len(imported_dnt)
 
         if include_background_style:
             if payload.get("background"):
                 self.background = str(payload.get("background") or "")
+            if payload.get("web_background"):
+                self.web_background = str(payload["web_background"])
             if payload.get("style_notes"):
                 self.style_notes = str(payload.get("style_notes") or "")
         return g_added, d_added
@@ -736,6 +858,7 @@ class ProjectTranslationContext:
             "source_language": self.source_language,
             "target_language": active_lang,
             "background": self.background,
+            "web_background": self.web_background,
             "style_notes": self.style_notes,
             "glossary_enabled": bool(self.glossary_enabled),
             "auto_glossary_enabled": bool(self.auto_glossary_enabled),
@@ -789,6 +912,7 @@ class ProjectTranslationContext:
             source_language=str(data.get("source_language", "")),
             target_language=target_lang,
             background=str(data.get("background", "")),
+            web_background=str(data.get("web_background") or ""),
             style_notes=str(data.get("style_notes", "")),
             glossary=active_entries,
             glossary_by_language=by_lang,
@@ -843,6 +967,12 @@ class ProjectTranslationContext:
                     raise StateConflictError(
                         f"项目术语与文稿上下文已被其他操作修改（磁盘版本 {disk_rev}，当前 {expected_revision}），请重新打开核对后再保存"
                     )
+                # A concurrent web merge may change casts, aliases and background together.
+                # Require reload instead of silently dropping these when saving stale drafts.
+                if (disk_ctx.web_background != self.web_background or disk_ctx.cast_pairs != self.cast_pairs
+                        or any(e.source_urls and e not in self.glossary_for_language(lang)
+                               for lang, items in disk_ctx.glossary_by_language.items() for e in items)):
+                    raise StateConflictError("联网核查已更新项目上下文，请重新加载后再保存")
                 for lang, entries in disk_ctx.glossary_by_language.items():
                     self.merge_auto_glossary(lang, [
                         (e.source, e.target, e.effective_note()) for e in entries
@@ -888,6 +1018,7 @@ class ProjectTranslationContext:
         entries: Sequence[Tuple[str, str, str]],
         *,
         mark_legacy_migrated: bool = False,
+        web_result=None,
     ) -> Tuple["ProjectTranslationContext", int]:
         """Concurrency-safe background merge: locks, reloads latest disk state, merges, and saves."""
         source = resolve_project_source(subtitle_path, video_path)
@@ -907,6 +1038,8 @@ class ProjectTranslationContext:
                 entries,
                 mark_legacy_migrated=mark_legacy_migrated,
             )
+            if web_result is not None:
+                added += ctx.merge_web_research(target_language, web_result)
             migrated_changed = ctx.migrated_legacy_auto_glossary_langs != before_migrated
             if added > 0 or migrated_changed:
                 ctx.context_revision = int(ctx.context_revision) + 1

@@ -875,7 +875,7 @@ class OpenAITranslator(BaseTranslator):
             cast_fp = hashlib.sha256(
                 json.dumps(serialized_pairs, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
-            parts.append(f"cast:{cast_fp}")
+            parts.append(f"cast:v2:{cast_fp}")
         if batch_rules_version:
             parts.append(f"br:{batch_rules_version[:24]}")
         return "|".join(parts)
@@ -2032,6 +2032,7 @@ class OpenAITranslator(BaseTranslator):
         instruction = (
             "仅复核以下高风险条目；context_before/context_after 仅供只读上下文参考，不要输出它们。"
             "若条目含 lock_source=true，严禁改写原文，必须将 corrected_text 设为 null 并严格按原 ASR 句 src 忠实重译。"
+            "锁定原文不限制译名，语境相符时译文仍可采用本批联网核实的错听别名对应译名。"
             "其余条目若原译文已合理请保持，若确有术语遗漏、漏翻或片段纠错请修正为完整整句，"
             '仍按 {"items": [{"id", "corrected_text", "translation"}]} 输出。'
         )
@@ -2257,7 +2258,10 @@ class OpenAITranslator(BaseTranslator):
         if single_rules_ver:
             params["batch_rules_version"] = single_rules_ver
             params["dnt_exact_spans"] = list(single_mask.exact_spans_by_row.get("0", ()))
-        verified_for_kana = self._verified_glossary_for_l2()
+        from .term_rules import trusted_web_term
+        verified_for_kana = self._verified_glossary_for_l2() + [
+            term for term in self.glossary_entries if trusted_web_term(term)
+        ]
 
         def _has_kana_leak(candidate: str) -> bool:
             return has_unprotected_kana(

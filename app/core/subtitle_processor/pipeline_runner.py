@@ -597,6 +597,34 @@ class SubtitlePipelineRunner:
                         seg.text for seg in asr_data.segments
                         if seg.review_status != "ignored" and (seg.text or "").strip()
                     ]
+                    from .web_search_providers import SearchSettings
+                    web_settings = SearchSettings.configured()
+                    if web_settings.automatic and web_settings.searchable and active_texts:
+                        try:
+                            from .web_research import research
+                            self._emit_progress(2, "正在联网核查节目背景和专名…")
+                            web_result = research(
+                                media_path or subtitle_path, active_texts, subtitle_config, target_lang_key,
+                                settings=web_settings, automatic=True, stop=current_cancel_event(),
+                                background=project_ctx.background, dnt=dnt_rules,
+                                blocked=rejected_sources | {x for e in verified_entries for x in (e.source, *e.aliases)},
+                            )
+                            check_cancelled()
+                            if web_result:
+                                project_ctx, changed = ProjectTranslationContext.merge_auto_glossary_on_disk(
+                                    subtitle_path, media_path, target_lang_key, (), web_result=web_result,
+                                )
+                                context_updated = context_updated or bool(changed)
+                                rejected_sources = project_ctx.rejected_glossary_sources(target_lang_key)
+                                verified_entries = project_ctx.verified_glossary(target_lang_key)
+                                verified_sources = {e.source for e in verified_entries}
+                                dnt_rules = project_ctx.active_do_not_translate()
+                                glossary_version = project_ctx.global_context_version(target_lang_key)
+                                if not has_external_prompt_override and project_ctx.compile_base_prompt_text():
+                                    effective_custom_prompt = project_ctx.compile_base_prompt_text()
+                        except Exception as exc:
+                            check_cancelled()
+                            logger.warning("联网核查未完成，继续使用本地术语 (%s)", type(exc).__name__)
                     self._emit_progress(2, "正在预提取全片人名与术语以保持译名一致…")
                     existing_ref = (
                         project_ctx.compile_prompt_text(target_lang_key)

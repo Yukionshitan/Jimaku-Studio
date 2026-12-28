@@ -51,7 +51,7 @@ def _resp(payload, *, finish_reason="stop", prompt_tokens=10, completion_tokens=
     )
 
 
-class Phase1ProtocolAndBasisTests(unittest.TestCase):
+class _TranslatorCase(unittest.TestCase):
     def setUp(self):
         RateLimitRegistry.reset()
 
@@ -75,6 +75,8 @@ class Phase1ProtocolAndBasisTests(unittest.TestCase):
         self.addCleanup(t.stop)
         return t
 
+
+class Phase1ProtocolAndBasisTests(_TranslatorCase):
     def test_static_items_schema_and_sparse_null_vs_proposed_correction_basis(self):
         t = self._translator()
         t.client.chat.completions.create.return_value = _resp(
@@ -181,7 +183,7 @@ class Phase1ProtocolAndBasisTests(unittest.TestCase):
         )
         self.assertNotEqual(t_deepseek._rate_limiter.bucket_key, t_gemini._rate_limiter.bucket_key)
 
-        # Exhaust all 4 retries on DeepSeek -> must raise BatchTransportError with 0 single-line calls
+        # Exhaust retries on DeepSeek without falling back to single-line calls.
         t_deepseek.max_rate_limit_retries = 2
         clock = SimpleNamespace(now=100.0)
 
@@ -374,7 +376,7 @@ class CrossSessionIdentityRecoveryTests(unittest.TestCase):
         self.assertEqual(rec2.ambiguous_indices, [0, 1])
 
 
-class Phase2AProjectStateContextAndChunkerTests(unittest.TestCase):
+class Phase2AProjectStateContextAndChunkerTests(_TranslatorCase):
     def test_same_filename_different_videos_get_isolated_project_ids_and_states(self):
         import tempfile
         from app.core.subtitle_processor.translation_state import (
@@ -435,23 +437,7 @@ class Phase2AProjectStateContextAndChunkerTests(unittest.TestCase):
                 self.assertNotEqual(wrong_segs[0].review_status, "frozen")
 
     def test_frozen_segments_are_never_overwritten_on_retranslate_run(self):
-        RateLimitRegistry.reset()
-        with patch.object(OpenAITranslator, "_init_client"), patch(
-            "app.core.subtitle_processor.translate.CacheManager"
-        ):
-            t = OpenAITranslator(
-                thread_num=1,
-                batch_num=4,
-                target_language="简体中文",
-                model="test-model",
-                use_cache=False,
-                base_url="https://api.example/v1",
-                api_key="sk-test",
-            )
-        t.client = Mock()
-        t.cache_manager.get_llm_result.return_value = None
-        self.addCleanup(t.stop)
-
+        t = self._translator(thread_num=1, batch_num=4)
         t.client.chat.completions.create.return_value = _resp(
             {"items": [{"id": "seg_0002", "corrected_text": None, "translation": "新译文2"}]}
         )
@@ -548,139 +534,123 @@ class Phase2BTwoLayerSegmentCacheTests(unittest.TestCase):
     def setUp(self):
         RateLimitRegistry.reset()
 
-    def _make_translator_with_real_cache(self, cache_dir: Path, **kwargs):
-        from app.core.storage.cache_manager import CacheManager
+    def _cached_translator(self, *, batch_size=2, min_items=2, neighbors=1):
+        import tempfile
         from app.core.subtitle_processor.translation_chunker import ChunkingConfig
 
+        root = self.enterContext(tempfile.TemporaryDirectory())
         with patch.object(OpenAITranslator, "_init_client"), patch(
-            "app.core.subtitle_processor.translate.CACHE_PATH", str(cache_dir)
+            "app.core.subtitle_processor.translate.CACHE_PATH", str(Path(root) / "cache")
         ):
-            t = OpenAITranslator(
-                thread_num=1,
-                batch_num=2,
-                target_language="简体中文",
-                model="test-model",
-                use_cache=True,
-                base_url="https://api.example/v1",
-                api_key="sk-test",
+            translator = OpenAITranslator(
+                thread_num=1, batch_num=batch_size, target_language="简体中文",
+                model="test-model", use_cache=True, base_url="https://api.example/v1", api_key="sk-test",
                 chunking_config=ChunkingConfig(
-                    min_items=2,
-                    max_items=2,
-                    neighbor_cutoff_gap_sec=3.0,
-                    context_before_lines=1,
-                    context_after_lines=1,
+                    min_items=min_items, max_items=batch_size, neighbor_cutoff_gap_sec=3.0,
+                    context_before_lines=neighbors, context_after_lines=neighbors,
                 ),
-                **kwargs,
             )
-        t.client = Mock()
-        self.addCleanup(t.cache_manager.db_manager.close)
-        self.addCleanup(t.stop)
-        return t
+        translator.client = Mock()
+        # Close the database before Windows tries to remove the temporary cache.
+        self.addCleanup(translator.cache_manager.db_manager.close)
+        self.addCleanup(translator.stop)
+        return translator
 
-    def test_unrelated_insertion_keeps_other_batch_cached_while_in_batch_edit_invalidates_stale_context(self):
-        import tempfile
+    def test_edit_or_gap_insertion_invalidates_only_the_changed_scene(self):
+        def echo_targets(**kwargs):
+            payload = json.loads(kwargs["messages"][-1]["content"])
+            return _resp({"items": [
+                {"id": item["id"], "corrected_text": None, "translation": f"译:{item['src']}"}
+                for item in payload["targets"]
+            ]})
 
-        with tempfile.TemporaryDirectory() as tmp:
-            t = self._make_translator_with_real_cache(Path(tmp) / "cache")
-            try:
-                def fake_create(**kwargs):
-                    payload = json.loads(kwargs["messages"][-1]["content"])
-                    return _resp(
-                        {
-                            "items": [
-                                {"id": item["id"], "corrected_text": None, "translation": f"译:{item['src']}"}
-                                for item in payload["targets"]
-                            ]
-                        }
-                    )
+        def scenes(change=None):
+            rows = [ASRDataSeg("场景一A", 0, 1000)]
+            if change == "gap":
+                rows.append(ASRDataSeg("补漏台詞", 1020, 1080, source_gap_id="gap-001"))
+            rows.extend([
+                ASRDataSeg("场景一B改" if change == "edit" else "场景一B", 1100, 2000),
+                ASRDataSeg("场景二C", 7000, 8000),
+                ASRDataSeg("场景二D", 8100, 9000),
+            ])
+            return ASRData(rows)
 
-                t.client.chat.completions.create.side_effect = fake_create
+        for change, targets in (("edit", ["场景一A", "场景一B改"]), ("gap", ["场景一A", "补漏台詞", "场景一B"])):
+            with self.subTest(change=change):
+                t = self._cached_translator(batch_size=len(targets))
+                call = t.client.chat.completions.create
+                call.side_effect = echo_targets
+                first = t.translate_subtitle(scenes())
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual([s.translated_text for s in first], ["译:场景一A", "译:场景一B", "译:场景二C", "译:场景二D"])
 
-                # Run 1: two scenes separated by 5s silence (2 batches of 2 rows each -> 2 API calls)
-                base_segs = [
-                    ASRDataSeg("场景一A", 0, 1000),
-                    ASRDataSeg("场景一B", 1100, 2000),
-                    ASRDataSeg("场景二C", 7000, 8000),
-                    ASRDataSeg("场景二D", 8100, 9000),
-                ]
-                out1 = t.translate_subtitle(ASRData(base_segs))
-                self.assertEqual(t.client.chat.completions.create.call_count, 2)
-                self.assertEqual([s.translated_text for s in out1], ["译:场景一A", "译:场景一B", "译:场景二C", "译:场景二D"])
+                call.reset_mock()
+                result = t.translate_subtitle(scenes(change))
+                call.assert_called_once()
+                sent = json.loads(call.call_args.kwargs["messages"][-1]["content"])
+                self.assertEqual([x["src"] for x in sent["targets"]], targets)
+                expected = [f"译:{text}" for text in targets] + ["译:场景二C", "译:场景二D"]
+                self.assertEqual([s.translated_text for s in result], expected)
 
-                # Run 2: edit row B inside Batch 1 -> Batch 1 window_context_hash changes (MUST NOT reuse stale A!),
-                # while Batch 2 (separated by 5s silence) stays 100% cache-hit!
-                t.client.chat.completions.create.reset_mock()
-                edited_segs = [
-                    ASRDataSeg("场景一A", 0, 1000),
-                    ASRDataSeg("场景一B改", 1100, 2000),
-                    ASRDataSeg("场景二C", 7000, 8000),
-                    ASRDataSeg("场景二D", 8100, 9000),
-                ]
-                out2 = t.translate_subtitle(ASRData(edited_segs))
-                self.assertEqual(t.client.chat.completions.create.call_count, 1)
-                sent = json.loads(t.client.chat.completions.create.call_args.kwargs["messages"][-1]["content"])
-                self.assertEqual([x["src"] for x in sent["targets"]], ["场景一A", "场景一B改"])
-                self.assertEqual([s.translated_text for s in out2], ["译:场景一A", "译:场景一B改", "译:场景二C", "译:场景二D"])
-            finally:
-                t.stop()
-
-    def test_partial_cache_hit_on_identical_window_requests_only_missing_targets(self):
-        import tempfile
+    def _translate_partial_hit(self, texts, cached_index, cached_text, translations, *, neighbors=1):
+        from string import Template
+        from app.core.subtitle_processor.prompt import TRANSLATE_PROMPT
         from app.core.subtitle_processor.segment_cache import BatchContextSnapshot
 
-        with tempfile.TemporaryDirectory() as tmp:
-            t = self._make_translator_with_real_cache(Path(tmp) / "cache")
-            try:
-                chunk = {
-                    "1": {"id": "seg_0001", "gap": 0.0, "src": "一句目"},
-                    "2": {"id": "seg_0002", "gap": 0.2, "src": "二句目"},
-                }
-                from string import Template
-                from app.core.subtitle_processor.prompt import TRANSLATE_PROMPT
+        t = self._cached_translator(
+            batch_size=len(texts), min_items=len(texts), neighbors=neighbors,
+        )
+        chunk = {
+            str(i): {"id": f"seg_{i:04d}", "gap": 0.0 if i == 1 else 0.2, "src": text}
+            for i, text in enumerate(texts, 1)
+        }
+        prompt = Template(TRANSLATE_PROMPT).safe_substitute(target_language="简体中文", custom_prompt="")
+        snap = BatchContextSnapshot.build(
+            batch_rows=list(chunk.values()), before=(), after=(), source_language="",
+            target_language="简体中文", base_url="https://api.example/v1", model_name="test-model",
+            temperature=0.3, is_reflect=False, prompt_hash=t._cache_params(prompt)["prompt_hash"],
+            glossary_version="", mode="batch",
+        )
+        source = texts[cached_index]
+        t.cache_manager.set_segment_translation(
+            snap.segment_cache_key(cached_index, source), model_name="test-model",
+            target_language="简体中文", source_text=source, corrected_text=None,
+            translated_text=cached_text, translation_basis="source", basis_text_hash=compute_basis_text_hash(source),
+        )
+        call = t.client.chat.completions.create
+        call.return_value = _resp({"items": [
+            {"id": key, "corrected_text": None, "translation": text} for key, text in translations.items()
+        ]})
+        result = t._translate_chunk(chunk)
+        call.assert_called_once()
+        self.assertEqual(t.metrics.patch_requests, 0)
+        self.assertEqual(t.metrics.single_requests, 0)
+        return result, json.loads(call.call_args.kwargs["messages"][-1]["content"])
 
-                prompt = Template(TRANSLATE_PROMPT).safe_substitute(
-                    target_language="简体中文", custom_prompt=""
-                )
-                params = t._cache_params(prompt)
-                snap = BatchContextSnapshot.build(
-                    batch_rows=list(chunk.values()),
-                    before=(),
-                    after=(),
-                    source_language="",
-                    target_language="简体中文",
-                    base_url="https://api.example/v1",
-                    model_name="test-model",
-                    temperature=0.3,
-                    is_reflect=False,
-                    prompt_hash=params["prompt_hash"],
-                    glossary_version="",
-                    mode="batch",
-                )
-                t.cache_manager.set_segment_translation(
-                    snap.segment_cache_key(0, "一句目"),
-                    model_name="test-model",
-                    target_language="简体中文",
-                    source_text="一句目",
-                    corrected_text=None,
-                    translated_text="缓存第一句",
-                    translation_basis="source",
-                    basis_text_hash=compute_basis_text_hash("一句目"),
-                )
+    def test_partial_cache_hit_on_identical_window_requests_only_missing_targets(self):
+        res, sent = self._translate_partial_hit(["一句目", "二句目"], 0, "缓存第一句", {"seg_0002": "新翻第二句"})
+        self.assertEqual(res["1"].translation, "缓存第一句")
+        self.assertEqual(res["2"].translation, "新翻第二句")
+        self.assertEqual([x["id"] for x in sent["targets"]], ["seg_0002"])
+        self.assertEqual([x["src"] for x in sent["before"]], ["一句目"])
 
-                t.client.chat.completions.create.return_value = _resp(
-                    {"items": [{"id": "seg_0002", "corrected_text": None, "translation": "新翻第二句"}]}
-                )
-                res = t._translate_chunk(chunk)
-                self.assertEqual(res["1"].translation, "缓存第一句")
-                self.assertEqual(res["2"].translation, "新翻第二句")
-                sent = json.loads(t.client.chat.completions.create.call_args.kwargs["messages"][-1]["content"])
-                self.assertEqual([x["id"] for x in sent["targets"]], ["seg_0002"])
-                self.assertEqual([x["src"] for x in sent["before"]], ["一句目"])
-            finally:
-                t.stop()
+    def test_middle_cache_hit_preserves_order_and_flags_proper_name_without_retranslation(self):
+        res, sent = self._translate_partial_hit(
+            ["一句目A", "二句目B", "ポケットモンスター"], 1, "缓存中间句B",
+            {"seg_0001": "新翻A", "seg_0003": "ポケットモンスター"}, neighbors=0,
+        )
+        self.assertEqual(res["1"].translation, "新翻A")
+        self.assertEqual(res["2"].translation, "缓存中间句B")
+        self.assertEqual(res["3"].translation, "ポケットモンスター")
+        self.assertIn("疑似漏翻", res["3"].review_note)
+        self.assertEqual([x["id"] for x in sent["targets"]], ["seg_0001", "seg_0003"])
+        self.assertEqual(sent["window"][0], {"id": "seg_0001"})
+        self.assertEqual(sent["window"][1]["src"], "二句目B")
+        self.assertNotIn("id", sent["window"][1])
+        self.assertEqual(sent["window"][2], {"id": "seg_0003"})
 
 
-class Phase3LayeredAlignmentAndUILinkageTests(unittest.TestCase):
+class Phase3LayeredAlignmentAndUILinkageTests(_TranslatorCase):
     def test_l2_checks_preserve_proper_names_flag_long_copies_fragments_and_never_bypass_glossary(self):
         from app.core.subtitle_processor.translation_alignment import (
             assess_content_risks,
@@ -726,25 +696,9 @@ class Phase3LayeredAlignmentAndUILinkageTests(unittest.TestCase):
         self.assertEqual(homophone_risks, {})
 
     def test_l3_targeted_review_runs_only_for_flagged_rows_and_preserves_healthy_rows(self):
-        RateLimitRegistry.reset()
-        with patch.object(OpenAITranslator, "_init_client"), patch(
-            "app.core.subtitle_processor.translate.CacheManager"
-        ):
-            t = OpenAITranslator(
-                thread_num=1,
-                batch_num=4,
-                target_language="简体中文",
-                model="test-model",
-                use_cache=False,
-                base_url="https://api.example/v1",
-                api_key="sk-test",
-                verified_glossary=[("黒田", "黑田同学")],
-                enable_l3_review=True,
-            )
-        t.client = Mock()
-        t.cache_manager.get_llm_result.return_value = None
-        self.addCleanup(t.stop)
-
+        t = self._translator(
+            thread_num=1, batch_num=4, verified_glossary=[("黒田", "黑田同学")], enable_l3_review=True,
+        )
         batch_resp = _resp(
             {
                 "items": [
@@ -824,34 +778,16 @@ class Phase3LayeredAlignmentAndUILinkageTests(unittest.TestCase):
                 qt_application.processEvents()
 
 
-class ReviewFixesRegressionTests(unittest.TestCase):
+class ReviewFixesRegressionTests(_TranslatorCase):
     """Permanent regression guards for the P1/P2 review fixes and edge cases."""
-
-    def setUp(self):
-        RateLimitRegistry.reset()
 
     def test_language_isolation_for_direct_translator_and_untagged_fallback(self):
         from app.core.subtitle_processor.translation_state import ProjectTranslationState
 
-        # 1) Direct translator MUST NOT skip untagged frozen rows across languages
-        with patch.object(OpenAITranslator, "_init_client"), patch(
-            "app.core.subtitle_processor.translate.CacheManager"
-        ):
-            t = OpenAITranslator(
-                thread_num=1,
-                batch_num=4,
-                target_language="English",
-                model="test-model",
-                use_cache=False,
-                base_url="https://api.example/v1",
-                api_key="sk-test",
-            )
-        t.client = Mock()
-        t.cache_manager.get_llm_result.return_value = None
+        t = self._translator(thread_num=1, batch_num=4, target_language="English")
         t.client.chat.completions.create.return_value = _resp(
             {"items": [{"id": "seg_0001", "corrected_text": None, "translation": "Good morning."}]}
         )
-        self.addCleanup(t.stop)
         untagged_frozen = ASRDataSeg(
             "おはよう。", 0, 1000, "中文旧定稿", review_status="frozen", translation_language=""
         )
@@ -931,89 +867,6 @@ class ReviewFixesRegressionTests(unittest.TestCase):
                 self.assertEqual(model._data["1"]["review_status"], "pending")
             finally:
                 cfg.set(cfg.target_language, orig_lang, save=False)
-
-    def test_partial_cache_hit_middle_row_preserved_in_ordered_window_and_proper_name_kept_in_l2(self):
-        import tempfile
-        from string import Template
-        from app.core.subtitle_processor.prompt import TRANSLATE_PROMPT
-        from app.core.subtitle_processor.segment_cache import BatchContextSnapshot
-        from app.core.subtitle_processor.translation_chunker import ChunkingConfig
-
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(OpenAITranslator, "_init_client"), patch(
-                "app.core.subtitle_processor.translate.CACHE_PATH", str(Path(tmp) / "cache")
-            ):
-                t = OpenAITranslator(
-                    thread_num=1,
-                    batch_num=3,
-                    target_language="简体中文",
-                    model="test-model",
-                    use_cache=True,
-                    base_url="https://api.example/v1",
-                    api_key="sk-test",
-                    chunking_config=ChunkingConfig(
-                        min_items=3, max_items=3, context_before_lines=0, context_after_lines=0
-                    ),
-                )
-            t.client = Mock()
-            try:
-                chunk = {
-                    "1": {"id": "seg_0001", "gap": 0.0, "src": "一句目A"},
-                    "2": {"id": "seg_0002", "gap": 0.2, "src": "二句目B"},
-                    "3": {"id": "seg_0003", "gap": 0.2, "src": "ポケットモンスター"},
-                }
-                prompt = Template(TRANSLATE_PROMPT).safe_substitute(
-                    target_language="简体中文", custom_prompt=""
-                )
-                params = t._cache_params(prompt)
-                snap = BatchContextSnapshot.build(
-                    batch_rows=list(chunk.values()),
-                    before=(),
-                    after=(),
-                    source_language="",
-                    target_language="简体中文",
-                    base_url="https://api.example/v1",
-                    model_name="test-model",
-                    temperature=0.3,
-                    is_reflect=False,
-                    prompt_hash=params["prompt_hash"],
-                    glossary_version="",
-                    mode="batch",
-                )
-                t.cache_manager.set_segment_translation(
-                    snap.segment_cache_key(1, "二句目B"),
-                    model_name="test-model",
-                    target_language="简体中文",
-                    source_text="二句目B",
-                    corrected_text=None,
-                    translated_text="缓存中间句B",
-                    translation_basis="source",
-                    basis_text_hash=compute_basis_text_hash("二句目B"),
-                )
-                t.client.chat.completions.create.return_value = _resp(
-                    {
-                        "items": [
-                            {"id": "seg_0001", "corrected_text": None, "translation": "新翻A"},
-                            {"id": "seg_0003", "corrected_text": None, "translation": "ポケットモンスター"},
-                        ]
-                    }
-                )
-                res = t._translate_chunk(chunk)
-                self.assertEqual(res["1"].translation, "新翻A")
-                self.assertEqual(res["2"].translation, "缓存中间句B")
-                # Legitimate Japanese proper name preserved with L2 note and 0 re-translations
-                self.assertEqual(res["3"].translation, "ポケットモンスター")
-                self.assertIn("疑似漏翻", res["3"].review_note)
-                self.assertEqual(t.metrics.patch_requests, 0)
-                self.assertEqual(t.metrics.single_requests, 0)
-                sent = json.loads(t.client.chat.completions.create.call_args.kwargs["messages"][-1]["content"])
-                self.assertEqual([x["id"] for x in sent["targets"]], ["seg_0001", "seg_0003"])
-                self.assertEqual(sent["window"][0], {"id": "seg_0001"})
-                self.assertEqual(sent["window"][1]["src"], "二句目B")
-                self.assertNotIn("id", sent["window"][1])
-                self.assertEqual(sent["window"][2], {"id": "seg_0003"})
-            finally:
-                t.stop()
 
     def test_qlockfile_permission_error_is_distinguished_from_concurrent_lock(self):
         import tempfile

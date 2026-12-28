@@ -1,5 +1,6 @@
 """Unit tests for resource-lane TaskScheduler and BatchProcessThread pipeline overlap."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as _qt_app  # noqa: F401
+from qt_test_support import IsolatedQtTestCase, application as _qt_app
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.entities import (
@@ -349,26 +350,54 @@ class BatchRestartTests(unittest.TestCase):
                         batch.wait(3000)
 
 
-class BatchPipelineOverlapTests(unittest.TestCase):
+class _StageThread(QThread):
+    progress = pyqtSignal(int, str)
+    error = pyqtSignal(str)
+
+    def __init__(self, task):
+        super().__init__()
+        self.task = task
+
+    def stop(self):
+        pass
+
+    def write_output(self, translation="", *, hard=False):
+        out = Path(self.task.output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        data = ASRData([ASRDataSeg("こんにちは", 0, 1000, translation)])
+        if hard:
+            data.to_ass(None, "译文在上", str(out))
+        else:
+            data.to_srt(save_path=str(out))
+
+
+class _TranscriptThread(_StageThread):
+    finished = pyqtSignal(object)
+
+    def run(self):
+        self.write_output()
+        self.finished.emit(self.task)
+
+
+class _SubtitleThread(_StageThread):
+    finished = pyqtSignal(str, str)
+    skipped_summary = pyqtSignal(list)
+
+    def __init__(self, task):
+        super().__init__(task)
+        self.untranslated_rows = []
+
+    def run(self):
+        self.write_output("你好")
+        self.finished.emit(self.task.video_path, self.task.output_path)
+
+
+class BatchPipelineOverlapTests(IsolatedQtTestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self._orig = {
-            "work_dir": cfg.work_dir.value,
-            "need_video": cfg.need_video.value,
-            "soft_subtitle": cfg.soft_subtitle.value,
-            "review_before_synthesis": cfg.review_before_synthesis.value,
-            "need_translate": cfg.need_translate.value,
-            "translator_service": cfg.translator_service.value,
-            "llm_service": cfg.llm_service.value,
-            "gemini_api_base": cfg.gemini_api_base.value,
-            "ollama_api_base": cfg.ollama_api_base.value,
-            "transcribe_model": cfg.transcribe_model.value,
-            "faster_whisper_device": cfg.faster_whisper_device.value,
-            "video_encoder": cfg.video_encoder.value,
-            "video_codec": cfg.video_codec.value,
-            "export_all_layouts": cfg.export_all_layouts.value,
-        }
+        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._lock = threading.Lock()
+        self.active_gpu = self.peak_gpu = 0
         cfg.set(cfg.work_dir, str(self.root / "work"), save=False)
         cfg.set(cfg.need_video, True, save=False)
         cfg.set(cfg.soft_subtitle, True, save=False)
@@ -384,10 +413,44 @@ class BatchPipelineOverlapTests(unittest.TestCase):
         cfg.set(cfg.video_codec, "H.265", save=False)
         cfg.set(cfg.export_all_layouts, False, save=False)
 
-    def tearDown(self):
-        for name, value in self._orig.items():
-            cfg.set(getattr(cfg, name), value, save=False)
-        self._tmp.cleanup()
+    @contextmanager
+    def _gpu(self):
+        with self._lock:
+            self.active_gpu += 1
+            self.peak_gpu = max(self.peak_gpu, self.active_gpu)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.active_gpu -= 1
+
+    @contextmanager
+    def _batch(self, transcript=_TranscriptThread, subtitle=_SubtitleThread, *, release=None, **stages):
+        batch = BatchProcessThread()
+        self.completed = []
+        self.errors = []
+        batch.task_completed.connect(self.completed.append)
+        batch.task_error.connect(lambda path, error: self.errors.append((path, error)))
+        with (
+            patch.multiple("app.thread.batch_process_thread", TranscriptThread=transcript,
+                           SubtitleThread=subtitle, **stages),
+            patch("app.core.task_factory.is_audio_only_media", return_value=False),
+            patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
+            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
+        ):
+            try:
+                yield batch
+            finally:
+                if release is not None:
+                    release.set()
+                batch.stop_all()
+                self.assertTrue(_settle(lambda: not batch.isRunning(), timeout=2.0))
+
+    def _assert_completed(self, *videos):
+        expected = [str(v) for v in videos]
+        self.assertTrue(_settle(lambda: self.errors or len(self.completed) == len(expected), timeout=5.0))
+        self.assertEqual(self.errors, [])
+        self.assertCountEqual(self.completed, expected)
 
     def _make_video(self, name: str) -> Path:
         path = self.root / name
@@ -395,377 +458,117 @@ class BatchPipelineOverlapTests(unittest.TestCase):
         return path
 
     def test_video2_gpu_transcribe_overlaps_with_video1_network_subtitle(self):
-        v1 = self._make_video("ep01.mp4")
-        v2 = self._make_video("ep02.mp4")
+        v1, v2 = self._make_video("ep01.mp4"), self._make_video("ep02.mp4")
+        translating = threading.Event()
+        transcribing = threading.Event()
+        overlap = threading.Event()
 
-        lock = threading.Lock()
-        active_gpu = 0
-        peak_gpu = 0
-        v1_sub_entered = threading.Event()
-        v2_gpu_entered = threading.Event()
-        overlap_observed = threading.Event()
+        class Transcribe(_TranscriptThread):
+            def write_output(worker):
+                with self._gpu():
+                    if Path(worker.task.file_path) == v2:
+                        # Hold the GPU until video 1 is inside its translation worker.
+                        transcribing.set()
+                        translating.wait(3)
+                    super().write_output()
 
-        class FakeTranscriptThread(QThread):
-            finished = pyqtSignal(object)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
+        class Translate(_SubtitleThread):
+            def run(worker):
+                if Path(worker.task.video_path) == v1:
+                    translating.set()
+                    if transcribing.wait(3):
+                        overlap.set()
+                super().run()
 
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
-            def run(self):
-                nonlocal active_gpu, peak_gpu
-                with lock:
-                    active_gpu += 1
-                    peak_gpu = max(peak_gpu, active_gpu)
-                try:
-                    if Path(self.task.file_path) == v2:
-                        # If v1 is already inside SubtitleThread, we have genuine GPU||Network overlap!
-                        if v1_sub_entered.is_set():
-                            overlap_observed.set()
-                        v2_gpu_entered.set()
-                    out = Path(self.task.output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(out))
-                    time.sleep(0.03)
-                finally:
-                    with lock:
-                        active_gpu -= 1
-                self.finished.emit(self.task)
-
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
-
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-                self.untranslated_rows = []
-
-            def stop(self):
-                pass
-
-            def run(self):
-                if Path(self.task.video_path) == v1:
-                    v1_sub_entered.set()
-                    # Hold v1's network translation open until v2 enters GPU transcription
-                    if v2_gpu_entered.wait(timeout=3.0):
-                        overlap_observed.set()
-                out = Path(self.task.output_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                ASRData([ASRDataSeg("こんにちは", 0, 1000, "你好")]).to_srt(save_path=str(out))
-                self.finished.emit(self.task.video_path, str(out))
-
-        batch = BatchProcessThread()
-        completed = []
-        errors = []
-        batch.task_completed.connect(completed.append)
-        batch.task_error.connect(lambda p, e: errors.append((p, e)))
-
-        with (
-            patch("app.thread.batch_process_thread.TranscriptThread", FakeTranscriptThread),
-            patch("app.thread.batch_process_thread.SubtitleThread", FakeSubtitleThread),
-            patch("app.core.task_factory.is_audio_only_media", return_value=False),
-            patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
-            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
-        ):
-            try:
-                batch.add_task(BatchTask(str(v1), BatchTaskType.FULL_PROCESS))
-                batch.add_task(BatchTask(str(v2), BatchTaskType.FULL_PROCESS))
-                self.assertTrue(_settle(lambda: len(completed) == 2, timeout=5.0))
-            finally:
-                batch.stop_all()
-                _settle(lambda: not batch.isRunning(), timeout=2.0)
-
-        self.assertEqual(errors, [])
-        self.assertEqual(set(completed), {str(v1), str(v2)})
-        self.assertEqual(peak_gpu, 1)
-        self.assertTrue(overlap_observed.is_set(), "Video 2 GPU transcribe did not overlap with Video 1 Network subtitle")
-        self.assertEqual(batch.scheduler.active_count(), 0)
+        with self._batch(Transcribe, Translate) as batch:
+            for video in (v1, v2):
+                batch.add_task(BatchTask(str(video), BatchTaskType.FULL_PROCESS))
+            self._assert_completed(v1, v2)
+            self.assertEqual(batch.scheduler.active_count(), 0)
+        self.assertEqual(self.peak_gpu, 1)
+        self.assertTrue(overlap.is_set())
 
     def test_local_llm_translation_serializes_on_gpu_lane_without_vram_clash(self):
         cfg.set(cfg.llm_service, LLMServiceEnum.OLLAMA, save=False)
-        v1 = self._make_video("local1.mp4")
-        v2 = self._make_video("local2.mp4")
+        videos = [self._make_video(name) for name in ("local1.mp4", "local2.mp4")]
 
-        lock = threading.Lock()
-        active_gpu_workers = 0
-        peak_gpu_workers = 0
+        write_output = _StageThread.write_output
 
-        class FakeTranscriptThread(QThread):
-            finished = pyqtSignal(object)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
+        def gpu_output(worker, *args):
+            with self._gpu():
+                time.sleep(0.05)
+                write_output(worker, *args)
 
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
-            def run(self):
-                nonlocal active_gpu_workers, peak_gpu_workers
-                with lock:
-                    active_gpu_workers += 1
-                    peak_gpu_workers = max(peak_gpu_workers, active_gpu_workers)
-                try:
-                    time.sleep(0.05)
-                    out = Path(self.task.output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(out))
-                finally:
-                    with lock:
-                        active_gpu_workers -= 1
-                self.finished.emit(self.task)
-
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
-
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-                self.untranslated_rows = []
-
-            def stop(self):
-                pass
-
-            def run(self):
-                nonlocal active_gpu_workers, peak_gpu_workers
-                with lock:
-                    active_gpu_workers += 1
-                    peak_gpu_workers = max(peak_gpu_workers, active_gpu_workers)
-                try:
-                    time.sleep(0.05)
-                    out = Path(self.task.output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    ASRData([ASRDataSeg("こんにちは", 0, 1000, "你好")]).to_srt(save_path=str(out))
-                finally:
-                    with lock:
-                        active_gpu_workers -= 1
-                self.finished.emit(self.task.video_path, str(out))
-
-        batch = BatchProcessThread()
-        completed = []
-        batch.task_completed.connect(completed.append)
-
-        with (
-            patch("app.thread.batch_process_thread.TranscriptThread", FakeTranscriptThread),
-            patch("app.thread.batch_process_thread.SubtitleThread", FakeSubtitleThread),
-            patch("app.core.task_factory.is_audio_only_media", return_value=False),
-            patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
-            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
-        ):
-            try:
-                batch.add_task(BatchTask(str(v1), BatchTaskType.FULL_PROCESS))
-                batch.add_task(BatchTask(str(v2), BatchTaskType.FULL_PROCESS))
-                self.assertTrue(_settle(lambda: len(completed) == 2, timeout=5.0))
-            finally:
-                batch.stop_all()
-                _settle(lambda: not batch.isRunning(), timeout=2.0)
-
-        self.assertEqual(set(completed), {str(v1), str(v2)})
-        self.assertEqual(peak_gpu_workers, 1, "Local Ollama translation must NOT overlap with Whisper on GPU")
+        with patch.object(_StageThread, "write_output", gpu_output), self._batch() as batch:
+            for video in videos:
+                batch.add_task(BatchTask(str(video), BatchTaskType.FULL_PROCESS))
+            self._assert_completed(*videos)
+        self.assertEqual(self.peak_gpu, 1, "Local Ollama translation must not overlap Whisper")
 
     def test_needs_review_releases_network_lane_so_next_video_completes(self):
         cfg.set(cfg.review_before_synthesis, True, save=False)
-        v1 = self._make_video("review1.mp4")
-        v2 = self._make_video("review2.mp4")
+        v1, v2 = self._make_video("review1.mp4"), self._make_video("review2.mp4")
 
-        class FakeTranscriptThread(QThread):
-            finished = pyqtSignal(object)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
+        class Translate(_SubtitleThread):
+            def write_output(worker, translation):
+                if Path(worker.task.video_path) == v1:
+                    worker.untranslated_rows = ["1"]
+                    translation = ""
+                super().write_output(translation)
 
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
-            def run(self):
-                out = Path(self.task.output_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(out))
-                self.finished.emit(self.task)
-
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
-
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-                self.untranslated_rows = ["1"] if Path(task.video_path) == v1 else []
-
-            def stop(self):
-                pass
-
-            def run(self):
-                out = Path(self.task.output_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                tr = "" if Path(self.task.video_path) == v1 else "你好"
-                ASRData([ASRDataSeg("こんにちは", 0, 1000, tr)]).to_srt(save_path=str(out))
-                self.finished.emit(self.task.video_path, str(out))
-
-        batch = BatchProcessThread()
-        completed = []
-        needs_review = []
-        batch.task_completed.connect(completed.append)
-        batch.task_needs_review.connect(lambda p, n: needs_review.append((p, n)))
-
-        with (
-            patch("app.thread.batch_process_thread.TranscriptThread", FakeTranscriptThread),
-            patch("app.thread.batch_process_thread.SubtitleThread", FakeSubtitleThread),
-            patch("app.core.task_factory.is_audio_only_media", return_value=False),
-            patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
-            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
-        ):
-            try:
-                t1 = BatchTask(str(v1), BatchTaskType.FULL_PROCESS)
-                t2 = BatchTask(str(v2), BatchTaskType.FULL_PROCESS)
-                batch.add_task(t1)
-                batch.add_task(t2)
-                self.assertTrue(_settle(lambda: len(needs_review) == 1 and len(completed) == 1, timeout=5.0))
-                self.assertEqual(t1.status, BatchTaskStatus.NEEDS_REVIEW)
-                self.assertEqual(t2.status, BatchTaskStatus.COMPLETED)
-                self.assertIsNone(batch.scheduler.active_lane_of(str(v1)))
-                self.assertEqual(batch.scheduler.active_count(), 0)
-            finally:
-                batch.stop_all()
-                _settle(lambda: not batch.isRunning(), timeout=2.0)
+        with self._batch(subtitle=Translate) as batch:
+            needs_review = []
+            batch.task_needs_review.connect(lambda p, n: needs_review.append((p, n)))
+            t1, t2 = [BatchTask(str(v), BatchTaskType.FULL_PROCESS) for v in (v1, v2)]
+            batch.add_task(t1)
+            batch.add_task(t2)
+            self._assert_completed(v2)
+            self.assertTrue(_settle(lambda: len(needs_review) == 1))
+            self.assertEqual(t1.status, BatchTaskStatus.NEEDS_REVIEW)
+            self.assertEqual(t2.status, BatchTaskStatus.COMPLETED)
+            self.assertIsNone(batch.scheduler.active_lane_of(str(v1)))
+            self.assertEqual(batch.scheduler.active_count(), 0)
 
     def test_hard_sub_nvenc_synthesis_queues_behind_active_gpu_transcribe(self):
         cfg.set(cfg.soft_subtitle, False, save=False)
-        cfg.set(cfg.video_encoder, "nvenc", save=False)
-        v1 = self._make_video("hard1.mp4")
-        v2 = self._make_video("hard2.mp4")
-
-        lock = threading.Lock()
-        active_gpu = 0
-        peak_gpu = 0
+        v1, v2 = self._make_video("hard1.mp4"), self._make_video("hard2.mp4")
         v2_gpu_started = threading.Event()
         release_v2_gpu = threading.Event()
-        v1_synth_queued = threading.Event()
 
-        class FakeTranscriptThread(QThread):
-            finished = pyqtSignal(object)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
-            def run(self):
-                nonlocal active_gpu, peak_gpu
-                with lock:
-                    active_gpu += 1
-                    peak_gpu = max(peak_gpu, active_gpu)
-                try:
-                    if Path(self.task.file_path) == v2:
+        class Transcribe(_TranscriptThread):
+            def write_output(worker):
+                with self._gpu():
+                    if Path(worker.task.file_path) == v2:
                         v2_gpu_started.set()
-                        release_v2_gpu.wait(timeout=3.0)
-                    out = Path(self.task.output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(out))
-                finally:
-                    with lock:
-                        active_gpu -= 1
-                self.finished.emit(self.task)
+                        release_v2_gpu.wait(5)
+                    super().write_output()
 
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
+        class Translate(_SubtitleThread):
+            def write_output(worker, translation):
+                if Path(worker.task.video_path) == v1:
+                    v2_gpu_started.wait(3)
+                super().write_output(translation, hard=True)
 
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-                self.untranslated_rows = []
-
-            def stop(self):
-                pass
-
-            def run(self):
-                if Path(self.task.video_path) == v1:
-                    # Wait until v2 is actively holding the GPU lane
-                    v2_gpu_started.wait(timeout=3.0)
-                out = Path(self.task.output_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                ASRData([ASRDataSeg("こんにちは", 0, 1000, "你好")]).to_ass(None, "译文在上", str(out))
-                self.finished.emit(self.task.video_path, str(out))
-
-        class FakeSynthesisThread(QThread):
+        class Synthesize(_StageThread):
             finished = pyqtSignal(object)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
 
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
-            def run(self):
-                nonlocal active_gpu, peak_gpu
-                with lock:
-                    active_gpu += 1
-                    peak_gpu = max(peak_gpu, active_gpu)
-                try:
+            def run(worker):
+                with self._gpu():
                     time.sleep(0.03)
-                finally:
-                    with lock:
-                        active_gpu -= 1
-                self.finished.emit(self.task)
+                worker.finished.emit(worker.task)
 
-        batch = BatchProcessThread()
-        completed = []
-        batch.task_completed.connect(completed.append)
-        batch.task_progress.connect(
-            lambda p, _prog, msg: v1_synth_queued.set() if p == str(v1) and "GPU" in msg else None
-        )
-
-        with (
-            patch("app.thread.batch_process_thread.TranscriptThread", FakeTranscriptThread),
-            patch("app.thread.batch_process_thread.SubtitleThread", FakeSubtitleThread),
-            patch("app.thread.batch_process_thread.VideoSynthesisThread", FakeSynthesisThread),
-            patch("app.core.task_factory.is_audio_only_media", return_value=False),
-            patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
-            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
-        ):
-            try:
-                batch.add_task(BatchTask(str(v1), BatchTaskType.FULL_PROCESS))
-                batch.add_task(BatchTask(str(v2), BatchTaskType.FULL_PROCESS))
-                # Wait until v1 finishes translation and queues its NVENC synthesis behind v2's GPU transcribe
-                self.assertTrue(_settle(v1_synth_queued.is_set, timeout=4.0))
-                self.assertEqual(batch.scheduler.pending_lane_of(str(v1)), ResourceLane.GPU)
-                release_v2_gpu.set()
-                self.assertTrue(_settle(lambda: len(completed) == 2, timeout=5.0))
-            finally:
-                release_v2_gpu.set()
-                batch.stop_all()
-                _settle(lambda: not batch.isRunning(), timeout=2.0)
-
-        self.assertEqual(set(completed), {str(v1), str(v2)})
-        self.assertEqual(peak_gpu, 1, "NVENC synthesis must never collide with Whisper on the GPU lane")
+        with self._batch(Transcribe, Translate, VideoSynthesisThread=Synthesize, release=release_v2_gpu) as batch:
+            queued = threading.Event()
+            batch.task_progress.connect(
+                lambda p, _prog, msg: queued.set() if p == str(v1) and "GPU" in msg else None
+            )
+            for video in (v1, v2):
+                batch.add_task(BatchTask(str(video), BatchTaskType.FULL_PROCESS))
+            self.assertTrue(_settle(queued.is_set))
+            self.assertEqual(batch.scheduler.pending_lane_of(str(v1)), ResourceLane.GPU)
+            release_v2_gpu.set()
+            self._assert_completed(v1, v2)
+        self.assertEqual(self.peak_gpu, 1, "NVENC synthesis must never collide with Whisper")
 
     def test_stale_callbacks_after_cancel_and_resubmit_cannot_release_new_task_slot(self):
         video = self._make_video("rerun.mp4")
@@ -928,78 +731,26 @@ class BatchPipelineOverlapTests(unittest.TestCase):
                 v2_sub_queued = threading.Event()
                 expected_skip = {"stage": "optimize", "row_key": "2", "reason": "skipped"}
 
-                class FakeTranscriptThread(QThread):
-                    finished = pyqtSignal(object)
-                    progress = pyqtSignal(int, str)
-                    error = pyqtSignal(str)
-
-                    def __init__(self, task):
-                        super().__init__()
-                        self.task = task
-
-                    def stop(self):
-                        pass
-
-                    def run(self):
-                        out = Path(self.task.output_path)
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(out))
-                        self.finished.emit(self.task)
-
-                class FakeSubtitleThread(QThread):
-                    finished = pyqtSignal(str, str)
-                    progress = pyqtSignal(int, str)
-                    error = pyqtSignal(str)
-                    skipped_summary = pyqtSignal(list)
-
-                    def __init__(self, task):
-                        super().__init__()
-                        self.task = task
-                        self.untranslated_rows = []
-                        # Deliberately omit `skipped_items` to verify Qt `skipped_summary` delivery
-                        # even when constructed on BatchProcessThread.run() (no Qt event loop)!
-
-                    def stop(self):
-                        pass
-
-                    def run(self):
-                        if Path(self.task.video_path) == v1:
+                class Translate(_SubtitleThread):
+                    def write_output(worker, translation):
+                        if Path(worker.task.video_path) == v1:
                             v1_sub_entered.set()
-                            release_v1_sub.wait(timeout=4.0)
-                        out = Path(self.task.output_path)
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        ASRData([ASRDataSeg("こんにちは", 0, 1000, "你好")]).to_srt(save_path=str(out))
-                        if Path(self.task.video_path) == v2:
-                            self.skipped_summary.emit([expected_skip])
-                        self.finished.emit(self.task.video_path, str(out))
+                            release_v1_sub.wait(5)
+                        super().write_output(translation)
+                        if Path(worker.task.video_path) == v2:
+                            # No skipped_items attribute: only the queued Qt signal can deliver this.
+                            worker.skipped_summary.emit([expected_skip])
 
-                batch = BatchProcessThread()
-                completed = []
-                batch.task_completed.connect(completed.append)
-                batch.task_progress.connect(
-                    lambda p, _prog, msg: v2_sub_queued.set() if p == str(v2) and "等待" in msg else None
-                )
-
-                t1 = BatchTask(str(v1), mode)
-                t2 = BatchTask(str(v2), mode)
-                with (
-                    patch("app.thread.batch_process_thread.TranscriptThread", FakeTranscriptThread),
-                    patch("app.thread.batch_process_thread.SubtitleThread", FakeSubtitleThread),
-                    patch("app.core.task_factory.is_audio_only_media", return_value=False),
-                    patch("app.core.task_scheduler.is_audio_only_media", return_value=False),
-                    patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
-                ):
-                    try:
-                        batch.add_task(t1)
-                        batch.add_task(t2)
-                        # Wait until v1 holds NETWORK and v2's subtitle stage is queued on NETWORK
-                        self.assertTrue(_settle(lambda: v1_sub_entered.is_set() and v2_sub_queued.is_set(), timeout=4.0))
-                        release_v1_sub.set()
-                        self.assertTrue(_settle(lambda: len(completed) == 2, timeout=5.0))
-                    finally:
-                        release_v1_sub.set()
-                        batch.stop_all()
-                        _settle(lambda: not batch.isRunning(), timeout=2.0)
+                t1, t2 = [BatchTask(str(v), mode) for v in (v1, v2)]
+                with self._batch(subtitle=Translate, release=release_v1_sub) as batch:
+                    batch.task_progress.connect(
+                        lambda p, _prog, msg: v2_sub_queued.set() if p == str(v2) and "等待" in msg else None
+                    )
+                    batch.add_task(t1)
+                    batch.add_task(t2)
+                    self.assertTrue(_settle(lambda: v1_sub_entered.is_set() and v2_sub_queued.is_set()))
+                    release_v1_sub.set()
+                    self._assert_completed(v1, v2)
 
                 self.assertEqual(t2.status, BatchTaskStatus.COMPLETED)
                 self.assertEqual(t2.review_rows, [expected_skip])
@@ -1015,20 +766,10 @@ class BatchPipelineOverlapTests(unittest.TestCase):
         release_s1 = threading.Event()
         seen_urls = {}
 
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
-
+        class FakeSubtitleThread(_SubtitleThread):
             def __init__(self, task):
-                super().__init__()
-                self.task = task
-                self.untranslated_rows = []
+                super().__init__(task)
                 seen_urls[task.subtitle_path] = task.subtitle_config.base_url
-
-            def stop(self):
-                pass
 
             def run(self):
                 if Path(self.task.subtitle_path) == s1:
@@ -1077,19 +818,7 @@ class BatchPipelineOverlapTests(unittest.TestCase):
         ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(bad_srt))
         ASRData([ASRDataSeg("こんにちは", 0, 1000)]).to_srt(save_path=str(good_srt))
 
-        class FakeSubtitleThread(QThread):
-            finished = pyqtSignal(str, str)
-            progress = pyqtSignal(int, str)
-            error = pyqtSignal(str)
-            skipped_summary = pyqtSignal(list)
-
-            def __init__(self, task):
-                super().__init__()
-                self.task = task
-
-            def stop(self):
-                pass
-
+        class FakeSubtitleThread(_SubtitleThread):
             def run(self):
                 self.finished.emit("", self.task.output_path)
 

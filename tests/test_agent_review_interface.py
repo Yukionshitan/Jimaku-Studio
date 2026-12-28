@@ -21,12 +21,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
-from PyQt5.QtCore import QCoreApplication, QEvent
+from qt_test_support import IsolatedQtTestCase
 from PyQt5.QtWidgets import QAbstractButton, QApplication, QFrame
 from qfluentwidgets import PrimaryPushButton
-from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
 from app.components.agent_review_dialog import AgentReviewConfigDialog
@@ -60,32 +57,6 @@ from app.core.subtitle_processor.review_assistant import (
 )
 from app.core.subtitle_processor.translation_state import ProjectTranslationState
 from app.view.subtitle_review_interface import SubtitleReviewInterface
-
-
-class _IsolatedCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-                w.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._save_patch.stop()
 
 
 class AgentReviewerCoreTests(unittest.TestCase):
@@ -430,7 +401,9 @@ class AgentReviewerCoreTests(unittest.TestCase):
         self.assertEqual(new_data["2"]["translated_subtitle"], "等一下")
 
 
-class AgentReviewerUITests(_IsolatedCase):
+class AgentReviewerUITests(IsolatedQtTestCase):
+    delete_widgets = True
+
     def test_config_dialog_saves_backend_and_has_single_primary(self):
         dlg = AgentReviewConfigDialog()
         self._widgets.append(dlg)
@@ -623,8 +596,10 @@ class AgentReviewerUITests(_IsolatedCase):
             self.assertTrue(review.agent_undo_action.isEnabled())
 
 
-class AgentReviewerAuditRegressionTests(_IsolatedCase):
+class AgentReviewerAuditRegressionTests(IsolatedQtTestCase):
     """Reproduces every P1 and behavioral deviation from the adversarial write-back audit."""
+
+    delete_widgets = True
 
     @staticmethod
     def _write_decisions(pack_dir: Path, decisions: list[dict], *, batch_id: str | None = None) -> Path:

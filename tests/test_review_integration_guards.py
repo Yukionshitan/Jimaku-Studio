@@ -119,6 +119,8 @@ class ReviewActions(unittest.TestCase):
 
     def test_exit_cancel_keeps_glossary_and_style(self):
         window = self.widget(QWidget)
+        window.subtitleStyleInterface = object()
+        self.assertTrue(MainWindow._confirm_subtitle_close(window))
         workbench = Mock()
         workbench.has_unsaved_changes.return_value = True
         window.glossaryInterface = NS(workbench=workbench)

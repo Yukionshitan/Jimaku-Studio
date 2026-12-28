@@ -36,7 +36,6 @@ from app.core.utils.cancellation import TaskCancelled, check_cancelled, current_
 from app.thread.file_download_thread import FileDownloadThread
 from app.thread.modelscope_download_thread import ModelscopeDownloadThread
 from app.thread.video_info_thread import VideoInfoThread, _thumbnail_path
-from app.view.main_window import MainWindow
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -427,7 +426,3 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(store.value("unrelated"), "keep")
         self.assertFalse(store.contains("missing_since/" + key))
         self.assertFalse(store.contains("missing_since/" + removed))
-
-    def test_close_guard_accepts_style_stub(self):
-        window = SimpleNamespace(subtitleStyleInterface=object())
-        self.assertTrue(MainWindow._confirm_subtitle_close(window))

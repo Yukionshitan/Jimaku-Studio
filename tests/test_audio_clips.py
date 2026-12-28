@@ -1,16 +1,42 @@
 from array import array
 import json
+import math
 from pathlib import Path
+import random
 import tempfile
 import unittest
 from unittest.mock import Mock
 import wave
 
-from app.core.bk_asr.audio_clips import extract_pcm16_clip, read_pcm16, resolve_project_audio, write_pcm16
+import isolated_app_data  # noqa: F401
+from app.core.bk_asr.audio_clips import extract_pcm16_clip, pcm16_metrics, read_pcm16, resolve_project_audio, write_pcm16
 from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.vocal_separator import SEPARATOR_VERSION, _stamp
 from app.core.subtitle_processor.agent_review.packer import export_agent_review_pack
 from app.core.subtitle_processor.translation_state import compute_media_fingerprint
+
+
+def _reference_metrics(pcm, rate):
+    def db(x):
+        return 20 * math.log10(x / 32768) if x else -99.0
+    frame = int(.03 * rate)
+    rms = math.sqrt(sum(v * v for v in pcm) / len(pcm)) if pcm else 0
+    n = len(pcm) // frame
+    levels = sorted(sum(v * v for v in pcm[i:i+frame]) / frame for i in range(0, n*frame, frame))
+    spread = (db(math.sqrt(levels[int(.9*(n-1))])) - db(math.sqrt(levels[int(.1*(n-1))]))) if n >= 4 else 0.0
+    return dict(raw_rms=round(rms, 2), rms_db=round(db(rms), 1), peak_db=round(db(max(map(abs, pcm), default=0)), 1),
+                voiced_frame_ratio=round(sum(x >= 33956 for x in levels) / n, 3) if n else 0.0,
+                dynamic_range_db=round(spread, 1))
+
+
+class PCMMetricParityTests(unittest.TestCase):
+    def test_mixed_rate_and_incomplete_frames(self):
+        rng = random.Random(51)
+        for rate in (8000, 16000, 22050, 44100, 48000):
+            frame = int(.03 * rate)
+            for length in (0, 1, frame-1, frame, frame+1, 4*frame-1, 4*frame, 7*frame+9):
+                pcm = array("h", (rng.choice([0, 185, 184, -32768, 32767, -1900]) for _ in range(length)))
+                self.assertEqual(pcm16_metrics(pcm, rate), _reference_metrics(pcm, rate))
 
 
 class AudioClipTests(unittest.TestCase):

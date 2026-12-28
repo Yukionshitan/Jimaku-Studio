@@ -58,7 +58,6 @@ from app.core.entities import (
 from app.core.storage.cache_manager import CacheManager
 from app.core.subtitle_processor.rate_limit import RateLimitRegistry
 from app.core.subtitle_processor.translate import OpenAITranslator
-from app.core.subtitle_processor.translation_chunker import ChunkingConfig
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
@@ -783,74 +782,6 @@ class CrossModuleStateBasisFingerprintAndPipelineTests(unittest.TestCase):
                 self.assertEqual(len(proj_state.segments), 1)
                 self.assertIn(bound_sid, proj_state.segments)
                 self.assertEqual(proj_state.segments[bound_sid]["basis_status"], BASIS_STATUS_ALIGNED)
-
-    def test_gap_insertion_selectively_invalidates_affected_batch_cache_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp) / "cache"
-            with (
-                patch.object(OpenAITranslator, "_init_client"),
-                patch("app.core.subtitle_processor.translate.CACHE_PATH", str(cache_dir)),
-            ):
-                t = OpenAITranslator(
-                    thread_num=1,
-                    batch_num=3,
-                    target_language="简体中文",
-                    model="test-model",
-                    use_cache=True,
-                    base_url="https://api.example/v1",
-                    api_key="sk-test",
-                    chunking_config=ChunkingConfig(
-                        min_items=2,
-                        max_items=3,
-                        scene_gap_sec=2.0,
-                        neighbor_cutoff_gap_sec=3.0,
-                        context_before_lines=1,
-                        context_after_lines=1,
-                    ),
-                )
-            t.client = Mock()
-            try:
-                def fake_create(**kwargs):
-                    payload = json.loads(kwargs["messages"][-1]["content"])
-                    return _llm_resp(
-                        [
-                            {"id": item["id"], "corrected_text": None, "translation": f"译:{item['src']}"}
-                            for item in payload["targets"]
-                        ]
-                    )
-
-                t.client.chat.completions.create.side_effect = fake_create
-
-                # Initial two scenes separated by 5s gap
-                base = [
-                    ASRDataSeg("场景一A", 0, 1000),
-                    ASRDataSeg("场景一B", 1100, 2000),
-                    ASRDataSeg("场景二C", 7000, 8000),
-                    ASRDataSeg("场景二D", 8100, 9000),
-                ]
-                t.translate_subtitle(ASRData(base))
-                self.assertEqual(t.client.chat.completions.create.call_count, 2)
-
-                # Insert a rescued gap cue inside Scene 1 -> Scene 1 invalidates (1 API call), Scene 2 stays 100% cached!
-                t.client.chat.completions.create.reset_mock()
-                with_gap = [
-                    ASRDataSeg("场景一A", 0, 1000),
-                    ASRDataSeg("补漏台詞", 1020, 1080, source_gap_id="gap-001"),
-                    ASRDataSeg("场景一B", 1100, 2000),
-                    ASRDataSeg("场景二C", 7000, 8000),
-                    ASRDataSeg("场景二D", 8100, 9000),
-                ]
-                out = t.translate_subtitle(ASRData(with_gap))
-                self.assertEqual(t.client.chat.completions.create.call_count, 1)
-                sent = json.loads(t.client.chat.completions.create.call_args.kwargs["messages"][-1]["content"])
-                self.assertEqual([x["src"] for x in sent["targets"]], ["场景一A", "补漏台詞", "场景一B"])
-                self.assertEqual(
-                    [s.translated_text for s in out.segments],
-                    ["译:场景一A", "译:补漏台詞", "译:场景一B", "译:场景二C", "译:场景二D"],
-                )
-            finally:
-                t.stop()
-                t.cache_manager.db_manager.close()
 
 
 if __name__ == "__main__":

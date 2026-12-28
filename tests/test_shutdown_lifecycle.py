@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+SHUTDOWN_MODES = ("close", "direct", "close-timeout", "direct-timeout")
 
 
 def exercise_shutdown(mode):
@@ -197,6 +198,11 @@ class ShutdownLifecycleTests(unittest.TestCase):
             errors.assert_not_called()
             complete.assert_not_called()
 
+    def test_window_close_and_direct_quit_with_and_without_timeout(self):
+        for mode in SHUTDOWN_MODES:
+            with self.subTest(mode=mode):
+                self.run_probe(mode)
+
     def run_probe(self, mode):
         result = subprocess.run(
             [sys.executable, "-B", "-X", "utf8", "-X", "faulthandler", __file__, mode],
@@ -205,21 +211,9 @@ class ShutdownLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Destroyed while thread is still running", result.stderr)
 
-    def test_cancel_then_close_joins_workers_and_keeps_batch_snapshot(self):
-        self.run_probe("close")
-
-    def test_programmatic_quit_stops_detached_worker(self):
-        self.run_probe("direct")
-
-    def test_close_timeout_allows_wait_and_dismisses_prompt_on_completion(self):
-        self.run_probe("close-timeout")
-
-    def test_direct_quit_timeout_requires_explicit_force_choice(self):
-        self.run_probe("direct-timeout")
-
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["close"], ["direct"], ["close-timeout"], ["direct-timeout"]):
+    if len(sys.argv) == 2 and sys.argv[1] in SHUTDOWN_MODES:
         exercise_shutdown(sys.argv[1])
     else:
         unittest.main()

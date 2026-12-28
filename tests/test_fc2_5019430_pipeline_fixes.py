@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-from array import array
 import json
-import math
 from pathlib import Path
 import sys
 import tempfile
@@ -13,7 +11,6 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
-import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -22,6 +19,7 @@ if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
 import isolated_app_data  # noqa: F401
+from audio_test_support import write_synthetic_speech_wav
 from qt_test_support import application as qt_application  # noqa: F401
 
 from app.application.project_service import ProjectService
@@ -75,26 +73,6 @@ from app.core.subtitle_workspace import SubtitleWorkspace
 
 def _words(specs):
     return [{"word": w, "start": st, "end": en, "probability": prob} for w, st, en, prob in specs]
-
-
-def _write_synthetic_speech_wav(path: Path, total_ms: int, active_spans_ms: list[tuple[int, int]]) -> None:
-    sample_rate = 16000
-    total_samples = int(total_ms * sample_rate / 1000)
-    samples = array("h", [0] * total_samples)
-    for start_ms, end_ms in active_spans_ms:
-        a = max(0, int(start_ms * sample_rate / 1000))
-        b = min(total_samples, int(end_ms * sample_rate / 1000))
-        for n in range(a, b):
-            t = n / sample_rate
-            val = (
-                0.45 * math.sin(2.0 * math.pi * 180.0 * t)
-                + 0.30 * math.sin(2.0 * math.pi * 360.0 * t)
-                + 0.15 * math.sin(2.0 * math.pi * 720.0 * t)
-            )
-            samples[n] = int(max(-30000, min(30000, val * 14000)))
-    with wave.open(str(path), "wb") as wf:
-        wf.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        wf.writeframes(samples.tobytes())
 
 
 class FC25019430PipelineFixesTests(unittest.TestCase):
@@ -733,7 +711,7 @@ class FC25019430PipelineFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             vocal_wav = root / "dialogue_16k.wav"
-            _write_synthetic_speech_wav(vocal_wav, total_ms=6000, active_spans_ms=[(0, 1200), (2000, 3600)])
+            write_synthetic_speech_wav(vocal_wav, total_ms=6000, active_spans_ms=[(0, 1200), (2000, 3600)])
 
             segs = [ASRDataSeg("おはよう。", 0, 1200, segment_id="s1")]
             track = build_from_segments(

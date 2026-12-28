@@ -259,32 +259,21 @@ class RecoveryTriageTests(unittest.TestCase):
         self.assertEqual([i.evidence_id for i in filter_review_items(items, "missing", **options)], ["3", "2", "1", "4"])
         self.assertTrue(items[-1].is_low_risk)
 
-    def test_resumed_punctuation_only_correction_is_ignored_when_cleaning_punctuation(self):
-        data = rows()
-        data["1"]["original_subtitle"] = "はい"
-        model = SubtitleTableModel(data)
-        model.update_data(
-            {"1": "好的"},
-            clean_corrections=True,
-            resumed_rows={"1": TranslationRow("はい。", "好的", "")},
-        )
-        self.assertFalse(data["1"].get("corrected_text"))
-        self.assertEqual(data["1"].get("translation_basis"), "source")
-        self.assertEqual(data["1"].get("basis_status"), "aligned")
-
-    def test_unchanged_punctuated_source_is_not_a_proposal_after_resume(self):
-        for proposed in (None, "はい。", "はい", "はい、"):
-            with self.subTest(proposed=proposed):
+    def test_resume_ignores_punctuation_only_corrections(self):
+        cases = [("はい", TranslationRow("はい。", "好的", ""))]
+        cases.extend(("はい。", make_translation_row("はい。", proposed, "好的"))
+                     for proposed in (None, "はい。", "はい", "はい、"))
+        for source, row in cases:
+            with self.subTest(source=source, row=row):
                 data = rows()
-                data["1"]["original_subtitle"] = "はい。"
-                model = SubtitleTableModel(data)
-                model.update_data(
-                    {"1": "好的"}, clean_corrections=True,
-                    resumed_rows={"1": make_translation_row("はい。", proposed, "好的")},
+                data["1"]["original_subtitle"] = source
+                SubtitleTableModel(data).update_data(
+                    {"1": "好的"}, clean_corrections=True, resumed_rows={"1": row},
                 )
                 self.assertFalse(data["1"].get("corrected_text"))
                 self.assertEqual(data["1"]["translation_basis"], "source")
-                self.assertEqual(data["1"]["basis_text_hash"], compute_basis_text_hash("はい。"))
+                self.assertEqual(data["1"]["basis_status"], "aligned")
+                self.assertEqual(data["1"]["basis_text_hash"], compute_basis_text_hash(source))
 
     def test_review_interface_folds_and_unfolds_acoustic_gaps_low_risk_and_secondary_asr(self):
         data = rows()

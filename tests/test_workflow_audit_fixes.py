@@ -22,9 +22,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
-from qfluentwidgets.common.config import QConfig
+from qt_test_support import IsolatedQtTestCase
 
 from app.application.project_service import DraftSaveError
 from app.common.config import cfg
@@ -56,31 +54,7 @@ from app.view.subtitle_review_interface import SubtitleReviewInterface
 from app.view.transcription_interface import TranscriptionInterface
 
 
-class _IsolatedAuditCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._save_patch.stop()
-
-
-class SoftSubtitlePublishTimingTests(_IsolatedAuditCase):
+class SoftSubtitlePublishTimingTests(IsolatedQtTestCase):
     def test_publishing_staged_srt_honors_new_layout_and_rolls_back_failed_commit(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -220,7 +194,7 @@ class SoftSubtitlePublishTimingTests(_IsolatedAuditCase):
                 self.assertIn("谢谢", published_text)
 
 
-class DraftSaveFailureProtectionTests(_IsolatedAuditCase):
+class DraftSaveFailureProtectionTests(IsolatedQtTestCase):
     def test_project_switch_aborts_and_preserves_edits_when_draft_dir_unwritable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -255,7 +229,7 @@ class DraftSaveFailureProtectionTests(_IsolatedAuditCase):
                     review.project_service.load_subtitle_project(str(srt_b))
 
 
-class WorkDirIsolationAndDownloadedSubTests(_IsolatedAuditCase):
+class WorkDirIsolationAndDownloadedSubTests(IsolatedQtTestCase):
     def test_same_named_videos_use_distinct_work_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -324,7 +298,7 @@ class WorkDirIsolationAndDownloadedSubTests(_IsolatedAuditCase):
             self.assertEqual(dl_task.output_path, str(exact_sub))
 
 
-class TranscriptionRetryPreservationTests(_IsolatedAuditCase):
+class TranscriptionRetryPreservationTests(IsolatedQtTestCase):
     def test_retry_after_full_workflow_failure_keeps_output_path_and_need_next_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -364,7 +338,7 @@ class TranscriptionRetryPreservationTests(_IsolatedAuditCase):
             self.assertEqual(forwarded, [(orig_output, str(video))])
 
 
-class ProjectTargetLanguagePersistenceTests(_IsolatedAuditCase):
+class ProjectTargetLanguagePersistenceTests(IsolatedQtTestCase):
     def test_resume_last_session_and_retranslate_preserve_project_target_language(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -410,7 +384,7 @@ class ProjectTargetLanguagePersistenceTests(_IsolatedAuditCase):
                 self.assertEqual(worker.subtitle_config.target_language, TargetLanguageEnum.ENGLISH.value)
 
 
-class BatchReviewPauseAndPerRowTypeTests(_IsolatedAuditCase):
+class BatchReviewPauseAndPerRowTypeTests(IsolatedQtTestCase):
     def test_resume_keeps_review_rows_when_subtitles_cannot_be_verified(self):
         with tempfile.TemporaryDirectory() as tmp:
             video = Path(tmp) / "review.mp4"
@@ -562,7 +536,7 @@ class BatchReviewPauseAndPerRowTypeTests(_IsolatedAuditCase):
             )
 
 
-class HomeInputRoutingAndAudioOnlyTests(_IsolatedAuditCase):
+class HomeInputRoutingAndAudioOnlyTests(IsolatedQtTestCase):
     def test_home_routes_existing_srt_directly_to_translation_or_review_without_transcription(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -648,7 +622,7 @@ class HomeInputRoutingAndAudioOnlyTests(_IsolatedAuditCase):
                 mock_ffmpeg.assert_not_called()
 
 
-class SecondPassAuditFixesTests(_IsolatedAuditCase):
+class SecondPassAuditFixesTests(IsolatedQtTestCase):
     def test_resume_external_srt_and_downloaded_vtt_never_overwrite_source_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

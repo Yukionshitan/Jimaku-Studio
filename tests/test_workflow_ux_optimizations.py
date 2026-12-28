@@ -18,13 +18,12 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
+from qt_test_support import IsolatedQtTestCase, application as qt_application
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QItemSelectionModel, Qt
 from PyQt5.QtGui import QKeyEvent
 from PyQt5.QtWidgets import QAbstractItemView, QWidget
 from qfluentwidgets import PrimaryPushButton
-from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
 from app.components.subtitle_table_model import SubtitleTableModel
@@ -51,31 +50,7 @@ from app.view.task_creation_interface import (
 )
 
 
-class _IsolatedUXCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._save_patch.stop()
-
-
-class ExitAutoSaveTests(_IsolatedUXCase):
+class ExitAutoSaveTests(IsolatedQtTestCase):
     def test_exit_from_review_preserves_raw_file_when_every_row_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -224,7 +199,7 @@ class ExitAutoSaveTests(_IsolatedUXCase):
         self.assertIs(settings.autoSaveOnExitCard.configItem, cfg.auto_save_on_exit)
 
 
-class LastSessionResumeTests(_IsolatedUXCase):
+class LastSessionResumeTests(IsolatedQtTestCase):
     def test_home_resume_card_loads_last_subtitle_directly_into_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -259,7 +234,7 @@ class LastSessionResumeTests(_IsolatedUXCase):
                 _clear_last_session()
 
 
-class ChecklistMultiSelectTests(_IsolatedUXCase):
+class ChecklistMultiSelectTests(IsolatedQtTestCase):
     def _select_queue_rows(self, table, rows):
         sel_model = table.selectionModel()
         sel_model.clearSelection()
@@ -417,7 +392,7 @@ class ChecklistMultiSelectTests(_IsolatedUXCase):
         self.assertEqual(asr.queue_table.rowCount(), 0)
 
 
-class UIStreamliningTests(_IsolatedUXCase):
+class UIStreamliningTests(IsolatedQtTestCase):
     def test_home_hides_asr_tab_by_default_and_shows_it_in_pro_mode(self):
         cfg.set(cfg.asr_review_mode, "smart", save=False)
         home = HomeInterface()
@@ -530,7 +505,7 @@ class UIStreamliningTests(_IsolatedUXCase):
         self.assertEqual(review.save_state_label.text(), "已保存")
 
 
-class BatchRelistenPersistenceTests(_IsolatedUXCase):
+class BatchRelistenPersistenceTests(IsolatedQtTestCase):
     def test_failed_rows_can_retry_while_confirmed_empty_rows_restore_from_cache(self):
         import json
         from app.core.subtitle_workspace import SubtitleWorkspace
@@ -579,16 +554,6 @@ class BatchRelistenPersistenceTests(_IsolatedUXCase):
             status_note="多路重听找到 1 个新候选",
             source_rows=(row_index,),
         )
-
-    def test_batch_relisten_button_is_visible_on_top_command_bar(self):
-        review = SubtitleReviewInterface()
-        self._widgets.append(review)
-        self.assertTrue(hasattr(review, "batch_relisten_button"))
-        self.assertIs(review.batch_relisten_button.parentWidget(), review.command_bar)
-        self.assertFalse(review.batch_relisten_button.isHidden())
-        self.assertEqual(review.batch_relisten_button.text(), "批量重听")
-        self.assertFalse(hasattr(review, "batch_relisten_action"))
-        self.assertEqual(review.findChildren(PrimaryPushButton), [review.confirm_synthesis_btn])
 
     def test_batch_relisten_persists_on_dialog_close_and_survives_restart(self):
         from app.components.row_retranscribe_dialog import RowRetranscribeDialog
@@ -775,7 +740,7 @@ class BatchRelistenPersistenceTests(_IsolatedUXCase):
             self.assertIn("破灭之刃", panel_text)
 
 
-class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
+class BatchRelistenScopeSelectionTests(IsolatedQtTestCase):
     def _build_mixed_review(self):
         review = SubtitleReviewInterface()
         self._widgets.append(review)

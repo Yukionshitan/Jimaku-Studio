@@ -13,10 +13,8 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
+from qt_test_support import IsolatedQtTestCase
 from qfluentwidgets import PrimaryPushButton
-from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
@@ -27,31 +25,7 @@ from app.thread.review_threads import ShadowVerifierJobs, ShadowVerifierThread
 from app.view.home_interface import HomeInterface
 
 
-class _IsolatedCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._save_patch.stop()
-
-
-class ASRReviewWorkflowTests(_IsolatedCase):
+class ASRReviewWorkflowTests(IsolatedQtTestCase):
     def test_shared_shadow_refresh_coalesces_and_drops_stale_projects(self):
         ws = SubtitleWorkspace()
         ws.subtitle_path = "example.srt"
@@ -152,17 +126,27 @@ class ASRReviewWorkflowTests(_IsolatedCase):
         home = HomeInterface()
         self._widgets.append(home)
 
-        self.assertEqual(home.stackedWidget.count(), 6)
-        self.assertIs(home.stackedWidget.widget(0), home.task_creation_interface)
-        self.assertIs(home.stackedWidget.widget(1), home.transcription_interface)
-        self.assertIs(home.stackedWidget.widget(2), home.asr_review_interface)
-        self.assertIs(home.stackedWidget.widget(3), home.subtitle_optimization_interface)
-        self.assertIs(home.stackedWidget.widget(4), home.subtitle_review_interface)
-        self.assertIs(home.stackedWidget.widget(5), home.video_synthesis_interface)
+        asr = home.asr_review_interface
+        translation = home.subtitle_optimization_interface
+        review = home.subtitle_review_interface
+        expected = [home.task_creation_interface, home.transcription_interface, asr, translation,
+                    review, home.video_synthesis_interface]
+        self.assertEqual([home.stackedWidget.widget(i) for i in range(home.stackedWidget.count())], expected)
+        for page in (asr, review):
+            self.assertIs(page.workspace, translation.workspace)
+            self.assertIs(page.model, translation.model)
+        for page, primary in ((asr, asr.proceed_translation_btn), (translation, translation.start_button),
+                              (review, review.confirm_synthesis_btn)):
+            self.assertEqual(page.findChildren(PrimaryPushButton), [primary])
 
-        # Single PrimaryPushButton invariant on ASR Review page
-        primaries = home.asr_review_interface.findChildren(PrimaryPushButton)
-        self.assertEqual(primaries, [home.asr_review_interface.proceed_translation_btn])
+        self.assertFalse(hasattr(translation, "gap_review_button"))
+        self.assertFalse(hasattr(translation, "shadow_audit_button"))
+        self.assertTrue(hasattr(review, "gap_scan_button"))
+        self.assertTrue(hasattr(review, "shadow_audit_button"))
+        self.assertIs(review.batch_relisten_button.parentWidget(), review.command_bar)
+        self.assertFalse(review.batch_relisten_button.isHidden())
+        self.assertEqual(review.batch_relisten_button.text(), "批量重听")
+        self.assertFalse(hasattr(review, "batch_relisten_action"))
 
         # Switching tabs stops audition on ASR Review as well as Translation and Review pages
         with (

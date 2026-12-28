@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
+import qt_test_support  # noqa: F401
 from PyQt5.QtGui import QShowEvent
 from qfluentwidgets.common.config import QConfig
 
-import qt_test_support  # noqa: F401
 from app.application.project_service import ProjectService
 from app.common.config import cfg
 from app.components.FasterWhisperSettingWidget import FasterWhisperSettingWidget
@@ -531,6 +531,38 @@ class TestQuickFixesUIAAndASR(unittest.TestCase):
                 widget.deleteLater()
 
 
+class _FakeSplitter:
+    def __init__(self, **kwargs):
+        pass
+
+    def split_subtitle(self, data):
+        return data
+
+    def stop(self):
+        pass
+
+
+class _StubTranslator:
+    def __init__(self, text="", *, source=None, error=None):
+        self.text = text
+        self.source = source
+        self.error = error
+        self.skipped_rows = []
+
+    def translate_subtitle(self, data):
+        if self.error:
+            raise RuntimeError(self.error)
+        for seg in data.segments:
+            if self.source is not None:
+                seg.text = self.source
+            seg.translated_text = self.text
+            seg.translation_language = "简体中文"
+        return data
+
+    def stop(self):
+        pass
+
+
 class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
     """TRN-03 / TRN-04 / TRN-07 / TRN-10 / TRN-12 / TRN-14."""
 
@@ -692,25 +724,6 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
             out_srt = root / "demo.srt"
             ASRData([ASRDataSeg("hello", 0, 1000)]).to_srt(save_path=str(srt))
 
-            class _FakeSplitter:
-                def __init__(self, **kwargs):
-                    pass
-
-                def split_subtitle(self, data):
-                    return data
-
-                def stop(self):
-                    pass
-
-            class _FailingTranslator:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    raise RuntimeError("boom after split")
-
-                def stop(self):
-                    pass
-
             old_env = os.environ.get("DEEPLX_ENDPOINT")
             os.environ["DEEPLX_ENDPOINT"] = "https://keep-me.example/translate"
             try:
@@ -730,7 +743,7 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
                 deps = PipelineDeps(
                     splitter_cls=_FakeSplitter,
                     translator_factory=SimpleNamespace(
-                        create_translator=lambda **kw: _FailingTranslator()
+                        create_translator=lambda **kw: _StubTranslator(error="boom after split")
                     ),
                     hallucination_enabled=False,
                 )
@@ -747,18 +760,6 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
 
             token = CancellationToken()
 
-            class _OkTranslator:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    for seg in data.segments:
-                        seg.translated_text = "你好"
-                        seg.translation_language = "简体中文"
-                    return data
-
-                def stop(self):
-                    pass
-
             task_ok = SubtitleTask(
                 subtitle_path=str(srt),
                 output_path=str(out_srt),
@@ -773,7 +774,7 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
                 ),
             )
             deps_ok = PipelineDeps(
-                translator_factory=SimpleNamespace(create_translator=lambda **kw: _OkTranslator()),
+                translator_factory=SimpleNamespace(create_translator=lambda **kw: _StubTranslator("你好")),
                 hallucination_enabled=False,
             )
             callbacks_ok = PipelineCallbacks(on_state_saved=lambda _snap: token.cancel())
@@ -842,38 +843,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
             ASRData([ASRDataSeg("hello world", 0, 1000)]).to_srt(save_path=str(raw_srt))
             existing_split.write_text("USER KEPT SPLIT FILE", encoding="utf-8")
 
-            class _FakeSplitter:
-                def __init__(self, **kwargs):
-                    pass
-
-                def split_subtitle(self, data):
-                    return data
-
-                def stop(self):
-                    pass
-
-            class _FailTrans:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    raise RuntimeError("translate failed")
-
-                def stop(self):
-                    pass
-
-            class _OkTrans:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    for seg in data.segments:
-                        seg.translated_text = "你好世界"
-                        seg.translation_language = "简体中文"
-                    return data
-
-                def stop(self):
-                    pass
-
-            for trans_cls, should_raise in ((_FailTrans, True), (_OkTrans, False)):
+            for error in ("translate failed", None):
                 task = SubtitleTask(
                     subtitle_path=str(raw_srt),
                     output_path=str(out_srt),
@@ -888,11 +858,11 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                 )
                 deps = PipelineDeps(
                     splitter_cls=_FakeSplitter,
-                    translator_factory=SimpleNamespace(create_translator=lambda **kw: trans_cls()),
+                    translator_factory=SimpleNamespace(create_translator=lambda **kw: _StubTranslator("你好世界", error=error)),
                     hallucination_enabled=False,
                 )
                 runner = SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks())
-                if should_raise:
+                if error:
                     with self.assertRaises(RuntimeError):
                         runner.run(task)
                 else:
@@ -910,19 +880,6 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
             input_srt.write_text(original_content, encoding="utf-8")
             out_srt = root / "movie.srt"
 
-            class _OkTrans:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    for seg in data.segments:
-                        seg.text = "rewritten source"
-                        seg.translated_text = "新译文"
-                        seg.translation_language = "简体中文"
-                    return data
-
-                def stop(self):
-                    pass
-
             task = SubtitleTask(
                 subtitle_path=str(input_srt),
                 video_path=str(video),
@@ -938,7 +895,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                 ),
             )
             deps = PipelineDeps(
-                translator_factory=SimpleNamespace(create_translator=lambda **kw: _OkTrans()),
+                translator_factory=SimpleNamespace(create_translator=lambda **kw: _StubTranslator("新译文", source="rewritten source")),
                 hallucination_enabled=False,
             )
             SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks()).run(task)
@@ -1129,18 +1086,6 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
             ASRData([ASRDataSeg("hello", 0, 1000)]).to_srt(save_path=str(srt))
             out_srt.write_text("PREVIOUS SAVED SUBTITLE", encoding="utf-8")
 
-            class _OkTrans:
-                skipped_rows = []
-
-                def translate_subtitle(self, data):
-                    for seg in data.segments:
-                        seg.translated_text = "新译文"
-                        seg.translation_language = "简体中文"
-                    return data
-
-                def stop(self):
-                    pass
-
             task = SubtitleTask(
                 subtitle_path=str(srt),
                 output_path=str(out_srt),
@@ -1154,7 +1099,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                 ),
             )
             deps = PipelineDeps(
-                translator_factory=SimpleNamespace(create_translator=lambda **kw: _OkTrans()),
+                translator_factory=SimpleNamespace(create_translator=lambda **kw: _StubTranslator("新译文")),
                 hallucination_enabled=False,
             )
             runner = SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks())

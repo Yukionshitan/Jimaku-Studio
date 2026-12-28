@@ -8,7 +8,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
+from qt_test_support import IsolatedQtTestCase
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QEventLoop, QTimer, Qt
 from PyQt5.QtGui import QKeyEvent, QMouseEvent
@@ -23,7 +23,6 @@ from qfluentwidgets import (
     Theme,
     setTheme,
 )
-from qfluentwidgets.common.config import QConfig
 
 from app.common.config import DEFAULT_THEME_COLOR, LEGACY_DEFAULT_THEME_COLOR, cfg
 from app.components.gap_review_dialog import GapReviewDialog
@@ -54,31 +53,7 @@ from app.view.task_creation_interface import TaskCreationInterface
 from app.view.transcription_interface import TranscriptionInterface
 
 
-class _IsolatedUITestCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for widget in reversed(self._widgets):
-            if not sip.isdeleted(widget):
-                widget.close()
-        self.app.processEvents()
-        for item, value in self._original_cfg:
-            if item.value != value:
-                cfg.set(item, value, save=False)
-        self._save_patch.stop()
-
-
-class DesignTokenTests(_IsolatedUITestCase):
+class DesignTokenTests(IsolatedQtTestCase):
     def test_tokens_adapt_across_dark_and_light_and_accent_is_muted(self):
         self.assertNotEqual(DEFAULT_THEME_COLOR.lower(), LEGACY_DEFAULT_THEME_COLOR.lower())
         f = mono_font(12)
@@ -111,7 +86,7 @@ class DesignTokenTests(_IsolatedUITestCase):
         self.assertTrue(btn._is_soft_active())
 
 
-class GapReviewFluentDialogTests(_IsolatedUITestCase):
+class GapReviewFluentDialogTests(IsolatedQtTestCase):
     def test_fluent_widgets_single_primary_and_tier_badges(self):
         parent = QWidget()
         parent.resize(1000, 700)
@@ -144,7 +119,7 @@ class GapReviewFluentDialogTests(_IsolatedUITestCase):
         self.assertTrue(dialog.table.item(0, 1).font().fixedPitch())
 
 
-class SubtitleWorkbenchDesignTests(_IsolatedUITestCase):
+class SubtitleWorkbenchDesignTests(IsolatedQtTestCase):
     def _make_workbench(self):
         widget = SubtitleInterface()
         self._widgets.append(widget)
@@ -334,7 +309,7 @@ class SubtitleWorkbenchDesignTests(_IsolatedUITestCase):
             play.assert_called_with(str(other), 1000, 2500, pad_ms=250)
 
 
-class HomeAndSettingsRedesignTests(_IsolatedUITestCase):
+class HomeAndSettingsRedesignTests(IsolatedQtTestCase):
     def test_preset_refresh_releases_replaced_menus(self):
         home = TaskCreationInterface()
         self._widgets.append(home)

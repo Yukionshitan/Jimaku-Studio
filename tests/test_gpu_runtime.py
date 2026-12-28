@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import isolated_app_data  # noqa: F401
 from app.core.bk_asr import gpu_runtime
 
 
@@ -59,27 +60,19 @@ class GpuRuntimeTests(unittest.TestCase):
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
             self.assertEqual(limited[key], "2")
 
-    def test_cuda_probe_failure_is_briefly_cached_and_recovers_after_ttl(self):
+    def test_cuda_probe_failure_is_cached_until_ttl_then_recovers(self):
         portable = self.make_runtime("runtime-gpu")
-        clock = [100.0]
-        with patch.object(gpu_runtime.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(gpu_runtime, "run_process", side_effect=[subprocess.CalledProcessError(1, []), None]) as run:
-            self.assertIsNone(gpu_runtime.resolve_cuda_python())
-            self.assertIsNone(gpu_runtime.resolve_cuda_python())
-            self.assertEqual(run.call_count, 1)
-            clock[0] += gpu_runtime._CUDA_FAILURE_TTL_SECONDS + 1.0
-            self.assertEqual(gpu_runtime.resolve_cuda_python(), portable)
-            self.assertEqual(run.call_count, 2)
-
-    def test_ct2_cuda_probe_caches_failures_with_ttl_and_recovers(self):
-        portable = self.make_runtime("runtime-gpu")
-        clock = [200.0]
-        with patch.object(gpu_runtime.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(gpu_runtime, "run_process", side_effect=[subprocess.CalledProcessError(1, []), None]) as run:
-            self.assertIsNone(gpu_runtime.resolve_ct2_cuda_python())
-            self.assertIsNone(gpu_runtime.resolve_ct2_cuda_python())
-            self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.kwargs["env"]["OMP_NUM_THREADS"], "2")
-            clock[0] += gpu_runtime._CUDA_FAILURE_TTL_SECONDS + 1.0
-            self.assertEqual(gpu_runtime.resolve_ct2_cuda_python(), portable)
-            self.assertEqual(run.call_count, 2)
+        for resolve in (gpu_runtime.resolve_cuda_python, gpu_runtime.resolve_ct2_cuda_python):
+            with (
+                self.subTest(probe=resolve.__name__),
+                patch.object(gpu_runtime.time, "monotonic", return_value=100.0) as clock,
+                patch.object(gpu_runtime, "run_process", side_effect=[subprocess.CalledProcessError(1, []), None]) as run,
+            ):
+                self.assertIsNone(resolve())
+                self.assertIsNone(resolve())
+                self.assertEqual(run.call_count, 1)
+                if resolve is gpu_runtime.resolve_ct2_cuda_python:
+                    self.assertEqual(run.call_args.kwargs["env"]["OMP_NUM_THREADS"], "2")
+                clock.return_value += gpu_runtime._CUDA_FAILURE_TTL_SECONDS + 1
+                self.assertEqual(resolve(), portable)
+                self.assertEqual(run.call_count, 2)

@@ -4,20 +4,18 @@ eval_baseline --evidence-json integration, and CacheManager evidence stats/pruni
 
 from __future__ import annotations
 
-from array import array
 import hashlib
 import json
-import math
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import isolated_app_data  # noqa: F401
+from audio_test_support import write_synthetic_speech_wav
 
 from app.core.bk_asr.asr_data import (
     ASRData,
@@ -41,28 +39,6 @@ from app.core.bk_asr.asr_evidence import (
 )
 from app.core.storage.cache_manager import CacheManager
 from scripts.eval_baseline import evaluate_run, main as eval_main, render_comparison_markdown
-
-
-def _write_synthetic_speech_wav(path: Path, total_ms: int, active_spans_ms: list[tuple[int, int]]) -> None:
-    """Create a 16kHz mono PCM16 WAV with multi-harmonic voiced tone inside active_spans_ms."""
-    sample_rate = 16000
-    total_samples = int(total_ms * sample_rate / 1000)
-    samples = array("h", [0] * total_samples)
-    for start_ms, end_ms in active_spans_ms:
-        a = max(0, int(start_ms * sample_rate / 1000))
-        b = min(total_samples, int(end_ms * sample_rate / 1000))
-        for n in range(a, b):
-            t = n / sample_rate
-            # Speech-like fundamental + harmonics (~180Hz/360Hz/720Hz) well above -45 dBFS
-            val = (
-                0.45 * math.sin(2.0 * math.pi * 180.0 * t)
-                + 0.30 * math.sin(2.0 * math.pi * 360.0 * t)
-                + 0.15 * math.sin(2.0 * math.pi * 720.0 * t)
-            )
-            samples[n] = int(max(-30000, min(30000, val * 14000)))
-    with wave.open(str(path), "wb") as wf:
-        wf.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        wf.writeframes(samples.tobytes())
 
 
 class ASRDiagnosticsTests(unittest.TestCase):
@@ -195,7 +171,7 @@ class ASRDiagnosticsTests(unittest.TestCase):
     def test_extract_vad_speech_spans_on_synthetic_pcm_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
             wav_path = Path(tmp) / "synth.wav"
-            _write_synthetic_speech_wav(wav_path, total_ms=6000, active_spans_ms=[(1000, 2200), (3500, 4800)])
+            write_synthetic_speech_wav(wav_path, total_ms=6000, active_spans_ms=[(1000, 2200), (3500, 4800)])
             spans, dur_ms = extract_vad_speech_spans(wav_path)
             self.assertEqual(dur_ms, 6000)
             self.assertGreaterEqual(len(spans), 2)
@@ -207,7 +183,7 @@ class ASRDiagnosticsTests(unittest.TestCase):
             base = root / "baseline"
             base.mkdir()
             wav_path = base / "mono.wav"
-            _write_synthetic_speech_wav(wav_path, total_ms=14000, active_spans_ms=[(1000, 5000), (6000, 7200), (9000, 12000)])
+            write_synthetic_speech_wav(wav_path, total_ms=14000, active_spans_ms=[(1000, 5000), (6000, 7200), (9000, 12000)])
 
             ja_ref = base / "ref.ja.srt"
             zh_ref = base / "ref.zh.srt"

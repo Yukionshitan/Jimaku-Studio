@@ -7,8 +7,7 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
+from qt_test_support import IsolatedQtTestCase
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
 from qfluentwidgets.common.config import QConfig
@@ -105,31 +104,7 @@ class FasterWhisperSpeechnormTests(unittest.TestCase):
                 cfg.set(cfg.faster_whisper_ff_speechnorm, old_val, save=False)
 
 
-class _CfgIsolatedTestCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for widget in reversed(self._widgets):
-            if not sip.isdeleted(widget):
-                widget.close()
-        self.app.processEvents()
-        for item, value in self._original_cfg:
-            if item.value != value:
-                cfg.set(item, value, save=False)
-        self._save_patch.stop()
-
-
-class FasterWhisperSettingsUITests(_CfgIsolatedTestCase):
+class FasterWhisperSettingsUITests(IsolatedQtTestCase):
     def test_vocal_separation_mode_syncs_bidirectionally(self):
         widget = FasterWhisperSettingWidget()
         self._widgets.append(widget)
@@ -183,7 +158,7 @@ class FasterWhisperSettingsUITests(_CfgIsolatedTestCase):
                 self.assertEqual(cfg.faster_whisper_preset.value, "自定义")
 
 
-class HallucinationAuditUITests(_CfgIsolatedTestCase):
+class HallucinationAuditUITests(IsolatedQtTestCase):
     def test_records_dialog_displays_new_reasons_verification_and_refined_boundaries(self):
         parent = QWidget()
         parent.resize(1000, 700)
@@ -245,7 +220,7 @@ class HallucinationAuditUITests(_CfgIsolatedTestCase):
         self.assertIn("断句重整：ja-boundary-v1", details)
 
 
-class GapReviewDialogUpgradeTests(_CfgIsolatedTestCase):
+class GapReviewDialogUpgradeTests(IsolatedQtTestCase):
     def _create_dialog(self, subtitles, cues):
         parent = QWidget()
         parent.resize(1000, 700)
@@ -335,7 +310,7 @@ class GapReviewDialogUpgradeTests(_CfgIsolatedTestCase):
             self.assertTrue(dialog.translate_after_accept)
 
 
-class PromptDialogTests(_CfgIsolatedTestCase):
+class PromptDialogTests(IsolatedQtTestCase):
     def test_structured_prompt_parse_format_and_dialog_round_trip(self):
         # The global quick editor now persists a structured template as well as QConfig.
         template_dir = tempfile.TemporaryDirectory()
@@ -374,7 +349,7 @@ class PromptDialogTests(_CfgIsolatedTestCase):
         self.assertEqual(cfg.custom_prompt_text.value, "")
 
 
-class SubtitleInterfaceUpgradeTests(_CfgIsolatedTestCase):
+class SubtitleInterfaceUpgradeTests(IsolatedQtTestCase):
     def _make_interface_with_sample_rows(self):
         widget = SubtitleInterface()
         self._widgets.append(widget)

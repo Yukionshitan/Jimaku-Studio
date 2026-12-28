@@ -258,10 +258,12 @@ class HallucinationFilterTests(unittest.TestCase):
                 segment = cue(item)
                 self.assertEqual(filter_hallucinations([segment], [item]), ([segment], []))
 
-    def test_anomalous_dialogue_quoting_outro_is_kept(self):
-        item = evidence(text="彼は「ご視聴ありがとうございました」と言った。")
-        segment = cue(item)
-        self.assertEqual(filter_hallucinations([segment], [item]), ([segment], []))
+    def test_outro_embedded_in_real_dialogue_is_kept(self):
+        for text in ("彼は「ご視聴ありがとうございました」と言った。", "これは本当の台詞です。" + THANKS):
+            with self.subTest(text=text):
+                item = evidence(text=text)
+                segment = cue(item)
+                self.assertEqual(filter_hallucinations([segment], [item]), ([segment], []))
 
     def test_continuous_dialogue_is_kept_when_outro_has_no_surrounding_gaps(self):
         items = [evidence(text="話の前半", start=8.0, end=10.0, anomalous=False),
@@ -278,11 +280,6 @@ class HallucinationFilterTests(unittest.TestCase):
         self.assertEqual(kept, [segments[0], segments[3]])
         self.assertEqual(len(removed), 2)
         self.assertEqual([(s.start_time, s.end_time) for s in kept], [(1000, 3000), (30000, 32000)])
-
-    def test_mixed_real_dialogue_is_not_removed_with_outro(self):
-        item = evidence(text="これは本当の台詞です。" + THANKS)
-        segment = cue(item)
-        self.assertEqual(filter_hallucinations([segment], [item]), ([segment], []))
 
     def test_two_outros_in_one_raw_segment_match_after_punctuation_normalization(self):
         item = evidence(text=THANKS + "\n" + SUBSCRIBE)

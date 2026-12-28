@@ -15,7 +15,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from test_agent_review_interface import _IsolatedCase
+from qt_test_support import IsolatedQtTestCase
 from PyQt5.QtCore import QLockFile
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData
@@ -238,7 +238,9 @@ class AgentEvidenceTests(unittest.TestCase):
             self.assertTrue(Path(bundle.raw_source).name.startswith(".agent_last_message-"))
 
 
-class AgentReviewStateTests(_IsolatedCase):
+class AgentReviewStateTests(IsolatedQtTestCase):
+    delete_widgets = True
+
     def setUp(self):
         super().setUp()
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="字幕裁判 ")))

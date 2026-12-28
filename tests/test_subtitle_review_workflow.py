@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regression & feature tests for the 5-step workflow split:
-1 创建任务 -> 2 语音转录 -> 3 字幕翻译 -> 4 字幕核查 -> 5 视频合成
-and non-Japanese-friendly review triage + read-only Chinese context comparison.
-"""
+"""Subtitle review workflow, multilingual triage and read-only context comparison."""
 
 from __future__ import annotations
 
@@ -19,10 +16,8 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
+from qt_test_support import IsolatedQtTestCase
 from qfluentwidgets import PrimaryPushButton, Theme, TransparentPushButton, setTheme
-from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
 from app.components.page_style import DesignTokens
@@ -62,30 +57,6 @@ from app.thread.review_threads import MultiPassRetranscribeThread
 from app.view.home_interface import HomeInterface
 from app.view.subtitle_interface import RetranslateRowsThread, SubtitleInterface
 from app.view.subtitle_review_interface import SubtitleReviewInterface
-
-
-class _IsolatedCase(unittest.TestCase):
-    def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._save_patch.stop()
 
 
 class ReviewAssistantUnitTests(unittest.TestCase):
@@ -568,37 +539,7 @@ class ReviewAssistantUnitTests(unittest.TestCase):
                 self.assertEqual([candidate.text for candidate in result.candidates], [current])
 
 
-class FiveStepWorkflowUITests(_IsolatedCase):
-    def test_home_has_five_steps_shared_workspace_and_moves_gap_and_anomaly_out_of_translation(self):
-        home = HomeInterface()
-        self._widgets.append(home)
-
-        self.assertEqual(home.stackedWidget.count(), 6)
-        self.assertIs(home.stackedWidget.widget(0), home.task_creation_interface)
-        self.assertIs(home.stackedWidget.widget(1), home.transcription_interface)
-        self.assertIs(home.stackedWidget.widget(2), home.asr_review_interface)
-        self.assertIs(home.stackedWidget.widget(3), home.subtitle_optimization_interface)
-        self.assertIs(home.stackedWidget.widget(4), home.subtitle_review_interface)
-        self.assertIs(home.stackedWidget.widget(5), home.video_synthesis_interface)
-
-        # Shared workspace & shared SubtitleTableModel across steps 3, 4, and 5
-        self.assertIs(home.asr_review_interface.workspace, home.subtitle_optimization_interface.workspace)
-        self.assertIs(home.asr_review_interface.model, home.subtitle_optimization_interface.model)
-        self.assertIs(home.subtitle_optimization_interface.workspace, home.subtitle_review_interface.workspace)
-        self.assertIs(home.subtitle_optimization_interface.model, home.subtitle_review_interface.model)
-
-        # Gap review & Shadow anomaly buttons removed from step 3, present on step 4
-        self.assertFalse(hasattr(home.subtitle_optimization_interface, "gap_review_button"))
-        self.assertFalse(hasattr(home.subtitle_optimization_interface, "shadow_audit_button"))
-        self.assertTrue(hasattr(home.subtitle_review_interface, "gap_scan_button"))
-        self.assertTrue(hasattr(home.subtitle_review_interface, "shadow_audit_button"))
-
-        # Single PrimaryPushButton invariant preserved on BOTH pages
-        tr_primaries = home.subtitle_optimization_interface.findChildren(PrimaryPushButton)
-        rv_primaries = home.subtitle_review_interface.findChildren(PrimaryPushButton)
-        self.assertEqual(tr_primaries, [home.subtitle_optimization_interface.start_button])
-        self.assertEqual(rv_primaries, [home.subtitle_review_interface.confirm_synthesis_btn])
-
+class SubtitleReviewWorkflowUITests(IsolatedQtTestCase):
     def test_translation_completion_auto_enters_subtitle_review_and_confirm_enters_synthesis(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

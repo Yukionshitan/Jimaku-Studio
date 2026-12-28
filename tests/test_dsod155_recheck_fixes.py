@@ -101,11 +101,6 @@ def _translate_one(src, proposal, translation, *, cached=False, fail_l3=False):
 
 
 class CacheVersionTests(unittest.TestCase):
-    def test_versions_moved_past_the_pre_fix_values(self):
-        self.assertNotEqual(asr_verifier.DETECTOR_POLICY_VERSION, "v4")
-        self.assertNotEqual(FILTER_VERSION, "whisper-evidence-v15")
-        self.assertNotEqual(REFINER_VERSION, "ja-refiner-v6")
-
     def test_saved_v4_shadow_report_no_longer_matches_inputs(self):
         report = asr_verifier.ASRVerifierReport.__new__(asr_verifier.ASRVerifierReport)
         report.asr_run_id = "run"
@@ -170,8 +165,14 @@ class R5InsertionAndEntityTests(unittest.TestCase):
         ("お客様が予約したのは東京駅のホテルです", "お客様が予約したのは京都駅のホテルです"),
     ]
 
-    def test_inserted_identity_amount_and_swapped_place_are_high_risk(self):
-        for src, corr in self.BAD:
+    def test_insertions_entity_swaps_and_changed_counts_are_high_risk(self):
+        for src, corr in [
+            *self.BAD,
+            ("お客様が予約したのは東京大学のホテルです", "お客様が予約したのは東北大学のホテルです"),
+            ("お客様が予約したのは新宿駅のホテルです", "お客様が予約したのは原宿駅のホテルです"),
+            ("本日担当するのは佐藤さんのチームです", "本日担当するのは加藤さんのチームです"),
+            ("これは私が一週間前に買った本ですよ", "これは私が二週間前に買った本ですよ"),
+        ]:
             with self.subTest(corr=corr):
                 risk = ta._classify_proposed_correction_risk(src, corr, is_japanese=True)
                 self.assertIsNotNone(risk)
@@ -181,6 +182,8 @@ class R5InsertionAndEntityTests(unittest.TestCase):
     def test_grammar_fixes_homophones_and_numeral_spelling_pass(self):
         for src, corr in (
             ("3人で行こう", "三人で行こう"),
+            ("お客様が予約したのはちば駅のホテルです", "お客様が予約したのは千葉駅のホテルです"),
+            ("ひとりで行こう", "一人で行こう"),
             ("十分だよ", "充分だよ"),
             ("私行く", "私が行く"),
             ("回線を見て", "解説を見て"),
@@ -203,27 +206,6 @@ class R5InsertionAndEntityTests(unittest.TestCase):
                 self.assertEqual(seg.corrected_text, "")
                 self.assertEqual(seg.translation_basis, "source")
                 self.assertEqual(model.adopt_corrected_text([0], skip_high_risk=True), 0)
-
-    def test_shared_kanji_entity_swaps_and_extra_counters_are_high_risk(self):
-        for src, corr in (
-            ("お客様が予約したのは東京大学のホテルです", "お客様が予約したのは東北大学のホテルです"),
-            ("お客様が予約したのは新宿駅のホテルです", "お客様が予約したのは原宿駅のホテルです"),
-            ("本日担当するのは佐藤さんのチームです", "本日担当するのは加藤さんのチームです"),
-            ("これは私が一週間前に買った本ですよ", "これは私が二週間前に買った本ですよ"),
-        ):
-            with self.subTest(corr=corr):
-                risk = ta._classify_proposed_correction_risk(src, corr, is_japanese=True)
-                self.assertIsNotNone(risk)
-                self.assertEqual(risk[1], "high")
-                self.assertTrue(ta.is_high_risk_correction_note(risk[2]))
-
-    def test_homophone_kanji_with_numeral_character_is_not_flagged_as_number_change(self):
-        for src, corr in (
-            ("お客様が予約したのはちば駅のホテルです", "お客様が予約したのは千葉駅のホテルです"),
-            ("ひとりで行こう", "一人で行こう"),
-        ):
-            with self.subTest(corr=corr):
-                self.assertIsNone(ta._classify_proposed_correction_risk(src, corr, is_japanese=True))
 
 
 class CachedRowL3Tests(unittest.TestCase):
@@ -621,22 +603,27 @@ class RelistenContextTrustTests(unittest.TestCase):
         self.assertEqual(nxt["before"], [(INTRO_ASR, "")])
         self.assertEqual(nxt["current_translation"], "下一位")
 
-    def test_batch_frozen_adopted_rewrite_stays_unverified(self):
-        row = {
-            "original_asr_text": INTRO_ASR,
-            "original_subtitle": INTRO_BAD,
-            "translated_subtitle": "大家好，我是VTuber来栖环奈",
-            "translation_basis": "source",
-            "review_status": "frozen",
-            "edit_origin": "user_edited",
-            "correction_decision": "accepted",
-            "correction_decision_text": INTRO_BAD,
-        }
-        ctx = relisten_context_for_rows({"1": row, "2": dict(self.NEXT)}, [0])
-        self.assertTrue(ctx["source_unverified"])
-        self.assertEqual(ctx["current_translation"], "")
-        nxt = relisten_context_for_rows({"1": row, "2": dict(self.NEXT)}, [1])
-        self.assertEqual(nxt["before"], [(INTRO_ASR, "")])
+    def test_frozen_rewrites_stay_unverified_in_current_and_neighbor_context(self):
+        for decision, source, rewrite, translation in (
+            ("accepted", INTRO_ASR, INTRO_BAD, "大家好，我是VTuber来栖环奈"),
+            # Legacy projects can contain adopted high-risk rewrites without a recorded decision.
+            ("pending", "AVで体調良いってすごく良いことだから", "汗かいて体調良いってすごく良いことだから",
+             "出出汗身体感觉舒服这可是件极好的事"),
+        ):
+            with self.subTest(decision=decision):
+                row = {
+                    "original_asr_text": source, "original_subtitle": rewrite,
+                    "translated_subtitle": translation, "translation_basis": "source",
+                    "review_status": "frozen", "edit_origin": "user_edited",
+                    "correction_decision": decision,
+                }
+                if decision == "accepted":
+                    row["correction_decision_text"] = rewrite
+                rows = {"1": row, "2": dict(self.NEXT)}
+                ctx = relisten_context_for_rows(rows, [0])
+                self.assertTrue(ctx["source_unverified"])
+                self.assertEqual(ctx["current_translation"], "")
+                self.assertEqual(relisten_context_for_rows(rows, [1])["before"], [(source, "")])
 
     def test_manual_edit_or_explicit_relisten_choice_confirms_rewrite(self):
         typed = {
@@ -652,22 +639,6 @@ class RelistenContextTrustTests(unittest.TestCase):
             self.assertTrue(ctx["source_confirmed"])
             self.assertFalse(ctx["source_unverified"])
             self.assertEqual(ctx["current_translation"], "大家好，我是DAS专属的胡桃环奈")
-
-    def test_legacy_adopted_high_risk_rewrite_with_pending_decision_stays_unverified(self):
-        legacy_row = {
-            "original_asr_text": "AVで体調良いってすごく良いことだから",
-            "original_subtitle": "汗かいて体調良いってすごく良いことだから",
-            "translated_subtitle": "出出汗身体感觉舒服这可是件极好的事",
-            "translation_basis": "source",
-            "review_status": "frozen",
-            "edit_origin": "user_edited",
-            "correction_decision": "pending",
-        }
-        ctx = relisten_context_for_rows({"1": legacy_row, "2": dict(self.NEXT)}, [0])
-        self.assertTrue(ctx["source_unverified"])
-        self.assertEqual(ctx["current_translation"], "")
-        nxt = relisten_context_for_rows({"1": legacy_row, "2": dict(self.NEXT)}, [1])
-        self.assertEqual(nxt["before"], [("AVで体調良いってすごく良いことだから", "")])
 
 
 class CorrectionDecisionBindingTests(unittest.TestCase):

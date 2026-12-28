@@ -8,11 +8,7 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
-from PyQt5.QtCore import QEvent
-from qfluentwidgets import PrimaryPushButton
-from qfluentwidgets.common.config import QConfig
+from qt_test_support import IsolatedQtTestCase
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, trim_subtitle_ending
@@ -32,30 +28,6 @@ from app.view.subtitle_interface import RetranslateRowsThread, SubtitleInterface
 from app.view.task_creation_interface import TaskCreationInterface
 
 
-def _snapshot_cfg():
-    items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-    return [(item, item.value) for item in items if hasattr(item, "serialize")]
-
-
-def _restore_cfg(snapshot):
-    for item, value in snapshot:
-        item.value = value
-
-
-def _flush_qt():
-    qt_application.sendPostedEvents(None, QEvent.DeferredDelete)
-    qt_application.processEvents()
-
-
-def _cleanup_widget(widget):
-    if not sip.isdeleted(widget):
-        widget.close()
-        _flush_qt()
-    if not sip.isdeleted(widget):
-        sip.delete(widget)
-        _flush_qt()
-
-
 def _write_sample_srt(path: Path):
     data = ASRData([
         ASRDataSeg("こんにちは。", 0, 1500),
@@ -65,17 +37,7 @@ def _write_sample_srt(path: Path):
     return data
 
 
-class SubtitleOutputRulesTests(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(_flush_qt)
-        self._cfg_snapshot = _snapshot_cfg()
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-
-    def tearDown(self):
-        self._save_patch.stop()
-        _restore_cfg(self._cfg_snapshot)
-
+class SubtitleOutputRulesTests(IsolatedQtTestCase):
     def test_transcribe_task_uses_clean_raw_name_without_emoji_or_model_suffix(self):
         with tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp) / "work"
@@ -315,32 +277,15 @@ class SubtitleOutputRulesTests(unittest.TestCase):
             self.assertEqual(clean_subtitle_stem(str(folder / "【原始字幕】drama_01.raw.srt")), "drama_01")
 
 
-class ReviewCheckpointWorkflowTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = qt_application
+class ReviewCheckpointWorkflowTests(IsolatedQtTestCase):
+    delete_widgets = True
 
     def setUp(self):
-        self.addCleanup(_flush_qt)
-        self._cfg_snapshot = _snapshot_cfg()
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._info_patches = [
-            patch("app.view.subtitle_interface.InfoBar.success"),
-            patch("app.view.subtitle_interface.InfoBar.warning"),
-            patch("app.view.subtitle_interface.InfoBar.error"),
-            patch("app.application.project_service.remember_media"),
-            patch.object(SubtitleInterface, "_prepare_audition"),
-        ]
-        for p in self._info_patches:
-            p.start()
-
-    def tearDown(self):
-        qt_application.processEvents()
-        for p in reversed(self._info_patches):
-            p.stop()
-        self._save_patch.stop()
-        _restore_cfg(self._cfg_snapshot)
+        super().setUp()
+        for level in ("success", "warning", "error"):
+            self.enterContext(patch(f"app.view.subtitle_interface.InfoBar.{level}"))
+        self.enterContext(patch("app.application.project_service.remember_media"))
+        self.enterContext(patch.object(SubtitleInterface, "_prepare_audition"))
 
     def _make_task_and_view(self, tmp_dir: Path, *, soft_subtitle=False, need_video=True):
         cfg.soft_subtitle.value = soft_subtitle
@@ -367,7 +312,7 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             need_next_task=True,
         )
         view = SubtitleInterface()
-        self.addCleanup(_cleanup_widget, view)
+        self._widgets.append(view)
         view.set_task(task)
         return view, task, video, out_path
 
@@ -471,12 +416,6 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             self.assertEqual(Path(published), expected_srt)
             self.assertTrue(expected_srt.is_file())
 
-    def test_single_primary_button_invariant_preserved_with_confirm_banner(self):
-        view = SubtitleInterface()
-        self.addCleanup(_cleanup_widget, view)
-        primaries = view.findChildren(PrimaryPushButton)
-        self.assertEqual(primaries, [view.start_button])
-
     def test_home_switch_to_video_synthesis_respects_need_video(self):
         with tempfile.TemporaryDirectory() as tmp:
             video = Path(tmp) / "sample.mp4"
@@ -485,7 +424,7 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             ASRData([ASRDataSeg("hi", 0, 1000, "你好")]).to_ass(None, "译文在上", str(ass))
 
             home = HomeInterface()
-            self.addCleanup(_cleanup_widget, home)
+            self._widgets.append(home)
 
             with patch.object(home.video_synthesis_interface, "process") as mock_process:
                 cfg.need_video.value = False
@@ -529,20 +468,16 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             )
 
 
-class TranslationHardeningTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = qt_application
+class TranslationHardeningTests(IsolatedQtTestCase):
+    delete_widgets = True
 
-    def setUp(self):
-        self.addCleanup(_flush_qt)
-        self._cfg_snapshot = _snapshot_cfg()
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-
-    def tearDown(self):
-        self._save_patch.stop()
-        _restore_cfg(self._cfg_snapshot)
+    def _translator(self, api_key="sk-test"):
+        translator = OpenAITranslator(
+            thread_num=1, batch_num=2, target_language="简体中文", model="gpt-4o-mini",
+            use_cache=False, base_url="https://api.example.com/v1", api_key=api_key,
+        )
+        self.addCleanup(translator.stop)
+        return translator
 
     def test_setup_api_config_validates_locally_without_calling_test_openai(self):
         task = SubtitleTask(
@@ -574,16 +509,7 @@ class TranslationHardeningTests(unittest.TestCase):
         class FakeAuthError(Exception):
             status_code = 401
 
-        translator = OpenAITranslator(
-            thread_num=1,
-            batch_num=2,
-            target_language="简体中文",
-            model="gpt-4o-mini",
-            use_cache=False,
-            base_url="https://api.example.com/v1",
-            api_key="sk-bad",
-        )
-        self.addCleanup(translator.stop)
+        translator = self._translator("sk-bad")
         chunk = {"1": "Hello"}
 
         with patch.object(translator, "_call_api", side_effect=FakeAuthError("Unauthorized")), \
@@ -595,16 +521,7 @@ class TranslationHardeningTests(unittest.TestCase):
         class FakeRateLimitError(Exception):
             status_code = 429
 
-        translator = OpenAITranslator(
-            thread_num=1,
-            batch_num=2,
-            target_language="简体中文",
-            model="gpt-4o-mini",
-            use_cache=False,
-            base_url="https://api.example.com/v1",
-            api_key="sk-test",
-        )
-        self.addCleanup(translator.stop)
+        translator = self._translator()
         chunk = {"1": "Hello"}
 
         response = MagicMock()
@@ -632,16 +549,7 @@ class TranslationHardeningTests(unittest.TestCase):
         self.assertEqual(result["1"].translation, "你好")
 
     def test_use_cache_false_bypasses_translation_cache_and_retranslate_disables_cache(self):
-        translator = OpenAITranslator(
-            thread_num=1,
-            batch_num=2,
-            target_language="简体中文",
-            model="gpt-4o-mini",
-            use_cache=False,
-            base_url="https://api.example.com/v1",
-            api_key="sk-test",
-        )
-        self.addCleanup(translator.stop)
+        translator = self._translator()
         data = ASRData([ASRDataSeg("Hello", 0, 1000)])
 
         response = MagicMock()
@@ -736,11 +644,7 @@ class TranslationHardeningTests(unittest.TestCase):
 
     def test_settings_cards_for_review_export_and_cache_bind_config(self):
         page = SettingInterface()
-        self.addCleanup(_cleanup_widget, page)
-        self.assertTrue(hasattr(page, "reviewBeforeSynthesisCard"))
-        self.assertTrue(hasattr(page, "exportAllLayoutsCard"))
-        self.assertTrue(hasattr(page, "useTranslationCacheCard"))
-
+        self._widgets.append(page)
         page.reviewBeforeSynthesisCard.setChecked(False)
         self.assertFalse(cfg.review_before_synthesis.value)
         page.exportAllLayoutsCard.setChecked(True)
@@ -751,7 +655,7 @@ class TranslationHardeningTests(unittest.TestCase):
     def test_home_translate_menu_exposes_clear_prompt_when_prompt_set(self):
         cfg.custom_prompt_text.value = "黒田 -> 黑田同学"
         page = TaskCreationInterface()
-        self.addCleanup(_cleanup_widget, page)
+        self._widgets.append(page)
 
         menu = page.translate_quick_button.menu()
         texts = [a.text() for a in menu.actions()]

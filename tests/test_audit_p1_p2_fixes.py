@@ -15,9 +15,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from qt_test_support import application as qt_application
-from PyQt5 import sip
-from qfluentwidgets.common.config import QConfig
+from qt_test_support import IsolatedQtTestCase
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
@@ -33,31 +31,10 @@ from app.thread.subtitle_thread import SubtitleThread
 from app.view.home_interface import HomeInterface
 
 
-class _IsolatedCase(unittest.TestCase):
+class _IsolatedCase(IsolatedQtTestCase):
     def setUp(self):
-        self.app = qt_application
-        items = [getattr(type(cfg), name) for name in dir(type(cfg))]
-        self._original_cfg = [
-            (item, item.value)
-            for item in items
-            if hasattr(item, "serialize") and hasattr(item, "value")
-        ]
-        self._save_patch = patch.object(QConfig, "save")
-        self._save_patch.start()
-        self._audition_patch = patch("app.view.subtitle_interface.SubtitleInterface._prepare_audition")
-        self._audition_patch.start()
-        self._widgets = []
-
-    def tearDown(self):
-        for w in reversed(self._widgets):
-            if not sip.isdeleted(w):
-                w.close()
-        self.app.processEvents()
-        for item, val in self._original_cfg:
-            if item.value != val:
-                cfg.set(item, val, save=False)
-        self._audition_patch.stop()
-        self._save_patch.stop()
+        super().setUp()
+        self.enterContext(patch("app.view.subtitle_interface.SubtitleInterface._prepare_audition"))
 
 
 class AuditP1FixesTests(_IsolatedCase):

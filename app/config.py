@@ -4,7 +4,8 @@ from pathlib import Path
 
 from app import APP_NAME as APP_NAME
 
-VERSION = "v1.3.4-local.1"
+VERSION = "1.0"
+PROJECT_URL = "https://github.com/Yukionshitan/VideoCaptione2"
 YEAR = 2025
 
 # 路径

@@ -63,9 +63,10 @@ from app.core.subtitle_processor.translation_state import (
     project_state_path,
     remember_translation_project,
     resolve_project_source,
+    saved_input_identity,
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
-from app.core.task_factory import clean_subtitle_stem
+from app.core.task_factory import clean_subtitle_stem, is_ocr_source
 from app.core.utils.atomic_io import restore_file, snapshot_file
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.get_subtitle_style import get_subtitle_style
@@ -557,7 +558,7 @@ class ProjectService:
                     return str(Path(video_path).parent / f"{base_stem}.srt")
                 return pub_out
             if video_path and soft_delivery and (
-                pending or task_need_next or task_staged or _is_raw_subtitle(sub_path)
+                pending or task_need_next or task_staged or _is_raw_subtitle(sub_path) or is_ocr_source(sub_path)
                 or (sub_path and Path(sub_path).suffix.lower() == ".vtt")
             ):
                 base_stem = clean_subtitle_stem(sub_path or video_path, video_path)
@@ -592,6 +593,8 @@ class ProjectService:
             return str(self._reviewed_output_inputs[0])
         if _is_raw_subtitle(sub_path):
             return str(Path(sub_path).with_name(f"{clean_subtitle_stem(sub_path)}.srt"))
+        if is_ocr_source(sub_path):
+            return str(Path(sub_path).with_suffix(".review.srt"))
         return sub_path
 
     def project_subtitle_paths(self) -> Set[Path]:
@@ -1226,6 +1229,10 @@ class ProjectService:
 
         self._confirm_project_switch()
         state, path = ProjectTranslationState.load(sub_path, media_path)
+        if not self.workspace.audition_media_path:
+            saved = saved_input_identity(sub_path)
+            if saved and saved[0] != state.project_id:
+                raise StateConflictError("所选媒体与原工程不匹配，请重新选择原视频或音频")
         snapshot = (path, state.state_revision)
         ctx, _ = ProjectTranslationContext.load(sub_path, media_path)
         restored_rows = None

@@ -630,6 +630,7 @@ class TranscribeTask:
     transcribe_config: Optional[TranscribeConfig] = None
     # Per-video override only. Never persisted as the user's ASR engine.
     use_ocr: bool = False
+    series_template: Optional[dict] = None
 
 
 @dataclass
@@ -671,6 +672,7 @@ class SubtitleTask:
     hallucination_rows: List[str] = field(default_factory=list)
     auto_review_after_translation: bool = False
     deferred_output: Optional[str] = None
+    series_template: Optional[dict] = None
 
 
 @dataclass

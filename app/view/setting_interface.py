@@ -23,7 +23,7 @@ from app.common.signal_bus import signalBus
 from app.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from app.components.LineEditSettingCard import LineEditSettingCard
 from app.components.page_style import CollapsibleGroupCard as _DynamicExpandGroupCard, PageHeader, apply_page_font
-from app.config import APP_NAME, VERSION
+from app.config import APP_NAME, PROJECT_URL, VERSION
 from app.core.entities import LLMServiceEnum, TranslatorServiceEnum
 from app.core.utils.test_opanai import get_openai_models, test_openai
 
@@ -216,6 +216,10 @@ class SettingInterface(ScrollArea):
             cfg.get(cfg.work_dir),
             self.saveGroup,
         )
+        self.cleanupTracksCard = PushSettingCard(
+            self.tr("扫描工程"), FIF.DELETE, self.tr("清理已交付工程的人声轨"),
+            self.tr("原片移走后也可扫描。勾选并确认后将人声轨移入回收站。"), self.saveGroup,
+        )
         self.autoSaveOnExitCard = SwitchSettingCard(
             FIF.SAVE,
             self.tr("退出时自动保存字幕"),
@@ -272,6 +276,9 @@ class SettingInterface(ScrollArea):
             f"{APP_NAME} · {self.tr('版本')} {VERSION}",
             self.aboutGroup,
         )
+        self.projectCard = HyperlinkCard(
+            PROJECT_URL, self.tr("打开 GitHub"), FIF.GITHUB, self.tr("项目地址"), PROJECT_URL, self.aboutGroup,
+        )
 
         # 添加卡片到对应的组
         self.translateGroup.addSettingCard(self.subtitleTranslateCard)
@@ -285,6 +292,7 @@ class SettingInterface(ScrollArea):
         self.subtitleGroup.addSettingCard(self.subtitleAdvancedCard)
 
         self.saveGroup.addSettingCard(self.savePathCard)
+        self.saveGroup.addSettingCard(self.cleanupTracksCard)
         self.saveGroup.addSettingCard(self.autoSaveOnExitCard)
 
         self.personalGroup.addSettingCard(self.themeCard)
@@ -292,6 +300,7 @@ class SettingInterface(ScrollArea):
         self.personalGroup.addSettingCard(self.displayAdvancedCard)
 
         self.aboutGroup.addSettingCard(self.aboutCard)
+        self.aboutGroup.addSettingCard(self.projectCard)
 
     def _configure_web_research(self):
         from app.components.web_research_dialog import WebSettingsDialog
@@ -576,6 +585,7 @@ class SettingInterface(ScrollArea):
 
         self.checkLLMConnectionCard.clicked.connect(self.checkLLMConnection)
         self.savePathCard.clicked.connect(self.__onsavePathCardClicked)
+        self.cleanupTracksCard.clicked.connect(self._cleanup_tracks)
 
         self.subtitleStyleCard.linkButton.clicked.connect(
             lambda: self.window().switchTo(self.window().subtitleStyleInterface)
@@ -695,6 +705,10 @@ class SettingInterface(ScrollArea):
             duration=1500,
             parent=self,
         )
+
+    def _cleanup_tracks(self):
+        from app.components.dialogue_cleanup import open_track_cleanup
+        open_track_cleanup(self)
 
     def __onsavePathCardClicked(self):
         """处理保存路径卡片点击事件"""

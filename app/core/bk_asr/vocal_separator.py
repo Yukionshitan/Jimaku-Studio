@@ -43,7 +43,7 @@ def _stamp(path: Path) -> list[int]:
     return [stat.st_size, stat.st_mtime_ns, stat.st_ino]
 
 
-def _cached_track(folder: Path, fingerprint: str) -> Path | None:
+def cached_dialogue_track(folder: Path, fingerprint: str) -> Path | None:
     if not fingerprint:
         return None
     track = folder / "dialogue_16k.wav"
@@ -61,7 +61,7 @@ def _cached_track(folder: Path, fingerprint: str) -> Path | None:
 def resolve_dialogue_track(subtitle_path, media_path) -> Path | None:
     if not media_path:
         return None
-    return _cached_track(*_project_audio(subtitle_path, media_path))
+    return cached_dialogue_track(*_project_audio(subtitle_path, media_path))
 
 
 def _convert_audio(source, destination, *options) -> None:
@@ -76,7 +76,7 @@ def prepare_dialogue_track(subtitle_path, media_path, progress=None) -> Path | N
     """Use a validated cached track, or atomically publish a new GPU separation."""
     check_cancelled()
     folder, fingerprint = _project_audio(subtitle_path, media_path)
-    if cached := _cached_track(folder, fingerprint):
+    if cached := cached_dialogue_track(folder, fingerprint):
         logger.info("复用已验证的 BS-RoFormer 人声轨")
         return cached
     model_dir = Path(MODEL_PATH) / "vocal-separator"
@@ -88,7 +88,7 @@ def prepare_dialogue_track(subtitle_path, media_path, progress=None) -> Path | N
         source = Path(media_path)
         source_stamp = _stamp(source)
         with gpu_worker_slot():
-            if cached := _cached_track(folder, fingerprint):
+            if cached := cached_dialogue_track(folder, fingerprint):
                 return cached
             if progress:
                 progress("正在准备 BS-RoFormer 人声分离…")

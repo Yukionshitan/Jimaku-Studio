@@ -314,6 +314,9 @@ class SubtitlePipelineRunner:
             target_lang_key = normalize_glossary_language(subtitle_config.target_language) or "简体中文"
             project_ctx, _ctx_path = ProjectTranslationContext.load(subtitle_path, media_path)
             context_updated = False
+            if subtitle_config.need_translate and task.series_template:
+                context_updated = bool(project_ctx.merge_series_template(
+                    task.series_template, target_lang_key, _ctx_path))
             # One-time migration of legacy translation_state.auto_glossary_prompt into structured context
             if (
                 subtitle_config.need_translate

@@ -164,6 +164,39 @@ def _safe_stem(text: str) -> str:
     return cleaned.strip("_")[:48] or "project"
 
 
+def saved_input_identity(subtitle_path):
+    """Recover one verified media identity for an original work-dir input without its video."""
+    from app.common.config import cfg
+    from app.core.task_factory import is_ocr_source
+
+    if not subtitle_path:
+        return None
+    source = Path(subtitle_path)
+    if (source.parent.name.casefold() != "subtitle"
+            or not (source.name.casefold().endswith(".raw.srt") or is_ocr_source(source))):
+        return None
+    project = source.parent.parent
+    if (not source.is_file() or source.is_symlink() or project.resolve().parent != Path(cfg.work_dir.value).resolve()
+            or source.resolve().parent != project.resolve() / "subtitle"):
+        return None
+    matches = []
+    for path in project.glob("translation_state.*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            label, fp = record["project_label"], record["media_fingerprint"]
+            if (not isinstance(label, str) or not re.fullmatch(r"[a-f0-9]{24}", fp)
+                    or Path(record["subtitle_path"]).resolve() != source.resolve()):
+                continue
+            digest = hashlib.sha256(f"media:{fp}".encode()).hexdigest()[:12]
+            project_id = f"{_safe_stem(label)}-{digest}"
+            if (record["project_id"] == project_id and path.name == f"translation_state.{project_id}.json"
+                    and record["reviewed_subtitle"]["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()):
+                matches.append((project_id, label, fp))
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
 def compute_project_identity(
     subtitle_path: Optional[str],
     video_path: Optional[str] = None,
@@ -178,9 +211,16 @@ def compute_project_identity(
     media_fp = compute_media_fingerprint(video_path)
     if video_path:
         label = clean_subtitle_stem(subtitle_path or video_path, video_path)
+        if subtitle_path and media_fp and not Path(subtitle_path).name.casefold().startswith(label.casefold() + "."):
+            saved = saved_input_identity(subtitle_path)
+            if saved and saved[2] == media_fp:
+                return saved
         norm_path = str(Path(video_path).resolve()).lower()
         identity_seed = f"media:{media_fp}" if media_fp else f"media_path:{norm_path}"
     elif subtitle_path:
+        saved = saved_input_identity(subtitle_path)
+        if saved:
+            return saved
         label = clean_subtitle_stem(subtitle_path, None)
         p = Path(subtitle_path)
         norm_path = str(p.resolve()).lower() if p.exists() else str(p).lower()

@@ -175,7 +175,7 @@ from app.components.subtitle_table_model import (
     SubtitleTableModel,
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
-from app.core.task_factory import TaskFactory
+from app.core.task_factory import TaskFactory, is_ocr_source
 from app.core.utils.get_subtitle_style import get_subtitle_style
 from app.core.utils.video_utils import is_audio_only_media
 from app.thread.retranslate_rows_thread import RetranslateRowsThread
@@ -210,6 +210,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
     """Dedicated `4 字幕核查` workbench uniting ASR anomaly/gap checks and translation QA."""
 
     finished = pyqtSignal(str, str)
+    burn_in_requested = pyqtSignal(str, str)
     review_completed = pyqtSignal(str)
     batch_review_confirmed = pyqtSignal(str)
 
@@ -351,12 +352,24 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         export_all_action = Action(FIF.LAYOUT, self.tr("导出全部排布 (.srt)"))
         export_all_action.triggered.connect(self.on_export_all_layouts_clicked)
         save_menu.addAction(export_all_action)
+        self.burn_in_action = Action(FIF.VIDEO, self.tr("确认并压制视频…"))
+        self.burn_in_action.triggered.connect(lambda: self.confirm_and_proceed_to_synthesis(burn_in=True))
+        save_menu.addAction(self.burn_in_action)
+        save_template = Action(text=self.tr("另存为系列术语表…"))
+        save_template.triggered.connect(self._export_series_template)
+        save_menu.addAction(save_template)
 
         self.save_button = TransparentDropDownPushButton(self.tr("导出"), self, FIF.SAVE)
         self.save_button.setMenu(save_menu)
         self.save_button.setFixedHeight(CONTROL_HEIGHT)
         self.save_button.setToolTip(self.tr("保存或导出字幕文件"))
         self.page_header.actions.addWidget(self.save_button)
+
+        self.burn_in_btn = TransparentPushButton(FIF.VIDEO, self.tr("确认并压制"), self)
+        self.burn_in_btn.setToolTip(self.tr("保存当前 OCR 字幕并压制到新视频，不更改默认合成设置"))
+        self.burn_in_btn.clicked.connect(lambda: self.confirm_and_proceed_to_synthesis(burn_in=True))
+        self.burn_in_btn.hide()
+        self.page_header.actions.addWidget(self.burn_in_btn)
 
         # Strictly 1 solid PrimaryPushButton on this page
         self.confirm_synthesis_btn = PrimaryPushButton(
@@ -1558,6 +1571,11 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     def _refresh_confirm_action_text(self, *_) -> None:
         media_path = self._delivery_media()
+        ocr = is_ocr_source(self.workspace.subtitle_path)
+        can_burn = bool(not self.workspace.batch_review_file_path and media_path
+                        and not is_audio_only_media(media_path))
+        self.burn_in_action.setEnabled(can_burn)
+        self.burn_in_btn.setVisible(ocr and can_burn and (cfg.soft_subtitle.value or not cfg.need_video.value))
         self.link_video_button.setVisible(bool(self.workspace.subtitle_path and not media_path))
         self.confirm_synthesis_btn.setToolTip(self.tr("确认后冻结已有译文。Ctrl+S 可保存当前编辑，不执行定稿。"))
         if self.workspace.batch_review_file_path:
@@ -1569,10 +1587,25 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         elif self._is_subtitle_only_delivery(media_path):
             text = self.tr("确认字幕并完成")
         elif cfg.need_video.value:
-            text = self.tr("确认并合成视频")
+            text = self.tr("确认并压制" if ocr else "确认并合成视频")
         else:
             text = self.tr("保存并前往合成")
         self.confirm_synthesis_btn.setText(text)
+
+    def _export_series_template(self):
+        from app.application.project_tools import save_series_template
+        context = self.workspace.active_project_context
+        language = self.workspace.effective_target_language()
+        if not context or not context.verified_glossary(language):
+            InfoBar.warning("没有可导出的术语", "请先在术语表确认并保存当前语言的术语", parent=self)
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "保存系列术语表", "系列术语表.json", "JSON (*.json)")
+        if path:
+            try:
+                count = save_series_template(context, language, path)
+                InfoBar.success("系列术语表已保存", f"已导出 {count} 条已确认术语", parent=self)
+            except (OSError, ValueError) as exc:
+                InfoBar.error("保存失败", str(exc), parent=self)
 
     def note_draft_saved(self):
         self._draft_time = QTime.currentTime().toString("HH:mm:ss")
@@ -1627,6 +1660,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         busy = self.is_processing
         for widget in (
             self.confirm_synthesis_btn,
+            self.burn_in_btn,
             self.save_button,
             self.workflow_guide_bar,
             self.command_bar,
@@ -5352,7 +5386,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
     def _confirm_untranslated_rows(self) -> bool:
         return confirm_subtitle_output(self, main_output=True, finalizing=True)
 
-    def confirm_and_proceed_to_synthesis(self) -> None:
+    def confirm_and_proceed_to_synthesis(self, *, burn_in=False) -> None:
         if self.is_processing:
             return
         self._commit_subtitle_editor()
@@ -5363,15 +5397,22 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=False)
             if not output_path:
                 return
-            self.task_progress.finish(self.tr("已保存字幕，正在返回批量队列"))
+            self.task_progress.finish(self.tr("已保存字幕，正在继续批量任务"))
             self.batch_review_confirmed.emit(batch_file)
             return
         video_path = self._delivery_media()
+        if burn_in and (not video_path or not Path(video_path).is_file() or is_audio_only_media(video_path)):
+            InfoBar.warning(self.tr("无法压制"), self.tr("请先关联视频文件"), duration=3000, parent=self)
+            return
         output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=True)
         if not output_path:
             return
         subtitle_only = self._is_subtitle_only_delivery(video_path)
         self.workspace.pending_synthesis = None
+        if burn_in:
+            self.task_progress.finish(self.tr("字幕已确认，正在压制视频"))
+            self.burn_in_requested.emit(video_path, output_path)
+            return
         if subtitle_only:
             self.review_completed.emit(self.workspace.subtitle_path or "")
             self.task_progress.finish(self.tr("字幕已确认并保存"))

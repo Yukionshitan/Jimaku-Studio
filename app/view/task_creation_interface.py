@@ -11,6 +11,8 @@ from PyQt5.QtGui import QColor, QFont, QIcon
 from PyQt5.QtWidgets import (
     QApplication,
     QFileDialog,
+    QInputDialog,
+    QMessageBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -285,6 +287,8 @@ class RecentTaskRow(QFrame):
 
     selected = pyqtSignal(str)
     run_requested = pyqtSignal(str)
+    open_project = pyqtSignal(str)
+    cleanup_track = pyqtSignal(str)
     removed = pyqtSignal(str)
 
     def __init__(self, entry: dict, parent=None):
@@ -331,6 +335,15 @@ class RecentTaskRow(QFrame):
         self.meta_label.setToolTip(self.target_path)
         layout.addWidget(self.meta_label, 2)
 
+        if kind in ("video", "audio") and self._exists:
+            self.project_btn = TransparentToolButton(FluentIcon.FOLDER, self)
+            self.project_btn.setFixedSize(26, 26)
+            self.project_btn.setToolTip("打开工程审校。右键可清理已交付工程的人声轨")
+            self.project_btn.clicked.connect(lambda: self.open_project.emit(self.target_path))
+            layout.addWidget(self.project_btn)
+            self.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.customContextMenuRequested.connect(self._project_menu)
+
         self.run_btn = TransparentToolButton(FluentIcon.PLAY, self)
         self.run_btn.setFixedSize(26, 26)
         self.run_btn.setIconSize(QSize(12, 12))
@@ -348,6 +361,17 @@ class RecentTaskRow(QFrame):
 
         self._apply_style()
         _connect_theme_listener(self, self._apply_style)
+
+    def _project_menu(self, pos):
+        menu = RoundMenu(parent=self)
+        review = Action(text=self.tr("打开工程审校"))
+        review.triggered.connect(lambda: self.open_project.emit(self.target_path))
+        menu.addAction(review)
+        cleanup = Action(text=self.tr("清理已交付工程的人声轨…"))
+        cleanup.triggered.connect(lambda: self.cleanup_track.emit(self.target_path))
+        menu.addAction(cleanup)
+        menu.closedSignal.connect(menu.deleteLater)
+        menu.exec_(self.mapToGlobal(pos))
 
     def _apply_style(self):
         hover = rgba_css(DesignTokens.surface_hover())
@@ -385,6 +409,8 @@ class TaskCreationInterface(QWidget):
         self.task = None
         self.log_window = None
         self.host_busy_reason = None
+        self.series_template = None
+        self.series_name = ""
         self._recent_entries: list[dict] = []
         self._last_session: dict | None = None
         self._downloaded_subtitles: dict[str, str] = {}
@@ -542,6 +568,9 @@ class TaskCreationInterface(QWidget):
         hero_text.addWidget(self.formats_caption)
         hero_row.addLayout(hero_text)
         hero_row.addStretch(1)
+        self.open_project_button = TransparentPushButton(FluentIcon.FOLDER, self.tr("打开工程"), self.drop_card)
+        self.open_project_button.clicked.connect(self._browse_review_project)
+        hero_row.addWidget(self.open_project_button)
         card_layout.addLayout(hero_row)
 
         # Search / input bar + THE single solid Primary button on this screen
@@ -838,6 +867,14 @@ class TaskCreationInterface(QWidget):
             lambda _checked=False: signalBus.subtitle_translation_changed.emit(not cfg.need_translate.value)
         )
         tr_menu.addAction(toggle_action)
+        pick = Action(text=self.tr("下一部沿用系列术语表…"))
+        pick.triggered.connect(self._pick_series_template)
+        tr_menu.addAction(pick)
+        if self.series_template:
+            clear = Action(text=f"取消沿用 · {self.series_name}")
+            clear.triggered.connect(self.clear_series_template)
+            tr_menu.addAction(clear)
+            self.translate_quick_button.setText(self.translate_quick_button.text() + " · 系列")
         tr_menu.addSeparator()
         for service in TranslatorServiceEnum:
             prefix = "✓ " if (need_tr and service == tr_service) else "    "
@@ -850,6 +887,25 @@ class TaskCreationInterface(QWidget):
             clear_prompt_action.triggered.connect(lambda _checked=False: cfg.set(cfg.custom_prompt_text, ""))
             tr_menu.addAction(clear_prompt_action)
         self._replace_preset_menu(self.translate_quick_button, tr_menu)
+
+    def _pick_series_template(self):
+        from app.application.project_tools import load_series_template
+        path, _ = QFileDialog.getOpenFileName(self, "仅沿用已确认的系列术语", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            self.series_template = load_series_template(path, cfg.target_language.value)
+        except (OSError, ValueError, TypeError) as exc:
+            InfoBar.error("无法读取术语表", str(exc), parent=self)
+            return
+        self.series_name = Path(path).stem
+        self._refresh_preset_bar()
+        InfoBar.success("下一个音视频任务沿用系列术语表", self.series_name, parent=self)
+
+    def clear_series_template(self):
+        self.series_template = None
+        self.series_name = ""
+        self._refresh_preset_bar()
 
     def set_ocr_selected(self, selected):
         self.ocr_selected = selected
@@ -943,6 +999,8 @@ class TaskCreationInterface(QWidget):
             row = RecentTaskRow(entry, self.recent_list_widget)
             row.selected.connect(self._on_recent_selected)
             row.run_requested.connect(self._on_recent_run_requested)
+            row.open_project.connect(self._open_review_project)
+            row.cleanup_track.connect(self._clean_delivered_track)
             row.removed.connect(self.remove_recent_task)
             self.recent_list_layout.addWidget(row)
 
@@ -950,6 +1008,67 @@ class TaskCreationInterface(QWidget):
         self.recent_list_widget.setMinimumHeight(content_h)
         self.recent_scroll.set_preferred_height(min(196, content_h))
         self.recent_section.show()
+
+    def _browse_review_project(self):
+        from app.core.task_factory import is_ocr_source
+        from app.core.subtitle_media import find_media
+        from app.core.subtitle_processor.translation_state import ProjectTranslationState, saved_input_identity
+
+        source, _ = QFileDialog.getOpenFileName(
+            self, "选择工程 subtitle 目录内的原始字幕", cfg.work_dir.value, "工程字幕 (*.raw.srt *.ocr*.srt)")
+        if not source:
+            return
+        try:
+            if not (source.casefold().endswith(".raw.srt") or is_ocr_source(source)):
+                raise ValueError("请选择转录或 OCR 原稿，不要选择导出的字幕")
+            media = find_media(source, _load_recent_tasks)
+            saved = saved_input_identity(source)
+            if not saved and not media:
+                raise ValueError("无法验证原工程，请选择未修改的原始字幕或从原媒体打开")
+            state, path = ProjectTranslationState.load(source, media)
+            if not path.is_file() or not state.segments or (saved and state.project_id != saved[0]):
+                raise ValueError("未找到匹配的工程记录，请检查原始字幕和关联媒体")
+            self.resume_session_requested.emit(source, media or "")
+        except (ValueError, RuntimeError, OSError) as exc:
+            InfoBar.warning("无法打开工程", str(exc), parent=self)
+
+    def _open_review_project(self, media):
+        from app.application.project_tools import review_sources
+        try:
+            paths = review_sources(media)
+            if not paths:
+                raise ValueError("找不到该媒体的原始转录或 OCR 字幕，请检查工程目录")
+            selected = paths[0]
+            if len(paths) > 1:
+                names = [p.name for p in paths]
+                name, ok = QInputDialog.getItem(self, "打开工程审校", "选择原始字幕", names, 0, False)
+                if not ok:
+                    return
+                selected = paths[names.index(name)]
+            self.resume_session_requested.emit(str(selected), media)
+        except (OSError, ValueError) as exc:
+            InfoBar.warning("无法打开工程", str(exc), parent=self)
+
+    def _clean_delivered_track(self, media):
+        from app.application.project_tools import delivered_track
+        try:
+            if self.host_busy_reason and (reason := self.host_busy_reason(media_path=media)):
+                raise ValueError(reason)
+            candidate = delivered_track(media)
+            answer = QMessageBox.question(
+                self, "清理已交付工程的人声轨",
+                f"将 {candidate.track}（{candidate.size / 1024**2:.1f} MiB）移入回收站？\n"
+                "保留字幕、审校记录和原视频。下次使用分离人声时可能需要重新生成。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            if self.host_busy_reason and (reason := self.host_busy_reason(media_path=media)):
+                raise ValueError(reason)
+            candidate.recycle()
+            InfoBar.success("人声轨已移入回收站", Path(media).name, parent=self)
+        except (OSError, ValueError, RuntimeError) as exc:
+            InfoBar.warning("未清理人声轨", str(exc), parent=self)
 
     def _on_recent_selected(self, target: str):
         self.search_input.setText(target)

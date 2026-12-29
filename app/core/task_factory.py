@@ -27,6 +27,10 @@ from app.core.entities import (
 )
 
 
+def is_ocr_source(file_path):
+    return bool(file_path and re.search(r"\.ocr(?: \(\d+\))?\.srt$", Path(file_path).name, re.I))
+
+
 def clean_subtitle_stem(file_path: str, video_path: Optional[str] = None) -> str:
     """Return a clean base filename without legacy prefixes, emojis, or stage suffixes."""
     if video_path:

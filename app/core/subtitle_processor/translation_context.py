@@ -763,6 +763,14 @@ class ProjectTranslationContext:
             "style_notes": self.style_notes,
         }
 
+    def merge_series_template(self, template, language, path):
+        if not self.glossary_enabled:
+            raise ValueError("当前工程已关闭术语表，请启用后再导入")
+        added, _ = self.import_rules_payload(template, language, merge=True)
+        if added:
+            self.save(path, expected_revision=self.context_revision)
+        return added
+
     def import_rules_payload(
         self,
         payload: Dict[str, Any],

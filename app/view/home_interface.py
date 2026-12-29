@@ -11,6 +11,7 @@ from app.components.current_page_stack import CurrentPageStack
 from app.components.page_style import FONT_STYLE, PAGE_MARGINS, PAGE_SPACING
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.asr_data import ASRData
+from app.core.entities import SubtitleConfig, SynthesisConfig
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
 from app.core.utils.video_utils import is_audio_only_media
@@ -143,6 +144,9 @@ class HomeInterface(QWidget):
         )
         self.subtitle_review_interface.finished.connect(
             self.switch_to_video_synthesis
+        )
+        self.subtitle_review_interface.burn_in_requested.connect(
+            lambda video, subtitle: self.switch_to_video_synthesis(video, subtitle, burn_in=True)
         )
         self.subtitle_review_interface.review_completed.connect(self._complete_review_session)
         self.video_synthesis_interface.finished.connect(self._on_workflow_finished)
@@ -492,6 +496,18 @@ class HomeInterface(QWidget):
         if busy:
             self._show_busy_message(busy)
             return
+        task = self.transcription_interface.task
+        if (getattr(task, "series_template", None) and task.output_path == file_path
+                and task.file_path == video_path):
+            from app.application.project_tools import apply_series_template
+            try:
+                count = apply_series_template(task.series_template, file_path, video_path, cfg.target_language.value)
+                task.series_template = None
+                InfoBar.success("已沿用系列术语表", f"新增 {count} 条，保留工程内已确认或驳回的规则", parent=self)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._pending_transcription_result = (str(file_path), str(video_path or ""))
+                InfoBar.error("未能沿用术语表，转录已保存", str(exc), duration=8000, parent=self)
+                return
         current_widget = self.stackedWidget.currentWidget()
         current_sub = self.subtitle_workspace.subtitle_path
         editing_other_project = bool(
@@ -514,7 +530,6 @@ class HomeInterface(QWidget):
             return
         self._pending_transcription_result = None
         mode = str(cfg.asr_review_mode.value or "smart").strip().lower()
-        task = self.transcription_interface.task
         if getattr(task, "use_ocr", False) and task.output_path == file_path:
             mode = "pro"
         if mode == "pro":
@@ -548,7 +563,7 @@ class HomeInterface(QWidget):
         self.stackedWidget.setCurrentWidget(self.subtitle_review_interface)
         self.pivot.setCurrentItem(self.subtitle_review_interface.objectName())
 
-    def switch_to_video_synthesis(self, video_path, subtitle_path):
+    def switch_to_video_synthesis(self, video_path, subtitle_path, *, burn_in=False):
         if not video_path:
             return
         if is_audio_only_media(video_path):
@@ -567,13 +582,28 @@ class HomeInterface(QWidget):
             self._show_busy_message(busy)
             return
         page = self.video_synthesis_interface
-        subtitle_task = self.subtitle_optimization_interface.task
         try:
+            workspace = self.subtitle_workspace
+            # The translation tab can still hold another video's task after reopening a project.
+            subtitle_config = SubtitleConfig(
+                subtitle_layout=workspace.project_service.delivery_layout,
+                target_language=workspace.effective_target_language(),
+                need_translate=any(row.get("review_status") != "ignored"
+                                   and (row.get("translated_subtitle") or "").strip()
+                                   for row in workspace.model._data.values()),
+            )
+            options = {}
+            if burn_in:
+                options["synthesis_config"] = SynthesisConfig(
+                    need_video=True, soft_subtitle=False, video_bitrate_mbps=cfg.video_bitrate_mbps.value,
+                    video_codec=cfg.video_codec.value, video_encoder=cfg.video_encoder.value,
+                )
             task = TaskFactory.create_synthesis_task(
                 video_path,
                 subtitle_path,
                 need_next_task=True,
-                subtitle_config=subtitle_task.subtitle_config if subtitle_task else None,
+                subtitle_config=subtitle_config,
+                **options,
             )
             if page.set_task(task) is False:
                 return
@@ -606,9 +636,16 @@ class HomeInterface(QWidget):
             return
         try:
             task = factory(*paths, need_next_task=need_next_task, **kwargs)
+            template = self.task_creation_interface.series_template if page is self.transcription_interface else None
+            if template:
+                if template["target_language"] != cfg.target_language.value.value:
+                    raise ValueError("目标语言已更改，请重新选择系列术语表")
+                task.series_template = template
             task_options = {"reuse_loaded_project": True} if reuse_loaded_project else {}
             if page.set_task(task, **task_options) is False:
                 return
+            if template:
+                self.task_creation_interface.clear_series_template()
             self.stackedWidget.setCurrentWidget(page)
             self.pivot.setCurrentItem(page.objectName())
             page.process()

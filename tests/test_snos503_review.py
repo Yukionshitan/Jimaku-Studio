@@ -154,7 +154,7 @@ class ScreeningTests(unittest.TestCase):
                 return response(dict(id=45, kind="name", reason="越界"))
             if ids[0] == 3:
                 raise BatchTransportError("bad gateway", status_code=502)
-            return response(dict(id=1, kind="name", reason="称呼存疑"))
+            return response(dict(id=1, kind="name", quote="おはよう", reason="称呼存疑"))
 
         with tempfile.TemporaryDirectory() as temp, patch("app.config.CACHE_PATH", temp):
             r = scan(rows, reply, cache_scope="sn", context=ctx)

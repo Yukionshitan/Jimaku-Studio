@@ -27,6 +27,7 @@ from app.thread.batch_process_thread import BatchTask
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.home_interface import HomeInterface
 from app.view.setting_interface import SettingInterface
+from app.view.subtitle_review_interface import _semantic_agent_ids
 
 
 def write_source(path):
@@ -68,8 +69,8 @@ class Translator:
 
 def semantic_reply(**kwargs):
     text = json.dumps({"issues": [
-        {"id": 1, "kind": "homophone", "reason": "疑似近音错听"},
-        {"id": 2, "kind": "translation", "reason": "译文用词存疑"},
+        {"id": 1, "quote": "明日", "kind": "homophone", "reason": "疑似近音错听"},
+        {"id": 2, "quote": "车站", "kind": "translation", "reason": "译文用词存疑"},
     ]})
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason="stop")])
 
@@ -278,7 +279,7 @@ class AutoReviewTests(IsolatedQtTestCase):
             ids = [r[0] for r in json.loads(kwargs["messages"][1]["content"])["rows"]]
             sent.append(ids)
             if ids == [1]:
-                text = '{"issues":[{"id":1,"kind":"homophone","reason":"近音疑点"}]}'
+                text = '{"issues":[{"id":1,"quote":"明日","kind":"homophone","reason":"近音疑点"}]}'
             elif ids == [2] and sent.count([2]) == 2:
                 text = '{"issues":[]}'
             else:
@@ -424,6 +425,27 @@ class AutoReviewTests(IsolatedQtTestCase):
         self.assertTrue(Path(pending.subtitle_output_path).is_file())
         self.assertNotIn(task.file_path, ui._paused_tasks)
         self.assertFalse(ui.start_task(task.file_path, notify=False))
+        self.batch_listen.assert_not_called()
+
+    def test_batch_does_not_listen_to_a_claim_with_another_rows_quote(self):
+        def wrong_row(**kwargs):
+            text = '{"issues":[{"id":1,"quote":"车站","kind":"homophone","reason":"近音疑点"}]}'
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason="stop")])
+
+        self.request.side_effect = wrong_row
+        ui = self.widget(BatchProcessInterface)
+        task = self.enqueue(ui, "misattributed")
+        self.wait_review(task)
+        self.assertEqual(self.request.call_count, 2)
+        self.assertFalse(task.review_incomplete, task.review_summary)
+        self.assertIn("2/2", task.review_summary)
+        self.assertIn("疑点归属未确认", task.review_summary)
+        self.assertIn("疑点 0 行", task.review_summary)
+        ws = SubtitleWorkspace(SubtitleTableModel({}))
+        ws.project_service.load_subtitle_project(task.source_subtitle_path, video_path=task.file_path)
+        weak = [item for item in ws.review_service.build_queue(scope="all") if item.source == "semantic"]
+        self.assertTrue(weak)
+        self.assertFalse(_semantic_agent_ids(weak, False))
         self.batch_listen.assert_not_called()
 
     def test_partial_semantic_scan_on_local_gpu_keeps_draft_without_rendering(self):

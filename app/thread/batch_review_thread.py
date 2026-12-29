@@ -14,6 +14,7 @@ from app.core.bk_asr.row_retranscriber import (
 )
 from app.core.entities import SubtitleConfig, TranscribeConfig
 from app.core.subtitle_processor.review_detection import plan_audio_checks, timing_evidence, validated_audio_checks
+from app.core.subtitle_processor.review_policy import PRIORITY_LOW
 from app.core.subtitle_processor.semantic_review import scan_subtitles, semantic_readings, serialize_semantic_report
 from app.core.subtitle_processor.translation_context import ProjectTranslationContext, review_context_hash
 from app.core.subtitle_processor.translation_state import ProjectTranslationState, StateConflictError, project_file_lock
@@ -101,8 +102,11 @@ class BatchReviewJob:
         self.snapshot = (path, state.state_revision)
         ws.semantic_report = report
         items = ws.review_service.build_queue(scope="all")
-        count = sum(it.source == "semantic" and not it.is_dismissed for it in items)
-        self.notes.append(f"语义覆盖 {report.scanned}/{report.total} 行，疑点 {count} 行")
+        visible = [it for it in items if it.source == "semantic" and not it.is_dismissed]
+        weak = sum(it.priority == PRIORITY_LOW for it in visible)
+        self.notes.append(f"语义覆盖 {report.scanned}/{report.total} 行，疑点 {len(visible) - weak} 行")
+        if weak:
+            self.notes.append(f"疑点归属未确认 {weak} 行（弱提示）")
         if report.scanned < report.total:
             self.incomplete = True
             self.notes.append("回复格式无效，仍有行待补扫" if "回复格式无效" in report.warning else "语义体检待补扫")

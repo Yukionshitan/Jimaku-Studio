@@ -185,7 +185,7 @@ _CURRENT_AUDIO = object()
 
 
 def _semantic_agent_ids(items, incomplete):
-    return tuple(dict.fromkeys(it.item_id for it in items if not it.is_dismissed
+    return tuple(dict.fromkeys(it.item_id for it in items if not it.is_dismissed and it.priority != PRIORITY_LOW
                                and (it.source == "semantic" or it.priority == PRIORITY_HIGH)))
 
 

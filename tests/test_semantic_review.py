@@ -60,6 +60,162 @@ def client(create=lambda **kw: response([])):
 
 
 class SemanticTests(unittest.TestCase):
+    def test_neighbour_suggestions_and_citations_are_not_wrong_row_claims(self):
+        for heard, nearby, reason in [
+            ("陶寺", "杜氏", "“陶寺”应为酿酒师“杜氏”"),
+            ("陶寺", "杜氏", "近音错听：「陶寺」→「杜氏」"),
+            ("陶寺", "杜氏", "本行「陶寺」与前文「杜氏」称呼不一致"),
+            ("半米酒米", "うるち米、酒米", "「半米酒米」应为「うるち米、酒米」"),
+            ("鳩が吸してます", "今はもう使ってない", "原文有误，根据上下文「今はもう使ってない」推断为错听"),
+            ("マサイ", "草間", "结合上句的「草間」，“マサイ”可能是“草間”的误听"),
+            ("マーケテンシュ", "パーストライザー", "“マーケテンシュ”是“パーストライザー”的误听"),
+        ]:
+            with self.subTest(heard=heard):
+                rows = [row(0, heard), row(1, nearby)]
+                issue = dict(id=1, quote=heard, kind="homophone", reason=reason)
+                result = scan_subtitles(rows, language=LANG, client=client(lambda **kw: response([issue])))
+                self.assertEqual((result.scanned, result.requests), (2, 1))
+                self.assertEqual(result.results[0][2], "homophone")
+                self.assertIn(reason, result.results[0][3])
+
+    def test_citation_cannot_hide_a_following_wrong_row_claim(self):
+        rows = [row(0, "酵素の役割", "酵素的作用"), row(1, "ガッサンと", "请月山举手")]
+        for reason in ["根据前文，原文「ガッサンと」存疑", "结合上下文本行译文出现了请月山举手"]:
+            with self.subTest(reason=reason):
+                def create(**kwargs):
+                    data = json.loads(kwargs["messages"][1]["content"])
+                    if len(data["rows"]) == 1:
+                        return response([])
+                    return response([dict(id=1, quote="酵素", kind="homophone", reason=reason)])
+
+                result = scan_subtitles(rows, language=LANG, client=client(create))
+                self.assertEqual((result.scanned, result.requests, result.results[0][2]), (2, 2, ""))
+
+    def test_independent_explanation_can_coincide_with_unseen_neighbour(self):
+        rows = [row(0, "人参", "人参"), row(1, "キャロット", "通常指胡萝卜")]
+
+        def create(**kwargs):
+            data = json.loads(kwargs["messages"][1]["content"])
+            if len(data["rows"]) == 2:
+                return response([dict(id=1, quote="キャロット", kind="translation", reason="误译")])
+            self.assertFalse(data["before"] or data["after"])
+            return response([dict(id=1, quote="人参", kind="translation", reason="日语人参通常指胡萝卜")])
+
+        report = scan_subtitles(rows, language=LANG, client=client(create))
+        self.assertEqual((report.scanned, report.requests, report.uncertain_count), (2, 2, 0))
+        self.assertEqual(report.results[0][2], "translation")
+
+    def test_shared_word_does_not_transfer_a_neighbours_mistake(self):
+        rows = [row(0, "もう一つ", "还有另一种"), row(1, "酵母菌がアルコールを出す", "酵母菌产生酒精"),
+                row(2, "澱粉を分解する", "主要工作是分解淀粉")]
+        sent = []
+
+        def create(**kwargs):
+            data = json.loads(kwargs["messages"][1]["content"])
+            sent.append(data)
+            if len(sent) == 1:
+                return response([dict(id=2, quote="酵母菌", kind="translation",
+                                      reason="酵母菌的主要工作是产生酒精而非分解淀粉，此处翻译矛盾"),
+                                 dict(id=3, quote="主要工作", kind="translation", reason="此处比原文多了限定")])
+            return response([])
+
+        report = scan_subtitles(rows, language=LANG, client=client(create))
+        self.assertEqual((report.scanned, report.requests, report.warning), (3, 2, ""))
+        self.assertEqual([r[0] for r in sent[-1]["rows"]], [2])
+        self.assertFalse(sent[-1]["before"] or sent[-1]["after"])
+        self.assertEqual([sid for sid, _, kind, _ in report.results if kind], ["s2"])
+        self.assertIn("主要工作", report.results[2][3])
+
+    def test_context_only_translation_claim_is_rechecked_without_suppressing_false_friends(self):
+        rows = [row(0, "酵素量になるような", "为了达到刚刚好的酵素量"), row(1, "人参", "人参")]
+        sent = []
+
+        def create(**kwargs):
+            data = json.loads(kwargs["messages"][1]["content"])
+            ids = [r[0] for r in data["rows"]]
+            sent.append(ids)
+            if len(ids) == 2:
+                return response([dict(id=1, quote="酵素量", kind="translation", reason="前文在讲制曲，此处应该指菌量"),
+                                 dict(id=2, quote="人参", kind="translation", reason="结合前文可能指胡萝卜")])
+            self.assertFalse(data["before"] or data["after"])
+            if ids == [1]:
+                return response([])
+            return response([dict(id=2, quote="人参", kind="translation", reason="日语人参通常指胡萝卜")])
+
+        report = scan_subtitles(rows, language=LANG, client=client(create))
+        self.assertEqual(sent, [[1, 2], [1], [2]])
+        self.assertEqual((report.scanned, report.warning), (2, ""))
+        self.assertEqual([r[2] for r in report.results], ["", "translation"])
+        self.assertIn("通常指胡萝卜", report.results[1][3])
+
+    def test_inverted_source_and_translation_get_a_fresh_assessment(self):
+        sent = []
+
+        def create(**kwargs):
+            sent.append(kwargs["messages"])
+            reason = "原文为酵母菌，译文误写为酵母菅。" if len(sent) == 1 else "原文的酵母菅疑似错字，应核对酵母菌"
+            return response([dict(id=1, quote="酵母菅", kind="homophone", reason=reason)])
+
+        result = scan_subtitles([row(0, "酵母菅が実際", "酵母菌实际上")], language=LANG, client=client(create))
+        self.assertEqual((result.requests, result.scanned), (2, 1))
+        self.assertNotIn("上次", sent[1][0]["content"])
+        self.assertNotIn("误写为", str(sent[1]))
+        self.assertIn("原文的酵母菅", result.results[0][3])
+
+    def test_unverified_evidence_does_not_poison_checkpoints_or_resend_valid_rows(self):
+        rows = [row(0, "酵母菅が実際", "酵母菌实际上"), row(1, review_status="ignored"),
+                row(2, "酵素の役割", "酵素的作用"), row(3, "ガッサンと挙手を", "请月山举手")]
+        sent = []
+
+        def create(**kwargs):
+            ids = [x[0] for x in json.loads(kwargs["messages"][1]["content"])["rows"]]
+            sent.append(ids)
+            issues = [dict(id=3, quote="ガッサンと", kind="homophone", reason="可能听错了")]
+            if 1 in ids:
+                issues.append(dict(id=1, quote="酵母菅", kind="homophone", reason="可能是酵母菌"))
+            return response(issues)
+
+        with tempfile.TemporaryDirectory() as tmp, patch("app.config.CACHE_PATH", tmp):
+            first = scan_subtitles(rows, language=LANG, client=client(create), cache_scope="attribution")
+            self.assertEqual(sent, [[1, 3, 4], [3]])
+            self.assertEqual([r[0] for r in first.results], ["s0", "s2", "s3"])
+            self.assertEqual((first.uncertain_count, first.warning), (1, ""))
+            restored = restore_semantic_report(serialize_semantic_report(first), rows, LANG, None)
+            item = next(it for it in semantic_items(restored, dict(enumerate(rows)), LANG, set()) if it.segment_id == "s2")
+            self.assertEqual(item.priority, PRIORITY_LOW)
+            self.assertTrue(item.text_only_issue)
+            self.assertIn("归属未确认", item.title)
+            self.assertNotIn("ガッサン", item.plain_reason)
+            self.assertEqual(first.results[0][2], "homophone")
+            def clean(**kwargs):
+                sent.append([x[0] for x in json.loads(kwargs["messages"][1]["content"])["rows"]])
+                return response([])
+
+            resumed = scan_subtitles(rows, language=LANG, cache_scope="attribution", client=client(clean))
+            self.assertEqual(len(sent), 2)
+            self.assertEqual((resumed.cache_hits, resumed.scanned, resumed.warning), (3, 3, ""))
+            self.assertEqual(resumed.uncertain_count, 1)
+
+    def test_unreadable_independent_response_still_needs_a_scan(self):
+        replies = iter([response([dict(id=1, quote="别行", kind="name", reason="称呼")]),
+                        SimpleNamespace(choices=[])])
+        report = scan_subtitles([row(0)], language=LANG, client=client(lambda **kw: next(replies)))
+        self.assertEqual((report.scanned, report.requests, report.uncertain_count), (0, 2, 0))
+        self.assertIn("回复格式无效", report.warning)
+
+    def test_quote_must_be_in_one_column_and_not_just_a_positive_assessment(self):
+        rows = [row(0, "Ａ子が来る", "小A要来")]
+        for quote, reason in [(None, "存疑"), (" ", "近音"), ("来る小A", "用词存疑"),
+                              ("小A", "前后文连贯，此处译文准确。"), ("小A", "可能存在混淆，但无硬错可看下一行"),
+                              ("小A", "本行本身无明显硬伤返回空"), ("小A", "原文中的「小A」称呼存疑")]:
+            with self.subTest(quote=quote):
+                result = scan_subtitles(rows, language=LANG, client=client(lambda **kw: response([
+                    dict(id=1, quote=quote, kind="translation", reason=reason)])))
+                self.assertEqual((result.scanned, result.requests, result.uncertain_count), (1, 2, 1))
+        valid = scan_subtitles(rows, language=LANG, client=client(lambda **kw: response([
+            dict(id=1, quote="A子", kind="name", reason="核对称呼")])))
+        self.assertEqual((valid.scanned, valid.requests, valid.results[0][2]), (1, 1, "name"))
+
     def test_structured_review_negotiates_once_and_counts_failed_requests(self):
         formats = []
 
@@ -79,7 +235,7 @@ class SemanticTests(unittest.TestCase):
         self.assertTrue(formats[0]["json_schema"]["strict"])
         schema = formats[0]["json_schema"]["schema"]
         self.assertEqual(schema["required"], ["issues"])
-        self.assertEqual(schema["properties"]["issues"]["items"]["required"], ["id", "kind", "reason"])
+        self.assertEqual(schema["properties"]["issues"]["items"]["required"], ["id", "quote", "kind", "reason"])
         self.assertEqual((report.scanned, report.warning, report.requests, report.no_response), (101, "", 4, 2))
 
     def test_invalid_review_is_retried_once_and_never_cached_as_clean(self):
@@ -157,7 +313,7 @@ class SemanticTests(unittest.TestCase):
             request = json.loads(kwargs["messages"][1]["content"])
             self.assertNotIn("不要发送", str(request))
             requests.append(request)
-            return response([dict(id=request["rows"][0][0], kind="homophone", reason="承接上句时含义矛盾")])
+            return response([dict(id=request["rows"][0][0], quote="お待たせ", kind="homophone", reason="承接上句时含义矛盾")])
 
         report = scan_subtitles(rows, language=LANG, client=client(create))
         self.assertEqual((report.total, report.scanned, report.warning), (743, 743, ""))
@@ -209,8 +365,8 @@ class SemanticTests(unittest.TestCase):
             if data["rows"][0][0] == 101:
                 return response([dict(id=100, kind="context", reason="前一批越界")])
             if data["rows"][0][0] == 201:
-                return response([dict(id=201, kind="name", reason="称呼存疑")])
-            return response([dict(id=2, kind="context", reason="前后矛盾")])
+                return response([dict(id=201, quote="お待たせ", kind="name", reason="称呼存疑")])
+            return response([dict(id=2, quote="お待たせ", kind="context", reason="前后矛盾")])
 
         report = scan_subtitles(rows, language=LANG, client=client(create))
         self.assertEqual((report.scanned, report.total), (101, 201))
@@ -313,7 +469,7 @@ class SemanticTests(unittest.TestCase):
                                       review_status="frozen" if frozen else "pending")})
         ws.semantic_report = scan_subtitles(
             list(ui.model._data.values()), language=LANG, context=ws.active_project_context,
-            client=client(lambda **kw: response([dict(id=1, kind="name", reason="确认是否为人名")])),
+            client=client(lambda **kw: response([dict(id=1, quote="ハナ", kind="name", reason="确认是否为人名")])),
         )
         ui._refresh_queue()
         pack = export_agent_review_pack(**ui._prepare_agent_export(semantic_only=True), pack_dir=root)
@@ -335,7 +491,7 @@ class SemanticTests(unittest.TestCase):
             self.assertEqual(ui.model._data["1"]["translated_subtitle"], "花")
             ws.semantic_report = scan_subtitles(
                 list(ui.model._data.values()), language=LANG, context=ws.active_project_context,
-                client=client(lambda **kw: response([dict(id=1, kind="name", reason="确认是否为人名")])),
+                client=client(lambda **kw: response([dict(id=1, quote="ハナ", kind="name", reason="确认是否为人名")])),
             )
             self.assertTrue(ui.import_agent_decisions(str(pack.decisions_path)))
             self.assertEqual(ui.model._data["1"]["translated_subtitle"], "花")
@@ -407,7 +563,7 @@ class SemanticTests(unittest.TestCase):
             self.assertTrue(confirm_subtitle_output(ui, all_layouts=True))
             ws.semantic_report = scan_subtitles(
                 list(ui.model._data.values()), language=LANG, context=ws.active_project_context,
-                client=client(lambda **kw: response([dict(id=1, kind="name", reason="核对人名")]))
+                client=client(lambda **kw: response([dict(id=1, quote="ハナ", kind="name", reason="核对人名")]))
             )
             ui._refresh_queue()
             self.assertIn("批量重听", ui.guide_step2_label.text())
@@ -527,7 +683,7 @@ class SemanticTests(unittest.TestCase):
             data["1"].update(translated_subtitle="小花", translation_note="请试听核查")
             ws.semantic_report = scan_subtitles(
                 list(data.values()), language=LANG, context=ws.active_project_context,
-                client=client(lambda **kw: response([dict(id=1, kind="name", reason="确认是否为人名")])),
+                client=client(lambda **kw: response([dict(id=1, quote="ハナ", kind="name", reason="确认是否为人名")])),
             )
             keys = {it.item_id: it.dismissal_key for it in ws.review_service.build_queue()}
             self.assertEqual({k.split(":")[0] for k in keys}, {"semantic", "tr-note"})
@@ -636,8 +792,8 @@ class SemanticTests(unittest.TestCase):
                 })
                 def create(**kwargs):
                     self.assertEqual(kwargs["model"], "fake-model")
-                    return response([dict(id=1, kind="name", reason="疑似近音假人名"),
-                                     dict(id=2, kind="translation", reason="结合前文可能指胡萝卜")])
+                    return response([dict(id=1, quote="サリ", kind="name", reason="疑似近音假人名"),
+                                     dict(id=2, quote="人参", kind="translation", reason="日语人参通常指胡萝卜")])
                 config = SimpleNamespace(base_url="http://localhost:1234/v1", api_key="", llm_model="fake-model", thread_num=1)
                 with (patch("app.view.subtitle_review_interface.TaskFactory.create_subtitle_config", return_value=config),
                       patch("app.core.subtitle_processor.semantic_review.OpenAI", return_value=client(create))):
@@ -725,8 +881,8 @@ class SemanticTests(unittest.TestCase):
             self.assertEqual(kwargs.get("temperature"), 0.1)
             body = "<think>analyze</think>\n```json\n" + json.dumps({
                 "issues": [
-                    {"id": 2, "kind": "kana", "reason": "译文残留罗马音 Yoichi"},
-                    {"id": 3, "kind": "kana", "reason": "误报已确认豁免术语"},
+                    {"id": 2, "quote": "Yoichi", "kind": "kana", "reason": "译文残留罗马音 Yoichi"},
+                    {"id": 3, "quote": "カメラ", "kind": "kana", "reason": "误报已确认豁免术语"},
                 ]
             }, ensure_ascii=False) + "\n```"
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=body), finish_reason="stop")])

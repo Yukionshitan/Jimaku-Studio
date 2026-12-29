@@ -118,7 +118,7 @@ class DetectionTests(unittest.TestCase):
     def test_related_edit_preserves_independent_ai_finding(self):
         rows = [row(1, "上木玲、27歳"), row(2, "神木麗、27歳")]
         report = scan_subtitles(rows, language=LANG, client=fake(
-            lambda **kw: response(dict(id=1, kind="translation", reason="译文遗漏年龄"))))
+            lambda **kw: response(dict(id=1, kind="translation", quote="27歳", reason="译文遗漏年龄"))))
         rows[1]["original_subtitle"] = "别的内容"
         item, = semantic_items(report, data(rows), LANG, set())
         self.assertIn("疑似误译", item.title)
@@ -172,7 +172,7 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(plan_audio_checks([gap], data([row(1), row(3)]), {}, {}))
         rs = [row(1)]
         report = scan_subtitles(rs, language=LANG, client=fake(
-            lambda **kw: response(dict(id=1, kind="homophone", reason="近音"))))
+            lambda **kw: response(dict(id=1, kind="homophone", quote="こんにちは", reason="近音"))))
         item, = semantic_items(report, data(rs), LANG, set())
         self.assertTrue(has_relisten_evidence(item))
         self.assertFalse(plan_audio_checks([item], data(rs), {"s1": {}}, {}))
@@ -199,7 +199,7 @@ class DetectionUiTests(unittest.TestCase):
     def test_one_click_qwen_only_no_edits_cache_and_usage(self):
         ui = self.ui
         orig = deepcopy(ui.model._data)
-        create = lambda **kwargs: response(dict(id=1, kind="homophone", reason="人名读音"))
+        create = lambda **kwargs: response(dict(id=1, kind="homophone", quote="ハナ", reason="人名读音"))
         config = NS(base_url="http://localhost:1234/v1", api_key="", llm_model="mock", thread_num=1)
         def decode(media, rows, config, **opts):
             return [MultiPassRowResult(*r, candidates=[MultiPassCandidate("花さん", ["千问快听"])]) for r in rows]
@@ -250,7 +250,7 @@ class DetectionUiTests(unittest.TestCase):
         ui = self.ui
         ui.workspace.semantic_report = scan_subtitles(
             list(ui.model._data.values()), language=LANG, context=ui.workspace.active_project_context,
-            client=fake(lambda **kw: response(dict(id=1, kind="homophone", reason="疑似错听"))))
+            client=fake(lambda **kw: response(dict(id=1, kind="homophone", quote="ハナ", reason="疑似错听"))))
         with (patch.object(ui, "_start_local_worker") as start,
               patch.object(ui, "_resolve_audition_media", return_value=None),
               patch.object(ui.task_progress, "fail") as fail):

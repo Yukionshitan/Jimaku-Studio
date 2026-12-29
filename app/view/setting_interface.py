@@ -176,6 +176,13 @@ class SettingInterface(ScrollArea):
             cfg.auto_review_after_translation,
             self.subtitleGroup,
         )
+        self.batchAwakeCard = SwitchSettingCard(
+            FIF.POWER_BUTTON,
+            self.tr("批量运行时防止电脑自动睡眠"),
+            self.tr("仅在 Windows 批量处理期间生效，不阻止屏幕熄灭。暂停或队列结束后恢复系统设置。"),
+            cfg.batch_keep_awake,
+            self.subtitleGroup,
+        )
         self.subtitleAdvancedCard = _DynamicExpandGroupCard(
             FIF.SETTING,
             self.tr("更多合成与布局选项"),
@@ -289,6 +296,7 @@ class SettingInterface(ScrollArea):
         self.subtitleGroup.addSettingCard(self.needVideoCard)
         self.subtitleGroup.addSettingCard(self.reviewBeforeSynthesisCard)
         self.subtitleGroup.addSettingCard(self.autoReviewCard)
+        self.subtitleGroup.addSettingCard(self.batchAwakeCard)
         self.subtitleGroup.addSettingCard(self.subtitleAdvancedCard)
 
         self.saveGroup.addSettingCard(self.savePathCard)

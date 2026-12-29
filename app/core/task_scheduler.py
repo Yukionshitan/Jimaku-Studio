@@ -316,6 +316,7 @@ class _LaneState:
     active: Dict[str, ScheduledWorkItem] = field(default_factory=dict)
     retiring: list = field(default_factory=list)
     capacity_provider: Optional[Callable[[], int]] = None
+    pause_remaining: Optional[Callable[[], float]] = None
 
 
 class TaskScheduler:
@@ -368,6 +369,12 @@ class TaskScheduler:
         target_lane = ResourceLane(lane)
         with self._lock:
             self._lanes[target_lane].capacity_provider = provider
+        self._signal_wakeup()
+
+    def set_lane_pause(self, lane: ResourceLane, remaining: Callable[[], float]) -> None:
+        """Defer pending starts on one lane, preserving FIFO order and ownership."""
+        with self._lock:
+            self._lanes[lane].pause_remaining = remaining
         self._signal_wakeup()
 
     def effective_capacity(self, lane: ResourceLane) -> int:
@@ -438,6 +445,8 @@ class TaskScheduler:
                 capacity = self.effective_capacity(target_lane)
                 used = len(state.active) + retiring_count
                 if used >= capacity or not state.pending:
+                    continue
+                if state.pause_remaining and state.pause_remaining() > 0:
                     continue
 
                 deferred = deque()

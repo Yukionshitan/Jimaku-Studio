@@ -319,7 +319,9 @@ class MainWindow(FluentWindow):
         workspace.batch_review_config = None
         workspace.batch_layout_changed.emit()
         self.homeInterface.subtitle_review_interface._refresh_confirm_action_text()
-        self.switchTo(self.batchProcessInterface)
+        next_path = self.batchProcessInterface.open_next_review(batch_file_path)
+        if not next_path or workspace.batch_review_file_path != next_path:
+            self.switchTo(self.batchProcessInterface)
 
     def initWindow(self):
         """初始化窗口"""

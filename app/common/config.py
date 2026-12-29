@@ -300,6 +300,7 @@ class Config(QConfig):
     auto_review_after_translation = ConfigItem(
         "Subtitle", "AutoReviewAfterTranslation", False, BoolValidator()
     )
+    batch_keep_awake = ConfigItem("Batch", "KeepAwake", True, BoolValidator())
     asr_review_mode = OptionsConfigItem(
         "Subtitle",
         "ASRReviewMode",

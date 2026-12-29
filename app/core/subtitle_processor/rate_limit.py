@@ -16,6 +16,9 @@ from urllib.parse import urlparse
 
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 
+from app.core.subtitle_processor.daily_quota import is_daily_quota
+from app.core.utils.cancellation import current_batch_quota
+
 
 OVERLOAD_STATUSES = (429, 503)
 MAX_RETRY_AFTER_SECONDS = 120.0
@@ -262,6 +265,8 @@ class RateLimitBucket:
     3. Single-request transient retry (handled by `LLMRequestRunner` without global downgrade
        on an isolated HTTP 503 lacking explicit `Retry-After`).
     """
+
+    gemini_endpoint = False
 
     def __init__(
         self,
@@ -678,6 +683,7 @@ class RateLimitRegistry:
             bucket = cls._buckets.get(key)
             if bucket is None:
                 bucket = RateLimitBucket(key, max_concurrency=max_concurrency)
+                bucket.gemini_endpoint = urlparse(base_url).hostname == "generativelanguage.googleapis.com"
                 cls._buckets[key] = bucket
             else:
                 bucket.update_ceiling(max_concurrency)
@@ -711,6 +717,7 @@ class LLMRequestRunner:
         max_retry_after: float = MAX_RETRY_AFTER_SECONDS,
     ):
         self.bucket = bucket
+        self.batch_quota = current_batch_quota()
         self.stop_event = stop_event
         self._abort_event = threading.Event()
         self.logger = logger
@@ -813,6 +820,14 @@ class LLMRequestRunner:
         rate_retries = transient_retries = timeout_retries = 0
         retry_status = None
         while True:
+            # The original request stays pending without a permit or a retry
+            # budget charge. The executor pool and scheduler can still stop.
+            if self.batch_quota is not None and (remaining := self.batch_quota.remaining()) > 0:
+                self._report_retry("Gemini 日额度已用完，暂停网络任务" + retry_time_hint(remaining))
+                while (remaining := self.batch_quota.remaining()) > 0:
+                    self.check_running()
+                    self.stop_event.wait(min(remaining, 0.25))
+                retry_status = "正在重试 Gemini 请求，检查日额度是否已重置"
             self._check_admission()
             try:
                 with self.bucket.acquire(
@@ -823,6 +838,8 @@ class LLMRequestRunner:
                     abort_event=self._abort_event,
                 ) as permit:
                     self._check_admission()
+                    if self.batch_quota is not None and self.batch_quota.remaining():
+                        continue  # A sibling reached the day limit while we waited for a permit.
                     if retry_status:
                         self._report_retry(retry_status)
                     elif self._replay:
@@ -837,6 +854,10 @@ class LLMRequestRunner:
                         status = getattr(error, "status_code", None)
                         if isinstance(error, RateLimitError):
                             status = 429
+                        if (status == 429 and self.batch_quota is not None
+                                and is_daily_quota(error, gemini_endpoint=self.bucket.gemini_endpoint)):
+                            self.batch_quota.pause()
+                            continue
                         fatal = classify_fatal_api_error(error)
                         if fatal is not None:
                             self.fatal_error = fatal

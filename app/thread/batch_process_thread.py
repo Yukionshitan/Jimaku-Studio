@@ -11,6 +11,7 @@ from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
 from app.core.subtitle_media import find_media, remember_media
 from app.core.task_factory import TaskFactory, clean_subtitle_stem
+from app.core.subtitle_processor.daily_quota import BatchDailyQuota
 from app.core.task_scheduler import (
     ResourceLane,
     TaskScheduler,
@@ -100,6 +101,7 @@ class BatchTask:
         self.subtitle_output_path = None
         self.video_output_path = None
         self.subtitle_config = None
+        self.series_template = None
         self.synthesis_config: Optional[SynthesisConfig] = None
         self.review_before_synthesis: Optional[bool] = review_before_synthesis
         self.auto_review_after_translation = auto_review_after_translation
@@ -141,10 +143,12 @@ class BatchProcessThread(QThread):
     task_completed = pyqtSignal(str)  # file_path
     task_needs_review = pyqtSignal(str, int)  # file_path, missing_count
     task_checkpoint = pyqtSignal()
+    network_paused = pyqtSignal()
 
     def __init__(self, *, scheduler: Optional[TaskScheduler] = None):
         super().__init__()
         self.scheduler = scheduler or TaskScheduler()
+        self.reset_daily_quota()
         self.task_queue = queue.Queue()
         self.current_tasks: Dict[str, BatchTask] = {}
         self.max_concurrent_tasks = self.scheduler.effective_capacity(ResourceLane.GPU)
@@ -518,6 +522,9 @@ class BatchProcessThread(QThread):
     ) -> None:
         """Register ownership, wire generation-bound signals on GUI QObject, and start a worker."""
         batch_task.current_thread = thread
+        if (self.scheduler.active_lane_of(batch_task.file_path) == ResourceLane.NETWORK
+                and hasattr(thread, "cancel_token")):
+            thread.cancel_token.batch_quota = self.daily_quota
         self._track_thread(batch_task, thread, generation=generation)
         if not self._active(batch_task):
             return
@@ -575,6 +582,7 @@ class BatchProcessThread(QThread):
             )
         batch_task.subtitle_output_path = task.output_path
         batch_task.subtitle_config = task.subtitle_config
+        task.series_template = batch_task.series_template
         thread = SubtitleThread(task)
         thread.project_media_path = _project_media(batch_task)
         self._start_worker(
@@ -645,6 +653,7 @@ class BatchProcessThread(QThread):
         )
         batch_task.subtitle_output_path = subtitle_task.output_path
         batch_task.subtitle_config = subtitle_task.subtitle_config
+        subtitle_task.series_template = batch_task.series_template
         subtitle_lane = classify_subtitle_lane(
             subtitle_task.subtitle_config,
             subtitle_path=subtitle_task.subtitle_path,
@@ -770,6 +779,7 @@ class BatchProcessThread(QThread):
         )
         batch_task.subtitle_output_path = subtitle_task.output_path
         batch_task.subtitle_config = subtitle_task.subtitle_config
+        subtitle_task.series_template = batch_task.series_template
         subtitle_lane = classify_subtitle_lane(
             subtitle_task.subtitle_config,
             subtitle_path=subtitle_task.subtitle_path,
@@ -1321,6 +1331,12 @@ class BatchProcessThread(QThread):
                         self.task_queue.queue.remove(queued_task)
         self.scheduler.cancel(file_path, retiring_worker=retiring)
 
+    def reset_daily_quota(self):
+        # Retiring workers keep their old gate. A late 429 cannot suspend a
+        # restarted queue that may already be using different credentials.
+        self.daily_quota = BatchDailyQuota(self.network_paused.emit)
+        self.scheduler.set_lane_pause(ResourceLane.NETWORK, self.daily_quota.remaining)
+
     def stop_all(self, *, wait_for_scheduler=True):
         self.is_running = False
         retiring_by_lane: Dict[ResourceLane, list] = {}
@@ -1344,6 +1360,7 @@ class BatchProcessThread(QThread):
         with self._thread_lock:
             self.threads = [thread for thread in self.threads if thread.isRunning()]
         self.current_tasks.clear()
+        self.reset_daily_quota()
         # 清空任务队列
         with self.task_queue.mutex:
             self.task_queue.queue.clear()

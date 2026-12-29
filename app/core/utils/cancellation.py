@@ -84,6 +84,7 @@ def kill_process(process):
 class CancellationToken:
     def __init__(self):
         self.event = threading.Event()
+        self.batch_quota = None
         self._lock = threading.Lock()
         self._processes = []
 
@@ -129,6 +130,11 @@ def cancellation_scope(token):
         yield
     finally:
         _state.token = previous
+
+
+def current_batch_quota():
+    """Capture a batch worker's network gate before it creates nested executors."""
+    return getattr(getattr(_state, "token", None), "batch_quota", None)
 
 
 def current_cancel_event():

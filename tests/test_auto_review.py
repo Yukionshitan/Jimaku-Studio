@@ -6,27 +6,32 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_app_data  # noqa: F401
 from qt_test_support import IsolatedQtTestCase
 from PyQt5.QtCore import QThread, pyqtSignal
-from PyQt5.QtWidgets import QMessageBox
+from PyQt5.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon, QWidget
 
 from app.common.config import cfg
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.bk_asr.row_retranscriber import MultiPassCandidate, MultiPassRowResult
-from app.core.entities import BatchTaskStatus, BatchTaskType, LLMServiceEnum, TranscribeLanguageEnum, TranslatorServiceEnum
+from app.core.entities import (
+    BatchTaskStatus, BatchTaskType, LLMServiceEnum, TargetLanguageEnum, TranscribeLanguageEnum, TranslatorServiceEnum,
+)
 from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.subtitle_processor.translation_context import GlossaryEntry, ProjectTranslationContext
 from app.core.task_factory import TaskFactory
 from app.core.task_scheduler import ResourceLane
 from app.thread.batch_process_thread import BatchTask
+from app.view.batch_activity import BatchActivity
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.home_interface import HomeInterface
 from app.view.setting_interface import SettingInterface
+from app.view.main_window import MainWindow
 from app.view.subtitle_review_interface import _semantic_agent_ids
 
 
@@ -80,6 +85,35 @@ def listen(media, targets, *args, **kwargs):
                                qwen_text="明後日会いましょう") for target in targets]
 
 
+class BatchTrayTests(IsolatedQtTestCase):
+    delete_widgets = True
+
+    def test_tray_click_restores_window_and_timer_hides_icon(self):
+        window = QWidget()
+        self._widgets.append(window)
+        activity = BatchActivity(window)
+        with (patch.object(QApplication, "platformName", return_value="windows"),
+              patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+              patch.object(QSystemTrayIcon, "supportsMessages", return_value=True),
+              patch.object(QSystemTrayIcon, "show"), patch.object(QSystemTrayIcon, "hide") as hide,
+              patch.object(QSystemTrayIcon, "showMessage") as message,
+              patch.object(window, "isMinimized", return_value=True),
+              patch.object(window, "showNormal") as restore,
+              patch.object(window, "raise_"), patch.object(window, "activateWindow") as activate):
+            activity.notify("1 部已完成")
+            self.assertEqual(message.call_args.args[1], "1 部已完成")
+            self.assertTrue(activity._hide_timer.isActive())
+            activity.tray.messageClicked.emit()
+            self.assertFalse(activity._hide_timer.isActive())
+            activity.notify("2 部已完成")
+            activity.tray.activated.emit(QSystemTrayIcon.Trigger)
+            self.assertEqual((restore.call_count, activate.call_count), (2, 2))
+            activity.notify("3 部已完成")
+            activity._hide_timer.timeout.emit()
+            self.assertEqual(hide.call_count, 3)
+            activity.stop()
+
+
 class AutoReviewTests(IsolatedQtTestCase):
     delete_widgets = True
 
@@ -98,6 +132,9 @@ class AutoReviewTests(IsolatedQtTestCase):
         ):
             cfg.set(item, value, save=False)
         self.enterContext(patch("app.view.batch_process_interface.APPDATA_PATH", self.root))
+        self.power = self.enterContext(patch("app.view.batch_activity.set_keep_awake", return_value=True))
+        self.flash = self.enterContext(patch("app.view.batch_activity.QApplication.alert"))
+        self.notify = self.enterContext(patch("app.view.batch_activity.BatchActivity.notify"))
         self.enterContext(patch("app.thread.batch_process_thread.TranscriptThread", Transcript))
         self.enterContext(patch("app.thread.subtitle_thread.TranslatorFactory.create_translator", return_value=Translator()))
         self.client = self.enterContext(patch("app.core.subtitle_processor.semantic_review.OpenAI"))
@@ -297,6 +334,43 @@ class AutoReviewTests(IsolatedQtTestCase):
         self.assertEqual(len(self.batch_listen.call_args.args[1]), 1)
         self.assertFalse(list(self.root.glob("*.srt")))
 
+    def test_series_queue_restores_confirmed_terms_and_applies_before_translation(self):
+        ui = self.widget(BatchProcessInterface)
+        template = self.root / "season.json"
+        language = cfg.target_language.value.value
+        template.write_text(json.dumps({
+            "format": "series-glossary-v1", "target_language": language,
+            "glossary": [GlossaryEntry("花子", "小花").to_dict()],
+        }), encoding="utf-8")
+        first = self.media("episode1")
+        ui.add_task_to_table(first, BatchTaskType.TRANS_SUB)
+        with patch("app.view.batch_process_interface.QFileDialog.getOpenFileName", return_value=(str(template), "")):
+            ui.series_btn.click()
+        self.assertEqual(ui.series_name, "season")
+        template.unlink()
+        reopened = self.widget(BatchProcessInterface)
+        self.assertEqual(reopened.series_template, ui.series_template)
+        self.assertNotIn("test-key-never-save", reopened._queue_path.read_text(encoding="utf-8"))
+        cfg.set(cfg.target_language, TargetLanguageEnum.ENGLISH, save=False)
+        with patch.object(reopened, "_warn_series_language") as warning:
+            self.assertEqual(reopened.start_all_tasks(), 0)
+            warning.assert_called_once()
+        self.assertFalse(reopened.start_task(first, notify=False))
+        cfg.set(cfg.target_language, TargetLanguageEnum(language), save=False)
+        self.assertEqual(reopened.start_all_tasks(), 1)
+        tasks = [reopened.batch_thread.current_tasks[first], self.enqueue(reopened, "episode2"),
+                 self.enqueue(reopened, "standalone", BatchTaskType.SUBTITLE)]
+        self.wait_review(*tasks)
+        for task in tasks:
+            media = task.file_path if task.task_type != BatchTaskType.SUBTITLE else None
+            ctx, _ = ProjectTranslationContext.load(task.source_subtitle_path, media)
+            self.assertEqual([(e.source, e.target) for e in ctx.verified_glossary(language)], [("花子", "小花")])
+        reopened._clear_series()
+        last = self.enqueue(reopened, "another")
+        self.wait_review(last)
+        ctx, _ = ProjectTranslationContext.load(last.source_subtitle_path, last.file_path)
+        self.assertFalse(ctx.verified_glossary(language))
+
     def test_batch_resumes_after_review_only_and_reopens_report_and_qwen(self):
         ui = self.widget(BatchProcessInterface)
         batch = ui.batch_thread
@@ -372,6 +446,127 @@ class AutoReviewTests(IsolatedQtTestCase):
                                                       video_path=None if task is a else task.file_path)
             self.assertEqual(ws.semantic_report.scanned, 2)
             self.assertFalse(ws.project_service.load_relisten_cache())
+
+    def test_queue_power_and_notifications_span_two_jobs_and_silent_restore(self):
+        cfg.set(cfg.batch_keep_awake, True, save=False)
+        ui = self.widget(BatchProcessInterface)
+        self.batch_listen.side_effect = RuntimeError("模型不可用")
+        first, second = self.enqueue(ui, "part1"), self.enqueue(ui, "part2")
+        cfg.set(cfg.batch_keep_awake, False, save=False)
+        cfg.set(cfg.batch_keep_awake, True, save=False)
+        self.wait_review(first, second)
+        self.assertEqual(self.power.call_args_list, [call(True), call(False), call(True), call(False)])
+        self.assertEqual(self.flash.call_count, 2)
+        self.notify.assert_called_once_with("2 部待审校 · 2 部体检未完成")
+        self.widget(BatchProcessInterface)
+        self.assertEqual(self.flash.call_count, 2)
+        self.assertEqual(self.notify.call_count, 1)
+
+    def test_batch_summary_is_silent_in_foreground_and_omits_zeroes(self):
+        ui = self.widget(BatchProcessInterface)
+        activity = ui.activity
+        ui.batch_thread.current_tasks["done"] = SimpleNamespace(status=BatchTaskStatus.COMPLETED)
+        try:
+            with patch.object(ui, "isActiveWindow", return_value=True):
+                activity.started("done")
+                activity.finished("done")
+                self.notify.assert_not_called()
+            with patch.object(ui, "isActiveWindow", return_value=False):
+                activity.started("done")
+                activity.finished("done")
+                self.notify.assert_called_once_with("1 部已完成")
+        finally:
+            ui.batch_thread.current_tasks.clear()
+
+    def test_save_and_continue_opens_next_review_without_confirming_it(self):
+        ui = self.widget(BatchProcessInterface)
+        first, second = self.enqueue(ui, "first"), self.enqueue(ui, "second")
+        self.wait_review(first, second)
+        home = self.widget(HomeInterface)
+        win = SimpleNamespace(homeInterface=home, batchProcessInterface=ui, switchTo=Mock())
+        ui.open_review_requested.connect(lambda sub, path: MainWindow._open_batch_item_in_review(win, sub, path))
+        home.subtitle_review_interface.batch_review_confirmed.connect(
+            lambda path: MainWindow._on_batch_review_confirmed(win, path))
+        ui._open_task_in_review(first.file_path)
+        self.assertEqual(home.subtitle_workspace.batch_review_file_path, first.file_path)
+        with patch.object(QMessageBox, "exec_", lambda box: next(
+                btn for btn in box.buttons() if btn.text() == "继续导出").click()):
+            home.subtitle_review_interface.confirm_and_proceed_to_synthesis()
+        self.wait_until(lambda: first.status == BatchTaskStatus.COMPLETED)
+        self.assertEqual(home.subtitle_workspace.batch_review_file_path, second.file_path)
+        self.assertEqual(second.status, BatchTaskStatus.NEEDS_REVIEW)
+        self.assertFalse((self.root / "second.srt").exists())
+        self.assertFalse(ui.open_next_review(second.file_path))
+        self.assertEqual(self.notify.call_count, 1)
+
+    def test_daily_limit_keeps_gpu_moving_and_retries_the_same_request(self):
+        ui = self.widget(BatchProcessInterface)
+        error = RuntimeError("generativelanguage.googleapis.com GenerateRequestsPerDayPerProjectPerModel")
+        error.status_code = 429
+        self.request.side_effect = [error, semantic_reply(), semantic_reply()]
+        task = self.enqueue(ui, "limited")
+        quota = ui.batch_thread.daily_quota
+        self.wait_until(lambda: quota.remaining() and not ui.quota_notice.isHidden())
+        self.wait_until(lambda: "暂停网络任务" in ui.task_table.item(ui._find_row(task.file_path), 3).text())
+        next_task = self.enqueue(ui, "later")
+        self.wait_until(lambda: ui.batch_thread.scheduler.pending_lane_of(next_task.file_path) == ResourceLane.NETWORK)
+        self.assertTrue(Path(next_task.source_subtitle_path).is_file())
+        self.assertEqual(self.request.call_count, 1)
+        quota.resume_at = time.time() - 1
+        self.wait_review(task, next_task)
+        self.assertEqual(self.request.call_count, 3)
+        calls = self.request.call_args_list
+        self.assertEqual(calls[0].kwargs["messages"], calls[1].kwargs["messages"])
+        self.assertFalse(task.review_incomplete or next_task.review_incomplete)
+
+    def test_failed_next_review_returns_to_queue(self):
+        ui = self.widget(BatchProcessInterface)
+        first, second = self.enqueue(ui, "one"), self.enqueue(ui, "two")
+        self.wait_review(first, second)
+        home = self.widget(HomeInterface)
+        win = SimpleNamespace(homeInterface=home, batchProcessInterface=ui, switchTo=Mock())
+        ui.open_review_requested.connect(lambda sub, path: MainWindow._open_batch_item_in_review(win, sub, path))
+        ui._open_task_in_review(first.file_path)
+        with (patch.object(ui, "resume_synthesis_task", return_value=True),
+              patch.object(home, "resume_last_session", return_value=False) as resume):
+            MainWindow._on_batch_review_confirmed(win, first.file_path)
+        self.assertEqual(resume.call_args.args[1], second.file_path)
+        self.assertIsNone(home.subtitle_workspace.batch_review_file_path)
+        self.assertEqual(win.switchTo.call_args.args, (ui,))
+        self.assertEqual(second.status, BatchTaskStatus.NEEDS_REVIEW)
+
+    def test_stopping_during_quota_wait_releases_power_without_completion_alert(self):
+        ui = self.widget(BatchProcessInterface)
+        error = RuntimeError("generativelanguage.googleapis.com GenerateRequestsPerDayPerProjectPerModel")
+        error.status_code = 429
+        self.request.side_effect = error
+        task = self.enqueue(ui, "stopped")
+        self.wait_until(lambda: ui.batch_thread.daily_quota.remaining())
+        worker = task.current_thread
+        retired = ui.batch_thread.daily_quota
+        ui.stop_all_tasks()
+        self.assertIsNot(retired, ui.batch_thread.daily_quota)
+        self.assertEqual(ui.batch_thread.daily_quota.remaining(), 0)
+        self.assertTrue(worker.wait(2000))
+        self.assertFalse(ui.activity.held)
+        self.assertTrue(ui.quota_notice.isHidden())
+        self.assertEqual(self.request.call_count, 1)
+        self.notify.assert_not_called()
+        self.flash.assert_not_called()
+        cfg.set(cfg.llm_service, LLMServiceEnum.DEEPSEEK, save=False)
+        cfg.set(cfg.deepseek_api_key, "replacement-key", save=False)
+        cfg.set(cfg.deepseek_api_base, "https://replacement.invalid/v1", save=False)
+        cfg.set(cfg.deepseek_model, "replacement-model", save=False)
+        self.request.side_effect = [semantic_reply()]
+        fresh = self.enqueue(ui, "fresh")
+        self.wait_review(fresh)
+        self.assertEqual(fresh.subtitle_config.api_key, "replacement-key")
+        self.assertEqual(fresh.subtitle_config.base_url, "https://replacement.invalid/v1")
+        self.assertNotIn("replacement-key", ui._queue_path.read_text(encoding="utf-8"))
+        ui.batch_thread.daily_quota.pause()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            ui.clear_tasks()
+        self.assertEqual(ui.batch_thread.daily_quota.resume_at, 0)
 
     def test_interrupted_review_restores_as_unfinished_and_discards_late_readings(self):
         ui = self.widget(BatchProcessInterface)

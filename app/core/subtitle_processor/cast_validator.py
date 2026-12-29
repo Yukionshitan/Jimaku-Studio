@@ -52,13 +52,19 @@ _PREFIX_TOKEN = (
     r"こんにちは|こんばんは|おはようございます|よろしくお願いします|"
     r"私も|私は|僕は|俺は|こちら|こちらは)"
 )
+_SHOW_PREFIX = (
+    r"(?:(?:学園|楽園)?アイドルマスター(?:シンデレラガールズ|ミリオンライブ|シャイニーカラーズ)?"
+    r"|ミリオンライブ|シャイニーカラーズ|シンデレラガールズ)"
+)
+_GREETING = r"(?:どうぞ)?よろしく(?:お願い(?:します|いたします|致します))?"
 _SELF_INTRO_RE = re.compile(
-    rf"^(?P<prefix>(?:{_PREFIX_TOKEN}[、,\s]*)*)"
+    rf"^(?P<prefix>(?:{_PREFIX_TOKEN}[、,\s]*)*(?:{_SHOW_PREFIX}[、,\s]*)?)"
     r"(?P<role>[^、。,.！？!?\s役]{2,18})"
     r"(?P<connector>役の|役[、,\s]+|役(?=[ぁ-ゖァ-ヺ一-龥]))"
     r"(?P<va>[^、。,.！？!?\s]{2,16}?)"
     r"(?P<suffix>(?:さん|ちゃん|くん|様)?(?:です|でございます|と申します|と言います|といいます|"
-    r"をやらせていただい[^。！？]*|を演じて[^。！？]*|を担当して[^。！？]*)[。！!？?]*)$"
+    r"をやらせていただい[^。！？]*|を演じて[^。！？]*|を担当して[^。！？]*)"
+    rf"(?:[、,。！!\s]*{_GREETING})?[。！!？?]*)$"
 )
 
 # Common Japanese person-name kanji readings where dictionary-based pykakasi often
@@ -189,19 +195,28 @@ class CastPair:
     def from_dict(cls, item: Dict[str, Any]) -> Optional["CastPair"]:
         if not isinstance(item, dict):
             return None
-        role_ja = str(item.get("role_ja") or item.get("role") or "").strip()
-        va_ja = str(item.get("va_ja") or item.get("va") or item.get("cv") or "").strip()
-        if not role_ja or not va_ja:
+        role_ja = item.get("role_ja") or item.get("role")
+        va_ja = item.get("va_ja") or item.get("va") or item.get("cv")
+        if not all(isinstance(name, str) and name.strip() for name in (role_ja, va_ja)):
             return None
+
+        def aliases(key):
+            values = item.get(key)
+            if isinstance(values, str):
+                values = values.split("|")
+            if not isinstance(values, (list, tuple)):
+                return ()
+            return tuple(x.strip() for x in values if isinstance(x, str) and x.strip())
+
         return cls(
-            role_ja=role_ja,
-            va_ja=va_ja,
+            role_ja=role_ja.strip(),
+            va_ja=va_ja.strip(),
             role_zh=str(item.get("role_zh") or "").strip(),
             va_zh=str(item.get("va_zh") or "").strip(),
             role_reading=str(item.get("role_reading") or "").strip(),
             va_reading=str(item.get("va_reading") or "").strip(),
-            role_aliases=tuple(str(x).strip() for x in (item.get("role_aliases") or ()) if str(x).strip()),
-            va_aliases=tuple(str(x).strip() for x in (item.get("va_aliases") or ()) if str(x).strip()),
+            role_aliases=aliases("role_aliases"),
+            va_aliases=aliases("va_aliases"),
         )
 
 
@@ -432,7 +447,7 @@ def extract_self_intro(text: str) -> Optional[SelfIntroMatch]:
     if va in _GENERIC_VA_WORDS:
         return None
     # Guard against clauses like "大事な役のことです"
-    if connector == "役の" and va.startswith(("こと", "ため", "ほう", "方", "人", "中", "時", "とき")):
+    if connector == "役の" and va.startswith(("こと", "ため", "ほう", "方", "人", "中の", "中で", "時", "とき")):
         return None
     return SelfIntroMatch(
         prefix=prefix,
@@ -573,6 +588,34 @@ def _zh_equiv(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").translate(_ZH_EQUIV_TABLE)
 
 
+def _double_role(intro: SelfIntroMatch, pairs: Sequence[CastPair]) -> Optional[CastPair]:
+    """Require a unique, exact decomposition in spoken order and the same verified VA."""
+    role = _plain(_kata_to_hira(intro.role))
+    va = set(_reading_variants(intro.va))
+    by_voice = {}
+    for p in pairs:
+        if not va.intersection(_reading_variants(p.va_ja, p.va_reading)):
+            continue
+        for spelling in (p.role_ja, p.role_reading):
+            key = _plain(_kata_to_hira(spelling))
+            if key == role:
+                return None  # A legitimate single role competes with the split.
+            if key:
+                by_voice.setdefault(p.va_ja, {}).setdefault(key, []).append(p)
+    matches = set()
+    for forms in by_voice.values():
+        for i in range(1, len(role)):
+            for first in forms.get(role[:i], ()):
+                for second in forms.get(role[i:], ()):
+                    if first.role_ja != second.role_ja:
+                        matches.add((first, second))
+    if len(matches) != 1:
+        return None
+    first, second = matches.pop()
+    return CastPair(first.role_ja + "・" + second.role_ja, first.va_ja,
+                    first.effective_role_zh + "和" + second.effective_role_zh, first.effective_va_zh)
+
+
 def _sync_chinese_self_intro_translation(
     current_translation: str,
     intro: SelfIntroMatch,
@@ -592,8 +635,16 @@ def _sync_chinese_self_intro_translation(
     )
     tr_norm = _zh_equiv(tr)
     if tr and _zh_equiv(role_zh) in tr_norm and _zh_equiv(va_zh) in tr_norm:
+        if "よろしく" in intro.suffix and not re.search(r"关照|關照|指教|多多支持", tr):
+            return tr.rstrip("。！!，,") + "，请多关照"
         return tr
 
+    greeting = ""
+    if "よろしく" in intro.suffix:
+        tail = re.search(r"[，,。！!\s]*[请請](?:大家)?多多?(?:关照|關照|指教)[。！!]*$", tr)
+        greeting = tail.group() if tail else "，请多关照"
+        if tail:
+            tr = tr[:tail.start()]
     # Try preserving natural Chinese wrapper when LLM already emitted a self-intro structure
     wrapper_match = re.match(
         r"^(?P<lead>.*?(?:饰演|扮演|配音|担任))(?P<old_role>[^，,。！!？?\s的]+?)(?P<mid>的|，|,|、|\s+)(?P<old_va>[^，,。！!？?\s]+?)(?P<tail>[。！!？?]*)$",
@@ -605,7 +656,7 @@ def _sync_chinese_self_intro_translation(
         tail = wrapper_match.group("tail")
         if mid in ("，", ",", "、") or not mid.strip():
             mid = "的"
-        return f"{lead}{role_zh}{mid}{va_zh}{tail}"
+        return f"{lead}{role_zh}{mid}{va_zh}{greeting}{tail}"
 
     # Fallback clean self-intro preserving leading spoken prefix
     lead = ""
@@ -621,7 +672,7 @@ def _sync_chinese_self_intro_translation(
     else:
         lead = "我是"
     end_punct = "。" if tr.endswith("。") else ""
-    return f"{lead}饰演{role_zh}的{va_zh}{end_punct}"
+    return f"{lead}饰演{role_zh}的{va_zh}{greeting}{end_punct}"
 
 
 def validate_self_intro(
@@ -681,6 +732,19 @@ def validate_self_intro(
                 va_similarity=1.0,
             )
 
+    # A tie between two single roles is insufficient evidence for a double role.
+    double = _double_role(intro, pairs)
+    if double:
+        canonical = intro.rebuild(double.role_ja, double.va_ja)
+        exact = canonical == intro.raw_text
+        return CastValidationResult(
+            status="exact" if exact else "auto_corrected", intro=intro, matched_pair=double,
+            corrected_ja="" if exact else canonical,
+            updated_translation=_sync_chinese_self_intro_translation(
+                current_translation, intro, double, target_language),
+            confidence=1.0, role_similarity=1.0, va_similarity=1.0,
+        )
+
     # Score all candidate pairs
     scored: List[Tuple[float, float, float, CastPair]] = []
     best_role_only: Tuple[float, Optional[CastPair]] = (0.0, None)
@@ -735,6 +799,27 @@ def validate_self_intro(
         title = re.match(r"^[ァ-ヶー]{4,}(?=[一-龯々])", intro.role)
         if title and phonetic_similarity(intro.role[title.end():], role_text, top_pair.role_reading) == 1:
             role_text = title.group() + role_text
+        elif top_r < 1:
+            # With an incomplete table a single known role can outscore
+            # every other candidate. Do not silently drop the rest of a name.
+            observed = _reading_variants(intro.role)
+            forms = _reading_variants(role_text, top_pair.role_reading)
+            partial = any(len(value) >= len(form) + 2 and (value.startswith(form) or value.endswith(form))
+                          for value in observed for form in forms)
+            # A known second role for this actor can veto a substitution,
+            # but never authorize a correction outside the active table.
+            spoken = _plain(_kata_to_hira(intro.role))
+            other_role = any(
+                p.va_ja == top_pair.va_ja and p.role_ja != role_text
+                and spoken in (_plain(_kata_to_hira(p.role_ja)), p.role_reading)
+                for preset in _BUILTIN_PRESETS for p in preset.pairs
+            )
+            if partial or other_role:
+                return CastValidationResult(
+                    status="needs_review", intro=intro, matched_pair=top_pair, confidence=top_score,
+                    role_similarity=top_r, va_similarity=top_v, review_code="self_intro_cast_review",
+                    review_message=f"角色名与「{role_text}」仅部分匹配，请核对是否为其他角色或包含作品名",
+                )
         canonical_ja = intro.rebuild(role_text, top_pair.va_ja)
         updated_tr = _sync_chinese_self_intro_translation(
             current_translation, intro, top_pair, target_language

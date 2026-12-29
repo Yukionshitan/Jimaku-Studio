@@ -1,6 +1,5 @@
 """UI for explicit searches. The worker returns a draft, never edits the open project."""
 from dataclasses import replace
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from PyQt5.QtCore import Qt, QUrl, pyqtSignal
@@ -10,6 +9,8 @@ from qfluentwidgets import (CaptionLabel, CheckBox, ComboBox, LineEdit, MessageB
                             StrongBodyLabel, TextEdit)
 
 from app.common.config import cfg
+from app.components.page_style import DesignTokens, rgba_css
+from app.core.subtitle_processor.web_research import clean_media_title, trust_candidates
 from app.core.subtitle_processor.web_search_providers import SearchSettings, http_url
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
 
@@ -17,6 +18,19 @@ from app.thread.cancellable_thread import CancellableThread, cancellable_run
 def open_source(url):
     if http_url(url):
         QDesktopServices.openUrl(QUrl(url))
+
+
+def _source_list(parent):
+    items = QListWidget(parent)
+    items.setStyleSheet(
+        f"QListWidget {{ color: {DesignTokens.text_primary().name()};"
+        f" background: {rgba_css(DesignTokens.surface_card())};"
+        f" border: 1px solid {rgba_css(DesignTokens.border_subtle())}; border-radius: 6px; }}"
+        "QListWidget::item { padding: 4px; }"
+        f"QListWidget::item:selected {{ background: {rgba_css(DesignTokens.surface_hover())};"
+        f" color: {DesignTokens.text_primary().name()}; }}"
+    )
+    return items
 
 
 class WebSettingsDialog(MessageBoxBase):
@@ -45,7 +59,7 @@ class WebSettingsDialog(MessageBoxBase):
             form.addRow(label, edit)
             self.fields.append((item, edit))
         self.viewLayout.addLayout(form)
-        hint = CaptionLabel("自动调查会向搜索服务发送文件名和少量高频词，将网页摘录、项目背景与字幕例句"
+        hint = CaptionLabel("自动调查会向搜索服务发送清洗后的标题和少量查询词，将网页摘录、项目背景与字幕例句"
                             "发送给当前翻译模型，可能产生费用。手动网址模式不使用搜索服务。"
                             "密钥随本机配置保存，可信域名包含其子域名。", self)
         hint.setWordWrap(True)
@@ -78,7 +92,7 @@ class QueryDialog(MessageBoxBase):
         hint.setTextFormat(Qt.PlainText)
         hint.setWordWrap(True)
         hint.setFixedWidth(480)
-        hint.setText(("搜索服务将收到标题和查询词。当前标题为 " + Path(media).stem
+        hint.setText(("搜索服务将收到标题和查询词。当前标题为 " + clean_media_title(media)
                       if self.settings.searchable else "尚未配置搜索服务，请粘贴网页链接，或前往设置中的「联网术语调查」。")
                      + "\n将向当前翻译模型发送网页摘录、项目背景和字幕例句。")
         for widget in (hint, self.keyword, self.urls, self.trusted):
@@ -108,8 +122,8 @@ class ResultDialog(MessageBoxBase):
         self.viewLayout.addWidget(StrongBodyLabel("核查结果", self))
         hint = CaptionLabel("勾选要加入的词。待确认项默认停用，勾选后视为人工确认。双击词条查看来源。", self)
         self.viewLayout.addWidget(hint)
-        self.items = QListWidget(self)
-        self.items.setMinimumSize(540, 208)
+        self.items = _source_list(self)
+        self.items.setMinimumWidth(540)
         self.items.setWordWrap(True)
         for e in result.entries:
             forms = "  ←  " + " / ".join(e.aliases) if e.aliases else ""
@@ -120,6 +134,9 @@ class ResultDialog(MessageBoxBase):
             item.setData(Qt.UserRole, source_url)
         self.items.itemDoubleClicked.connect(lambda item: open_source(item.data(Qt.UserRole)))
         self.viewLayout.addWidget(self.items)
+        if not result.entries:
+            self.items.hide()
+            hint.setText("本次未提取到可加入的术语。")
         self.include_context = CheckBox("加入本片摘要和角色表", self)
         self.include_context.setChecked(True)
         if result.background or result.cast_pairs:
@@ -133,8 +150,39 @@ class ResultDialog(MessageBoxBase):
             self.viewLayout.addWidget(preview)
         else:
             self.include_context.hide()
-        self.yesButton.setText("保存并查看受影响行" if save else "加入术语草稿")
+        self.domain_items = _source_list(self)
+        candidates = trust_candidates(result, SearchSettings.configured())
+        if candidates:
+            info = CaptionLabel("仅勾选已核实的官网，包含子域名。下次核查生效，双击查看网页。", self)
+            self.viewLayout.addWidget(info)
+            for host, url in candidates.items():
+                item = QListWidgetItem("信任该域名并加入设置　" + host, self.domain_items)
+                item.setCheckState(Qt.Unchecked)
+                item.setData(Qt.UserRole, (host, url))
+                item.setToolTip(url)
+            self.domain_items.itemDoubleClicked.connect(lambda item: open_source(item.data(Qt.UserRole)[1]))
+            self.domain_items.setFixedHeight(min(3, len(candidates)) * self.domain_items.sizeHintForRow(0) + 8)
+            self.viewLayout.addWidget(self.domain_items)
+        else:
+            self.domain_items.hide()
+        reserved = 210 + (180 if result.background or result.cast_pairs else 0)
+        if candidates:
+            reserved += self.domain_items.height() + 50
+        self.items.setFixedHeight(max(88, min(208, parent.height() - reserved)))
+        self.yesButton.setText(("保存并查看受影响行" if save else "加入术语草稿") if result else "保存可信域名")
         self.cancelButton.setText("取消")
+
+    def validate(self):
+        domains = list(SearchSettings.configured().domains)
+        added = []
+        for i in range(self.domain_items.count()):
+            item = self.domain_items.item(i)
+            host, _ = item.data(Qt.UserRole)
+            if item.checkState() == Qt.Checked and host not in domains:
+                added.append(host)
+        if added:
+            cfg.set(cfg.web_official_domains, ", ".join([*domains, *added]))
+        return True
 
     def selected(self):
         selected = []

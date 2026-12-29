@@ -150,6 +150,8 @@ class _Article(HTMLParser):
         self.title = []
         self.hidden = 0
         self.in_title = False
+        self.ruby_part = ""
+        self.reading = []
 
     def handle_starttag(self, tag, attrs):
         if tag in self.skip_tags:
@@ -158,6 +160,10 @@ class _Article(HTMLParser):
             return
         if tag == "title":
             self.in_title = True
+        # HTML permits omitted </rp> and </rt>. Keep the written name
+        # contiguous even when each kanji has its own pronunciation.
+        if tag in ("rp", "rt", "rb", "ruby"):
+            self.ruby_part = tag
         if tag == "meta":
             a = dict(attrs)
             if a.get("name") == "description" or a.get("property") == "og:description":
@@ -172,11 +178,20 @@ class _Article(HTMLParser):
             self.hidden = max(0, self.hidden - 1)
         if tag == "title":
             self.in_title = False
+        if not self.hidden and tag in ("rt", "rp", "ruby"):
+            self.ruby_part = ""
+            if tag == "ruby" and self.reading:
+                self.parts.append("（" + "".join(self.reading) + "）")
+                self.reading.clear()
         if tag in self.blocks and not self.hidden:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        if not self.hidden:
+        if self.hidden or self.ruby_part == "rp":
+            return
+        if self.ruby_part == "rt":
+            self.reading.append(data.strip())
+        else:
             (self.title if self.in_title else self.parts).append(re.sub(r"\s+", " ", data))
 
 

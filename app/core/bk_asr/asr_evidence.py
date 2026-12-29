@@ -31,12 +31,6 @@ from app.core.bk_asr.asr_data import (
     VALID_TIMING_ORIGINS,
 )
 from app.core.bk_asr.hallucination_phrases import normalize as normalize_asr_text
-from app.core.subtitle_processor.translation_state import (
-    atomic_write_json,
-    compute_project_identity,
-    resolve_project_source,
-    resolve_project_store_dir,
-)
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("asr_evidence")
@@ -700,6 +694,10 @@ class ASREvidenceTrack:
         )
 
     def save(self, path: Path, *, keep_backup: bool = True) -> None:
+        # Import only for persistence. Loading a context preset imports
+        # translation_state -> bk_asr -> asr_evidence during initialization.
+        from app.core.subtitle_processor.translation_state import atomic_write_json
+
         atomic_write_json(path, self.to_dict(), keep_backup=keep_backup)
 
     @classmethod
@@ -724,6 +722,10 @@ def project_evidence_path(
     subtitle_path: Optional[str],
     video_path: Optional[str] = None,
 ) -> Tuple[Path, str, str, str]:
+    from app.core.subtitle_processor.translation_state import (
+        compute_project_identity, resolve_project_source, resolve_project_store_dir,
+    )
+
     resolved_sub = resolve_project_source(subtitle_path, video_path)
     project_id, label, media_fp = compute_project_identity(resolved_sub, video_path)
     base_dir = resolve_project_store_dir(

@@ -46,6 +46,7 @@ from qfluentwidgets import (
     PushButton,
     SearchLineEdit,
     SegmentedWidget,
+    SingleDirectionScrollArea,
     StrongBodyLabel,
     SwitchButton,
     TableWidget,
@@ -70,6 +71,7 @@ from app.components.page_style import (
     _connect_theme_listener,
 )
 from app.core.entities import TargetLanguageEnum
+from app.core.subtitle_processor.cast_validator import CastPair
 from app.core.subtitle_processor.auto_glossary import (
     DEFAULT_AUTO_GLOSSARY_SYSTEM_PROMPT,
     build_auto_glossary,
@@ -500,6 +502,47 @@ class QuickAddTermDialog(MessageBoxBase):
         )
 
 
+class CastPairDialog(MessageBoxBase):
+    """Edit an entire pair atomically so a half-entered name never enters the draft."""
+
+    def __init__(self, pair, parent):
+        super().__init__(parent)
+        self.viewLayout.addWidget(StrongBodyLabel(self.tr("角色与声优配对"), self))
+        form = QFormLayout()
+        self.fields = {}
+        for key, label in (
+            ("role_ja", "角色原名"), ("va_ja", "声优原名"),
+            ("role_reading", "角色读音"), ("va_reading", "声优读音"),
+            ("role_zh", "角色中文名"), ("va_zh", "声优中文名"),
+            ("role_aliases", "角色别名"), ("va_aliases", "声优别名"),
+        ):
+            edit = LineEdit(self)
+            edit.setMinimumWidth(280)
+            value = getattr(pair, key, "")
+            if key.endswith("_aliases"):
+                edit.setPlaceholderText(self.tr("多个别名用 | 分隔"))
+                value = " | ".join(value)
+            elif key.endswith("_reading"):
+                edit.setPlaceholderText(self.tr("日文假名，可留空"))
+            edit.setText(value)
+            edit.textChanged.connect(self._check)
+            self.fields[key] = edit
+            form.addRow(self.tr(label), edit)
+        self.viewLayout.addLayout(form)
+        self.yesButton.setText(self.tr("确定"))
+        self.cancelButton.setText(self.tr("取消"))
+        self._check()
+
+    def _check(self):
+        self.yesButton.setEnabled(all(self.fields[k].text().strip() for k in ("role_ja", "va_ja")))
+
+    def pair(self):
+        values = {k: edit.text().strip() for k, edit in self.fields.items()}
+        for key in ("role_aliases", "va_aliases"):
+            values[key] = values[key].split("|")
+        return CastPair.from_dict(values)
+
+
 class ProjectImportPickerDialog(MessageBoxBase):
     """Pick another saved project to copy its glossary and DNT rules into the current project."""
 
@@ -537,7 +580,7 @@ class ProjectImportPickerDialog(MessageBoxBase):
         if self._projects:
             self.table.selectRow(0)
 
-        self.merge_check = CheckBox(self.tr("合并到当前列表（取消勾选则覆盖当前列表）"), self)
+        self.merge_check = CheckBox(self.tr("合并术语、禁翻项与角色表（取消勾选则覆盖）"), self)
         self.merge_check.setChecked(True)
 
         self.viewLayout.addWidget(self.title_label)
@@ -1279,9 +1322,13 @@ class GlossaryWorkbenchWidget(QWidget):
         return page
 
     def _build_context_page(self) -> QWidget:
-        page = QWidget(self)
+        scroll = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self)
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }")
+        page = QWidget()
+        scroll.setWidget(page)
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 0, 12, 0)
         lay.setSpacing(8)
 
         self.context_guide_label = CaptionLabel(
@@ -1356,10 +1403,94 @@ class GlossaryWorkbenchWidget(QWidget):
         web_row.addWidget(self.web_summary, 1)
         web_row.addWidget(self.adopt_web_btn)
         lay.addLayout(web_row)
+        cast_header = QHBoxLayout()
+        self.cast_label = StrongBodyLabel(self.tr("角色与声优"), page)
+        cast_header.addWidget(self.cast_label)
+        cast_header.addStretch()
+        add = TransparentPushButton(FIF.ADD, self.tr("新增"), page)
+        add.clicked.connect(lambda: self._edit_cast_pair(-1))
+        self.edit_cast_btn = TransparentPushButton(FIF.EDIT, self.tr("编辑"), page)
+        self.edit_cast_btn.clicked.connect(lambda: self._edit_cast_pair(self.cast_table.currentRow()))
+        self.delete_cast_btn = TransparentPushButton(FIF.DELETE, self.tr("删除"), page)
+        self.delete_cast_btn.clicked.connect(self._delete_cast_pair)
+        for button in (add, self.edit_cast_btn, self.delete_cast_btn):
+            button.setFixedHeight(28)
+            cast_header.addWidget(button)
+        lay.addLayout(cast_header)
+        self.cast_table = TableWidget(page)
+        apply_table_polish(self.cast_table, radius=RADIUS_MD)
+        self.cast_table.setColumnCount(4)
+        self.cast_table.setHorizontalHeaderLabels([self.tr(x) for x in ("角色", "声优", "角色读音", "声优读音")])
+        self.cast_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cast_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.cast_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.cast_table.verticalHeader().hide()
+        self.cast_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.cast_table.setMinimumHeight(140)
+        for editor in (self.background_edit, self.style_edit, self.cast_table):
+            editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.cast_table.itemSelectionChanged.connect(self._cast_selection_changed)
+        self.cast_table.cellDoubleClicked.connect(lambda row, _: self._edit_cast_pair(row))
+        self.cast_empty = self._empty_label(self.cast_table)
+        self.cast_empty.setText(self.tr("暂无配对，可手动新增或从联网核查结果和预设导入"))
+        lay.addWidget(self.cast_table, 2)
         lay.addLayout(style_header)
         lay.addWidget(self.style_hint_label)
         lay.addWidget(self.style_edit, 1)
-        return page
+        return scroll
+
+    def _cast_selection_changed(self):
+        selected = bool(self.cast_table.selectedItems())
+        self.edit_cast_btn.setEnabled(selected)
+        self.delete_cast_btn.setEnabled(selected)
+
+    def _render_cast_table(self, selected=-1):
+        pairs = self._ctx.cast_pairs
+        self.cast_label.setText(self.tr(f"角色与声优 ({len(pairs)})"))
+        self.cast_table.setRowCount(0)
+        self.cast_table.setRowCount(len(pairs))
+        for row, pair in enumerate(pairs):
+            for col, value in enumerate((pair.role_ja, pair.va_ja, pair.role_reading, pair.va_reading)):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.cast_table.setItem(row, col, item)
+        self.cast_empty.setVisible(not pairs)
+        if pairs and selected >= 0:
+            self.cast_table.selectRow(min(selected, len(pairs) - 1))
+        self._cast_selection_changed()
+
+    def _edit_cast_pair(self, row):
+        ctx = self._ctx
+        if not ctx or row >= len(ctx.cast_pairs):
+            return
+        before = list(ctx.cast_pairs)
+        origin = self._extraction_scope()
+        dialog = CastPairDialog(before[row] if row >= 0 else None, self.window())
+        if not dialog.exec_() or origin != self._extraction_scope():
+            return
+        ctx = self._ctx
+        if not ctx or ctx.cast_pairs != before:
+            return
+        pair = dialog.pair()
+        if not pair:
+            return
+        if any(i != row and (p.role_ja, p.va_ja) == (pair.role_ja, pair.va_ja) for i, p in enumerate(before)):
+            InfoBar.warning(self.tr("配对已存在"), self.tr("请编辑已有配对。"), parent=self)
+            return
+        if row < 0:
+            row = len(before)
+            ctx.cast_pairs.append(pair)
+        else:
+            ctx.cast_pairs[row] = pair
+        self._render_cast_table(row)
+        self._update_summary_caption()
+
+    def _delete_cast_pair(self):
+        row = self.cast_table.currentRow()
+        if self._ctx and 0 <= row < len(self._ctx.cast_pairs):
+            self._ctx.cast_pairs.pop(row)
+            self._render_cast_table(row)
+            self._update_summary_caption()
 
     # ------------------------------------------------------------------ Workspace Binding & Reload
 
@@ -1456,22 +1587,26 @@ class GlossaryWorkbenchWidget(QWidget):
                 temp.set_glossary_for_language(self._current_language, self._glossary_entries,
                                                claim_legacy_untagged=False)
                 from app.core.subtitle_processor.web_research import ResearchResult
-                for lang, entries in _ctx.glossary_by_language.items():
+                new_pairs = [p for p in _ctx.cast_pairs if p not in self._before_save_snapshot.cast_pairs]
+                for lang, entries in (_ctx.glossary_by_language or {self._current_language: []}).items():
                     evidence = [e for e in entries if e.source_urls and e.status in ("web_verified", "model_suggested")]
-                    if evidence or _ctx.web_background or _ctx.cast_pairs:
+                    if evidence or _ctx.web_background or new_pairs:
                         temp.merge_web_research(lang, ResearchResult(
-                            evidence, _ctx.cast_pairs, _ctx.web_background,
+                            evidence, new_pairs, _ctx.web_background,
                         ))
                     if lang:
                         temp.merge_auto_glossary(lang, [
                             (e.source, e.target, e.effective_note()) for e in entries
                             if e.normalized_status() == "model_suggested" and e.enabled
                         ])
+                if any(pair not in temp.cast_pairs for pair in new_pairs):
+                    return  # Keep the previous snapshot so save detects the conflict.
                 self._ctx = temp
             else:
                 self._ctx = deepcopy(_ctx)
                 self._loaded_revision = _ctx.context_revision
             self.web_summary.setPlainText(self._ctx.web_background)
+            self._render_cast_table()
             self._before_save_snapshot = deepcopy(_ctx)
             self._glossary_entries = deepcopy(self._ctx.glossary_for_language(self._current_language))
             self.refresh_stats_only()
@@ -1583,6 +1718,7 @@ class GlossaryWorkbenchWidget(QWidget):
             self.dnt_enable_check.setChecked(bool(ctx.do_not_translate_enabled))
             self.background_edit.setPlainText(ctx.background or "")
             self.web_summary.setPlainText(ctx.web_background)
+            self._render_cast_table()
             self.web_research_btn.setEnabled(not self._using_global_scope and self._extract_thread is None)
             self.style_edit.setPlainText(ctx.style_notes or "")
 
@@ -1826,7 +1962,7 @@ class GlossaryWorkbenchWidget(QWidget):
         if c_item is not None:
             has_ctx_text = bool(
                 self.background_edit.toPlainText().strip() or self.style_edit.toPlainText().strip()
-                or self.web_summary.toPlainText().strip()
+                or self.web_summary.toPlainText().strip() or (self._ctx and self._ctx.cast_pairs)
             )
             if has_ctx_text:
                 c_text = self.tr("背景与风格*") if self._compact else self.tr("背景与风格 · 已设")
@@ -3155,17 +3291,21 @@ class GlossaryWorkbenchWidget(QWidget):
 
     def _on_web_result(self, result):
         from app.components.web_research_dialog import ResultDialog
+        from app.core.subtitle_processor.web_research import trust_candidates
+        from app.core.subtitle_processor.web_search_providers import SearchSettings
         worker, origin = self.sender(), self._extract_origin
         if (not self._ctx or worker is not self._extract_thread or origin != self._extraction_scope()
                 or worker.cancel_token.event.is_set() or worker.texts != self._research_texts()):
             return
-        if not result:
+        if not result and not trust_candidates(result, SearchSettings.configured()):
             InfoBar.info("没有可核实的结果", "请检查搜索配置或补充官网链接和关键词。", parent=self)
             return
         save = not self.has_unsaved_changes()
         dlg = ResultDialog(result, self.window(), save=save)
         if not dlg.exec_() or origin != self._extraction_scope() or worker.texts != self._research_texts():
             return
+        if not result:
+            return  # The dialog only offered to save trusted domains.
         save = save and not self.has_unsaved_changes()
         self._sync_widgets_into_ctx()
         if self._ctx.merge_web_research(self._current_language, dlg.selected()):
@@ -3306,12 +3446,14 @@ class GlossaryWorkbenchWidget(QWidget):
         )
         self._ctx.do_not_translate = deepcopy(self._dnt_entries)
         g_cnt, d_cnt = self._ctx.import_rules_payload(payload, self._current_language, merge=merge)
+        self._render_cast_table()
+        pair_count = len(self._ctx.cast_pairs)
         self._glossary_entries = deepcopy(self._ctx.glossary_for_language(self._current_language))
         self._dnt_entries = deepcopy(self._ctx.do_not_translate)
         self.refresh_stats_only()
         InfoBar.success(
             self.tr("导入成功"),
-            self.tr(f"已导入术语 {g_cnt} 条、禁翻项 {d_cnt} 条（请点击右上角「保存设置」写入当前配置）。"),
+            self.tr(f"已导入术语 {g_cnt} 条、禁翻项 {d_cnt} 条，当前角色表共 {pair_count} 组。点击「保存设置」生效。"),
             duration=4000,
             parent=self,
         )
@@ -3380,6 +3522,7 @@ class GlossaryWorkbenchWidget(QWidget):
                 self._ctx.save(
                     self._ctx_path,
                     expected_revision=self._loaded_revision,
+                    expected_cast_pairs=old_snapshot.cast_pairs if old_snapshot else None,
                     merge_background_for_language=self._current_language,
                     write_kind="manual",
                 )

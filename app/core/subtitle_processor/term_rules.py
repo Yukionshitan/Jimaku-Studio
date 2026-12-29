@@ -653,7 +653,7 @@ def match_glossary_for_texts(
         return []
 
     matched: List[MatchedGlossaryRule] = []
-    seen: Set[Tuple[str, str, str]] = set()
+    seen: Set[Tuple[str, str, str, str]] = set()
     for item in entries:
         unpacked = _unpack_glossary_entry(item)
         if unpacked is None:
@@ -663,7 +663,7 @@ def match_glossary_for_texts(
             continue
         if not include_suggested and status not in ("user_verified", "web_verified"):
             continue
-        key = (src, tgt, mode)
+        key = (src, tgt, mode, status)
         if key in seen:
             continue
         samples: List[str] = []
@@ -700,7 +700,15 @@ def match_glossary_for_texts(
             )
 
     matched.sort(key=lambda r: ({"user_verified": 0, "web_verified": 1}.get(r.status, 2), -len(r.source), r.source))
-    return matched
+    # A partially covered suggestion still matters in other batches. Omit it
+    # here only if every spelling actually seen already has the same target.
+    covered = {(r.target, sample) for r in matched
+               if r.match_mode == "literal" and r.status in ("user_verified", "web_verified")
+               for sample in r.matched_samples}
+    return [r for r in matched if not (
+        r.status == "model_suggested" and r.match_mode == "literal"
+        and all((r.target, sample) in covered for sample in r.matched_samples)
+    )]
 
 
 def format_batch_glossary_prompt(matched_rules: Sequence[MatchedGlossaryRule]) -> str:

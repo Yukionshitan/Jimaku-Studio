@@ -1,12 +1,13 @@
 """Bounded, opt-in research before translation. Never invoked by batch translators."""
 from __future__ import annotations
 
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from collections import Counter
+from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 import os
 from pathlib import Path
 import re
@@ -21,21 +22,39 @@ from app.core.utils.json_repair import loads as repair_json
 from app.core.utils.logger import setup_logger
 from app.core.utils.openai_compat import OpenAI
 from .auto_glossary import extract_recurring_terms
-from .cast_validator import CastPair, parse_cast_pairs_from_text, phonetic_similarity
+from .cast_validator import CastPair, parse_cast_pairs_from_text
 from .rate_limit import LLMRequestRunner, RateLimitRegistry, normalize_llm_credentials
 from .term_rules import strip_dnt_spans
 from .translation_context import GlossaryEntry
+from .translation_alignment import japanese_text_reading
 from .web_search_providers import Page, SearchSettings, fetch_page, http_url, search_links
 
 logger = setup_logger("web_research")
-WEB_RESEARCH_VERSION = "web-research-v1"
+WEB_RESEARCH_VERSION = "web-research-v3"
+PREFETCH_SECONDS = 18
+FETCH_SECONDS = 30
+ANALYSIS_TIMEOUT = 22
 TTL = 86400
 _OFFICIAL = {"idolmaster-official.jp": "official_program",
              "e-gassan.co.jp": "official_product", "e-gassan.com": "official_product"}
 _ORG = re.compile(r"[一-龯々ァ-ヶー]{2,10}(?:酒造|製菓|製薬|醸造|蒸溜所|放送|テレビ|大学|製作所|工業|出版社|株式会社)")
 _WORD = re.compile(r"[一-龯々]{2,10}|[ァ-ヶー]{3,16}|[A-Za-z][A-Za-z0-9]{3,}")
 _READING = re.compile(r"[ぁ-ゖァ-ヶー]{2,40}")
+_ANNOTATION = re.compile(r"[（(]\s*([ぁ-ゖァ-ヶー]{2,24})\s*[）)]")
 _AMBIGUOUS = re.compile(r"主要|[\d０-９]+(?:さん|ちゃん|君)?|[ぁ-ゖ]{1,2}|[一-龯]")
+_MEDIA_ID = re.compile(r"(?<![a-zA-Z0-9])([a-zA-Z]{2,8})-?(\d{2,6})(?![a-zA-Z0-9])")
+_SITE_PREFIX = re.compile(
+    r"(?:^(?:(?:\[[^]]*\]|【[^】]*】)\s*)*)?(?:[\w-]+\.)+(?!idolm\s*@ster)[a-z]{2,24}\s*@\s*", re.I
+)
+_REPOST_TAG = re.compile(r"[\[【(][^\]】)]*(?:幕后|字幕组|搬运|花絮|中字|中文字幕|汉化)[^\]】)]*[\]】)]")
+_MEDIA_SUFFIX = re.compile(
+    r"(?:\.raw)?\.(?:mp4|mkv|avi|mov|webm|flv|ts|m2ts|wmv|mpg|mpeg|m4v|mp3|m4a|wav|flac|aac|ogg|srt|ass|ssa|vtt)$",
+    re.I,
+)
+_ENCODE_TAG = re.compile(
+    r"(?<![a-z0-9])(?:\d{3,4}x\d{3,4}|(?:360|480|540|720|1080|1440|2160|4320)[pi]|"
+    r"[48]k|ltx|[xh]\.?26[45]|hevc|web[- .]?dl|bluray)(?![a-z0-9])", re.I
+)
 _PENDING = {}
 _LOCK = threading.Lock()
 
@@ -46,6 +65,8 @@ class ResearchResult:
     cast_pairs: list[CastPair] = field(default_factory=list)
     background: str = ""
     sources: list[str] = field(default_factory=list)
+    # For explicit searches only. Never pass these pages into trusted model context.
+    excluded_sources: list[str] = field(default_factory=list)
 
     def __bool__(self):
         return bool(self.entries or self.cast_pairs or self.background)
@@ -72,21 +93,62 @@ def _kind(url, domains=()):
     return "web_other"
 
 
+def trust_candidates(result, settings):
+    """Offer only the actual final hosts, never a parent domain or model-provided URL."""
+    candidates = {}
+    for url in [*result.sources, *result.excluded_sources]:
+        if not http_url(url) or _kind(url, settings.domains).startswith("official_"):
+            continue
+        host = urlsplit(url).hostname.rstrip(".")
+        if re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", host):
+            candidates.setdefault(host, url)
+    return candidates
+
+
 def _anchors(pages):
     counts = Counter(m.removesuffix("株式会社") for p in pages for m in _ORG.findall(p.text)
                      if len(m.removesuffix("株式会社")) >= 3 and not m.startswith("伝統的"))
     return [name for name, _ in counts.most_common(5)]
 
 
+def clean_media_title(media):
+    """Keep searchable titles and catalogue numbers, including extensionless domain@ID names."""
+    name = unicodedata.normalize("NFKC", Path(media or "").name).strip()
+    name = _MEDIA_SUFFIX.sub("", name)
+    name = _SITE_PREFIX.sub("", name)
+    name = _REPOST_TAG.sub(" ", name)
+    name = _ENCODE_TAG.sub(" ", name)
+    name = re.sub(r"\[\s*\]|【\s*】|\(\s*\)", " ", name)
+    name = _SITE_PREFIX.sub("", name.strip(" ._-"))
+    # Strip repost labels without deleting Japanese titles written solely in kanji.
+    name = re.sub(r"[_:| -]+(?=[^ぁ-ゖァ-ヶ]*$)[一-龯]*(?:搬运|转载|字幕组|中字|中文|综合|花絮|汉化)[一-龯]*$", "", name.strip())
+    name = re.sub(r"[:|](?=[^:|]*[厂综译话录动专辑预访谈])[^:|]+$", "", name)
+    name = re.sub(r"(?i)([a-z]{2,8}-\d{2,6})-[uc](?=$|[\s_.-])", r"\1", name)
+    return re.sub(r"\s+", " ", name).strip(" ._-~!")[:120]
+
+
 def _title_match(title, page):
-    text = _plain(page.title + " " + page.text)
-    parts = re.split(r"[\[\]「」【】_.：:｜|/]", title)
-    # Filename prefixes like MOIW2025 can be absent from the actual broadcast title.
-    parts += [re.sub(r"^[a-zA-Z]+\d{2,8}\s+", "", p) for p in parts]
-    return any(len(_plain(p)) >= 4 and _plain(p) in text for p in parts) or any(
-        len(w) >= 5 and any(c.isdigit() for c in w) and w.lower() in text
-        for w in re.findall(r"[a-zA-Z]+\d+", title)
-    )
+    title = clean_media_title(title)
+    raw = unicodedata.normalize("NFKC", page.title + "\n" + page.text)
+    catalogue = False
+    for match in _MEDIA_ID.finditer(title):
+        prefix, number = match.groups()
+        if prefix.lower() in ("ep", "episode"):
+            continue
+        if re.search(rf"(?<![a-z0-9]){prefix}[-\s]?{number}(?![a-z0-9])", raw, re.I):
+            return True
+        catalogue |= "-" in match.group()
+    if catalogue:
+        return False  # A generic subtitle must not override a missing catalogue number.
+    # Keep the useful title after an identifier or branding, never match "STER" alone.
+    title = re.sub(r"\bTHE[ ._]+IDOLM@STER\b", " ", title, flags=re.I)
+    title = _MEDIA_ID.sub(" ", title)
+    text = _plain(raw)
+    for part in re.split(r"[\[\]「」【】_.:|/~@!]+", title):
+        key = _plain(part)
+        if len(key) >= 4 and not key.isdecimal() and key in text:
+            return True
+    return False
 
 
 def _relevant(title, pages, settings, manual):
@@ -98,17 +160,34 @@ def _relevant(title, pages, settings, manual):
 
 
 def _pages(urls, deadline, stop, *, maximum=3):
-    pages = []
-    for url in urls:
-        if len(pages) >= maximum or time.monotonic() >= deadline or stop.is_set():
-            break
-        try:
-            page = fetch_page(url, deadline=deadline)
-            if page.text and page.url not in {p.url for p in pages}:
-                pages.append(page)
-        except Exception as exc:
-            logger.debug("跳过不可读取的网页 (%s)", type(exc).__name__)
-    return pages
+    # Keep provider order even when the fastest page is a lower-ranked result.
+    candidates = iter(enumerate(dict.fromkeys(urls)))
+    pages, pending = {}, {}
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="research-page")
+    try:
+        while not stop.is_set() and time.monotonic() < deadline:
+            while len(pending) < min(3, maximum - len(pages)) and not stop.is_set():
+                candidate = next(candidates, None)
+                if candidate is None:
+                    break
+                i, url = candidate
+                pending[pool.submit(fetch_page, url, deadline=deadline)] = i
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=max(0, min(.1, deadline - time.monotonic())),
+                           return_when=FIRST_COMPLETED)
+            for future in done:
+                i = pending.pop(future)
+                try:
+                    page = future.result()
+                    if page.text and (page.url not in pages or i < pages[page.url][0]):
+                        pages[page.url] = (i, page)
+                except Exception as exc:
+                    logger.debug("跳过不可读取的网页 (%s)", type(exc).__name__)
+    finally:
+        # A DNS lookup or a socket read can outlast the remaining page budget.
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [] if stop.is_set() else [p for _, p in sorted(pages.values())]
 
 
 def _links(query, settings, deadline):
@@ -121,7 +200,7 @@ def _links(query, settings, deadline):
 
 
 def _first(title, settings, stop, deadline):
-    if stop.is_set() or not settings.searchable:
+    if not title or stop.is_set() or time.monotonic() >= deadline or not settings.searchable:
         return []
     return _pages(_links(title + " 公式", settings, deadline), deadline, stop)
 
@@ -148,7 +227,7 @@ def prefetch(media, stop, settings=None):
 
     def run():
         try:
-            pages = _first(Path(media).stem, settings, stop, now + 18)
+            pages = _first(clean_media_title(media), settings, stop, now + PREFETCH_SECONDS)
             future.set_result([] if stop.is_set() else pages)
         except Exception:
             future.set_result([])
@@ -162,31 +241,97 @@ def _take_first(media, title, settings, stop, deadline):
     if pending and not pending[2].is_set() and time.monotonic() - pending[0] < 3600:
         while not stop.is_set() and time.monotonic() < deadline:
             try:
-                return pending[1].result(timeout=.15)
+                pages = pending[1].result(timeout=.15)
+                if pages:
+                    return pages
+                break
             except FutureTimeout:
                 continue
-        return []
     return _first(title, settings, stop, deadline)
 
 
+def _example_reading(text):
+    kana = japanese_text_reading(text)
+    return "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in kana if c not in "っッー")
+
+
 def _examples(texts, pages, terms, keyword):
-    # Bound phonetic work to distinct ASR candidates and salient written names.
-    names = list(dict.fromkeys(w for p in pages for w in _WORD.findall(p.text) if len(w) >= 2))[:90]
+    # Index readings once. A cross-product of every ASR token and every page
+    # word would repeatedly invoke the dictionary for the same names.
+    corpus = "\n".join(f"{p.title}\n{p.text}" for p in pages)
+    names = set(_WORD.findall(corpus))
+    readings = {_example_reading(w) for w in names}
+    annotated = {_example_reading(w) for w in _ANNOTATION.findall(corpus)}
+    annotated = {r for r in annotated if len(r) >= 3}
+    readings.update(annotated)
+    index = defaultdict(set)
+    for reading in readings:
+        if len(reading) >= 3:
+            for j in range(len(reading) - 1):
+                index[reading[j:j + 2]].add(reading)
     recurring = {f for term in terms for f in term.forms}
-    tokens = list(dict.fromkeys([*sorted(recurring), *[w for line in texts for w in _WORD.findall(line)]]))
-    similar = {w for w in tokens if any(len(w) > 1 and (w[:2] in n or n[:2] in w) for n in names)}
-    for w in tokens[:48]:
-        if w not in similar and any(phonetic_similarity(w, n) >= .76 for n in names[:32]):
-            similar.add(w)
+    tokens = recurring | {w for line in texts for w in _WORD.findall(line)}
+    prefixes = {n[:2] for n in names}
+    weights = {}
+    for word in tokens:
+        key = _example_reading(word)
+        if not key:
+            continue
+        if key in annotated:
+            weights[word] = 12
+        elif key in readings or word[:2] in prefixes:
+            weights[word] = 5
+        elif len(key) >= 3:
+            candidates = {n for j in range(len(key) - 1) for n in index.get(key[j:j + 2], ())
+                          if abs(len(n) - len(key)) <= 2}
+            if any(SequenceMatcher(None, key, n).ratio() >= .76 for n in candidates):
+                weights[word] = 8
+    edges = set(range(min(20, len(texts)))) | set(range(max(0, len(texts) - 20), len(texts)))
     scored = []
+    seen, occurrences = set(), Counter()
     for i, text in enumerate(texts):
-        score = 12 * bool(keyword and keyword in text) + 8 * ("役" in text)
-        score += 4 * any(w in text for w in recurring) + 4 * any(w in similar for w in _WORD.findall(text))
-        score += 9 * bool(re.search(r"って書|と申します|自己紹介|代表取締役|株式会社|と読み|というお酒|の香り|[0-9]さん", text))
-        score += 4 * bool(re.search(r"[ァ-ヶ]{2,6}(?:ちゃん|さん)|[\u4e00-\u9faf]市", text))
+        if i in edges or text in seen:
+            continue
+        seen.add(text)
+        score = 12 * bool(keyword and keyword in text) + 8 * bool(re.search(r"役(?!割)", text))
+        repeated = {w for w in recurring if w in text}
+        words = set(_WORD.findall(text)) | repeated
+        # Prefer distinct spellings over dozens of repetitions of one name.
+        score += max((weights.get(w, 0) / (1 + occurrences[w]) for w in words), default=0)
+        score += min(8, sum(4 / (1 + occurrences[w]) for w in sorted(repeated)))
+        occurrences.update(words)
+        if annotated:
+            line_reading = _example_reading(text[:130])
+            if any(r in line_reading for r in annotated) and not any(weights.get(w) == 12 for w in words):
+                score += 12
+        score += 9 * bool(re.search(r"って書|と申します|自己紹介|代表取締役|株式会社|と読み|というお酒|の香り|[0-9]さん"
+                                    r"|(?:です|でございます)よろしく", text))
+        score += 8 * bool(re.search(r"[一-龯々ぁ-ゖァ-ヶー]{2,6}(?:ちゃん(?!と)|(?<!たく)(?<!皆)(?<!みな)(?<!メーカー)さん)"
+                                    r"|[一-龯]市", text))
+        score += 10 * bool(re.search(r"[ァ-ヶー]{3,}の[ァ-ヶー]{3,}", text))
         scored.append((-score, i))
-    indices = sorted({i for _, i in sorted(scored)[:72]} | set(range(min(10, len(texts)))))
+    indices = sorted({i for _, i in sorted(scored)[:72]} | edges)
     return [texts[i][:130] for i in indices]
+
+
+def _followup_queries(title, anchors, corpus, terms, texts):
+    prefix = " ".join(anchors[:2]) or title[:56]
+    queries, unusual = [], []
+    for i, line in enumerate(texts):
+        if anchors and "と申します" in line:
+            # The position and name often straddle adjacent cues. A job title
+            # survives a misheard name and is grounded by the organization.
+            intro = " ".join(texts[max(0, i - 1):i + 1]).split("と申します")[-2]
+            positions = re.findall(r"(代表(?:取締役)?|社長|会長|杜氏)(?=を|の|です|で|、|\s|$)", intro)
+            if positions:
+                queries.append(f"{anchors[0]} {positions[-1]}")
+        unusual.extend(re.findall(r"([一-龯々]{2,6})(?:と申します|というお酒|という商品|という銘柄)", line))
+    unknown = [t.forms[0] for t in terms if t.forms and _plain(t.forms[0]) not in corpus]
+    names = [t.forms[0] for t in terms if t.category == "person_name" and t.forms and t.forms[0] in unknown]
+    katakana = [w for w in unknown if re.fullmatch("[ァ-ヶー]{3,}", w)]
+    words = list(dict.fromkeys([*unusual, *names[:2], *katakana[:3], *unknown]))
+    queries.extend(" ".join([prefix, *words[i:i + 2]]) for i in range(0, min(6, len(words)), 2))
+    return list(dict.fromkeys(queries))[:3]
 
 
 def _pair_on_page(pair, page):
@@ -194,7 +339,7 @@ def _pair_on_page(pair, page):
     if not all((_READING.fullmatch(pair.role_reading), _READING.fullmatch(pair.va_reading), role, va)):
         return False
     for line in page.text.splitlines():
-        text = _plain(line)
+        text = _plain(_ANNOTATION.sub("", line))
         if (re.search(re.escape(va) + "[^役]{0,36}" + re.escape(role) + "役", text)
                 or re.search(re.escape(role) + "(?:役|cv|声)[^役]{0,10}" + re.escape(va), text)):
             return True
@@ -277,7 +422,7 @@ def _analyze(payload, config, stop):
     base, key = normalize_llm_credentials(config.base_url, config.api_key)
     bucket = RateLimitRegistry.get_bucket(base, key, max_concurrency=max(1, int(config.thread_num or 1)))
     runner = LLMRequestRunner(bucket, stop, logger, stage="translate", cancel_message="联网核查已取消")
-    with OpenAI(base_url=base, api_key=key, timeout=22, max_retries=0) as client:
+    with OpenAI(base_url=base, api_key=key, timeout=ANALYSIS_TIMEOUT, max_retries=0) as client:
         response = runner.invoke(
             lambda: client.chat.completions.create(model=config.llm_model, messages=[
                 {"role": "system", "content": _INSTRUCTION},
@@ -321,8 +466,7 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
     if automatic and (not settings.automatic or not settings.searchable):
         return ResearchResult()
     stop = stop or threading.Event()
-    title = Path(media).stem if media else ""
-    title = title[:120]
+    title = clean_media_title(media) if media else ""
     urls = tuple(dict.fromkeys(u for u in urls if http_url(u)))[:5]
     if stop.is_set() or not (urls or (settings.searchable and (title or keyword))):
         return ResearchResult()
@@ -334,11 +478,14 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
         cached = _cache(key)
         if cached:
             return cached
-    deadline = time.monotonic() + 30
+    # This deadline applies only to search and retrieval. Analysis owns its full timeout.
+    deadline = time.monotonic() + FETCH_SECONDS
     if urls:
         pages = _pages(urls, deadline, stop, maximum=5)
+    elif keyword.strip():
+        pages = _first((keyword + " " + title).strip(), settings, stop, deadline)
     else:
-        pages = _take_first(media, (keyword + " " + title).strip(), settings, stop, deadline)
+        pages = _take_first(media, title, settings, stop, deadline)
     if stop.is_set():
         return ResearchResult()
     terms = extract_recurring_terms(texts, blocked_terms=blocked, max_terms=24) if texts else []
@@ -346,18 +493,10 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
         relevant = _relevant(title, pages, settings, ())
         anchors = _anchors([p for p in pages if p.url in relevant])
         corpus = _plain(" ".join(p.text for p in pages if p.url in relevant))
-        unknown = [t.forms[0] for t in terms if t.forms and _plain(t.forms[0]) not in corpus]
-        unusual = [m[1] for line in texts
-                   for m in re.finditer(r"([一-龯々]{2,6})(?:と申します|というお酒|という商品|という銘柄)", line)]
-        names = [t.forms[0] for t in terms if t.category == "person_name" and t.forms and t.forms[0] in unknown]
-        katakana = [w for w in unknown if re.fullmatch("[ァ-ヶー]{3,}", w)]
-        unknown = list(dict.fromkeys([*unusual, *names[:2], *katakana[:3], *unknown]))
-        prefix = " ".join(anchors[:2]) or title[:56]
         visited = {p.url for p in pages}
-        for i in range(0, min(6, len(unknown)), 2):
+        for query in _followup_queries(title, anchors, corpus, terms, texts):
             if stop.is_set() or time.monotonic() >= deadline:
                 break
-            query = " ".join([prefix, *unknown[i:i + 2]])
             links = [u for u in _links(query, settings, deadline) if u not in visited]
             extra = _pages(links[:3], deadline, stop, maximum=1)
             pages += extra
@@ -367,7 +506,10 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
     manual_urls = {p.url for p in pages} if urls else ()
     trusted = {u: _kind(u, settings.domains) for u in _relevant(title, pages, settings, manual_urls)}
     # Keep untrusted pages out of the shared model context when there is a verified source.
+    excluded = []
     if trusted:
+        if not automatic:
+            excluded = [p.url for p in pages if p.url not in trusted]
         pages = [p for p in pages if p.url in trusted]
     payload = dict(title=title, keyword=keyword, language=language, context=background[:600],
                    recurring=[t.forms for t in terms], examples=_examples(texts, pages, terms, keyword),
@@ -379,6 +521,7 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
     if stop.is_set():
         return ResearchResult()
     result = validate_result(data, pages, texts, trusted)
+    result.excluded_sources = excluded
     if automatic and config.use_cache and result:
         _cache(key, result)
     return result

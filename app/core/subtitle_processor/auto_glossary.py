@@ -39,7 +39,7 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("auto_glossary")
 
-AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v9"
+AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v10"
 _CONFIRMED_GLOSSARY_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)(?:（([^）]+)）)?(?:\s*(?:->|→)\s*\S+)?$")
 _PERSON_NOTE_RE = re.compile(r"人名|角色|人物|姓名|称呼")
 _SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考|联网核实|联网摘要")
@@ -103,6 +103,8 @@ _GENERIC_NAME_STEMS = frozenset({
     "お疲れ", "おつかれ", "疲れ", "つかれ", "お帰り", "おかえり", "ご苦労", "ごくろう", "ご馳走", "ごちそう",
     "お待たせ", "おまたせ", "お邪魔", "おじゃま", "お世話", "おせわ",
     "たく", "すごくたく", "こっち向", "おっ", "びん", "プロデューサー", "マネージャー", "カメラマン",
+    "メーカー", "めーか", "スタッフ", "ディレクター", "スポンサー", "オーナー", "マネジャー",
+    "業者", "担当者", "担当", "代表", "代表取締役", "編集者", "声優", "俳優", "監督", "酒蔵",
     "はい", "おい", "ほら", "ちょっと", "やば", "やばい", "だめ", "いく", "いっ",
     "あっ", "うん", "うっ", "ええ", "おお", "ねえ", "なあ",
 })
@@ -448,7 +450,8 @@ def extract_recurring_terms(
             # Skip short katakana tails directly fused after Kanji (e.g. 満タン -> タン).
             if len(token) <= 2 and m.start() > 0 and _KANJI_CHAR_RE.fullmatch(scan_line[m.start() - 1]):
                 continue
-            if len(set(token)) == 1 or token in _GENERIC_KATAKANA or token.rstrip("ー") in _GENERIC_KATAKANA:
+            if (len(set(token)) == 1 or token in _GENERIC_KATAKANA or token.rstrip("ー") in _GENERIC_KATAKANA
+                    or token in _GENERIC_NAME_STEMS):
                 continue
             rkey = _reading_key(token)
             if not rkey or rkey in _GENERIC_NAME_STEMS:

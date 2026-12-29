@@ -875,7 +875,7 @@ class OpenAITranslator(BaseTranslator):
             cast_fp = hashlib.sha256(
                 json.dumps(serialized_pairs, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
-            parts.append(f"cast:v2:{cast_fp}")
+            parts.append(f"cast:v4:{cast_fp}")
         if batch_rules_version:
             parts.append(f"br:{batch_rules_version[:24]}")
         return "|".join(parts)
@@ -1754,7 +1754,7 @@ class OpenAITranslator(BaseTranslator):
             elif cast_res.status == "exact":
                 new_tr = cast_res.updated_translation or row.translation
                 canonical_corr = cast_res.corrected_ja or None
-                if new_tr != row.translation or proposed:
+                if new_tr != row.translation or proposed or canonical_corr:
                     rows[key] = make_translation_row(
                         src,
                         canonical_corr,
@@ -1806,6 +1806,12 @@ class OpenAITranslator(BaseTranslator):
                     after=after,
                     mask_result=mask_res,
                 )
+                # Cast approval belongs to the checked wording, not the row
+                # number. A new L3 rewrite must pass the normal R5 checks.
+                auto_verified_cast_positions = {
+                    pos for pos in auto_verified_cast_positions
+                    if rows[key_at_pos[pos]].corrected_text == l2_checkable[pos].corrected_text
+                }
                 l2_checkable = {
                     i: rows[k]
                     for i, k in key_at_pos.items()

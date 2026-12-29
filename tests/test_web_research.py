@@ -11,10 +11,11 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_app_data  # noqa: F401
-from qt_test_support import application
+from qt_test_support import application, IsolatedQtTestCase
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
 
-from app.components.glossary_workbench import AffectedRowsRetranslateDialog, GlossaryWorkbenchWidget
+from app.components.glossary_workbench import AffectedRowsRetranslateDialog, CastPairDialog, GlossaryWorkbenchWidget
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.components.web_research_dialog import QueryDialog, ResearchThread, ResultDialog, WebSettingsDialog
 from app.core.subtitle_workspace import SubtitleWorkspace
@@ -60,6 +61,89 @@ def response(**payload):
 
 
 class WebRulesTests(unittest.TestCase):
+    def test_cast_preset_merge_replace_and_legacy_round_trip(self):
+        pair = wr.CastPair.from_dict(dict(PAIR, role_aliases=["すみか"], va_aliases=["みやちゃん"], role_zh="紫云清夏"))
+        payload = json.loads(json.dumps(ProjectTranslationContext("p", cast_pairs=[pair]).export_rules_payload()))
+        dst = ProjectTranslationContext("other")
+        self.assertEqual(dst.import_rules_payload(payload), (0, 0))
+        self.assertEqual(dst.effective_cast_pairs(), [pair])
+        dst.import_rules_payload({"cast_pairs": [PAIR, {}, None]})
+        self.assertEqual(dst.cast_pairs, [pair])
+        dst.import_rules_payload({"glossary": []}, merge=False)
+        self.assertEqual(dst.cast_pairs, [pair])
+        dst.import_rules_payload({"cast_pairs": [PAIR]}, merge=False)
+        self.assertEqual(dst.cast_pairs, [wr.CastPair.from_dict(PAIR)])
+        dst.import_rules_payload({"cast_pairs": []}, merge=False)
+        self.assertFalse(dst.cast_pairs)
+
+    def test_cast_import_does_not_split_strings_or_clear_on_invalid_replacement(self):
+        pair = wr.CastPair.from_dict(dict(PAIR, role_aliases="すみか | しうん", va_aliases=3))
+        self.assertEqual(pair.role_aliases, ("すみか", "しうん"))
+        self.assertEqual(pair.va_aliases, ())
+        ctx = ProjectTranslationContext("p", cast_pairs=[pair], glossary=[web()])
+        before = ctx.glossary_version()
+        with self.assertRaises(ValueError):
+            ctx.import_rules_payload({"cast_pairs": [{"role": [], "va": "名前"}]}, merge=False)
+        self.assertEqual(ctx.glossary_version(), before)
+
+    def test_same_target_only_supersedes_fully_covered_forms(self):
+        old = GlossaryEntry.from_dict(dict(source="ガッサン/ガッサンダ", target="月山", status="model_suggested"))
+        entry = web("月山", "月山", ("ガッサン",))
+        rules = [old, entry]
+        self.assertEqual(resolve_glossary_conflicts(rules), 0)
+        self.assertEqual([m.source for m in match_glossary_for_texts(["ガッサン"], rules)], ["月山"])
+        self.assertIn(old.source, [m.source for m in match_glossary_for_texts(["ガッサンダ"], rules)])
+        entry.aliases += ("がっさんだ",)
+        self.assertEqual(resolve_glossary_conflicts(rules), 0)
+        entry.aliases += ("ガッサンダ",)
+        self.assertEqual(resolve_glossary_conflicts(rules), 1)
+        self.assertEqual(old.superseded_by, "月山")
+        self.assertFalse(old.enabled)
+        self.assertEqual(resolve_glossary_conflicts(rules), 0)
+
+    def test_readings_do_not_replace_literal_aliases_or_hide_verified_rules(self):
+        old = GlossaryEntry("春陽", "春阳", aliases=("しゅんよう",), status="model_suggested")
+        rules = [old, web()]
+        self.assertEqual(resolve_glossary_conflicts(rules), 0)
+        self.assertEqual([m.status for m in match_glossary_for_texts(["春陽"], rules)], ["web_verified"])
+        self.assertEqual([m.status for m in match_glossary_for_texts(["しゅんよう"], rules)], ["model_suggested"])
+
+    def test_auto_merge_persists_supersession_without_new_terms(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sub = str(Path(folder) / "show.srt")
+            ctx, path = ProjectTranslationContext.load(sub)
+            ctx.set_glossary_for_language(LANG, [
+                GlossaryEntry("ガッサン", "月山", status="model_suggested"),
+                web("月山", "月山", ("ガッサン",)),
+            ])
+            ctx.save(path)
+            _, count = ProjectTranslationContext.merge_auto_glossary_on_disk(sub, None, LANG, [])
+            self.assertEqual(count, 0)
+            loaded, _ = ProjectTranslationContext.load(sub)
+            old = loaded.glossary_for_language(LANG)[0]
+            self.assertFalse(old.enabled)
+            self.assertEqual(old.superseded_by, "月山")
+            again, _ = ProjectTranslationContext.merge_auto_glossary_on_disk(sub, None, LANG, [])
+            self.assertEqual(again.context_revision, loaded.context_revision)
+
+    def test_stale_cast_draft_cannot_overwrite_unseen_web_pairs(self):
+        from app.core.subtitle_processor.translation_state import StateConflictError
+
+        with tempfile.TemporaryDirectory() as folder:
+            sub = str(Path(folder) / "show.srt")
+            draft, path = ProjectTranslationContext.load(sub)
+            draft.cast_pairs = [wr.CastPair.from_dict(PAIR)]
+            draft.save(path)
+            before = list(draft.cast_pairs)
+            draft.cast_pairs.clear()
+            added = wr.CastPair("双海亜美", "下田麻美")
+            ProjectTranslationContext.merge_auto_glossary_on_disk(
+                sub, None, LANG, [], web_result=wr.ResearchResult(cast_pairs=[added]))
+            with self.assertRaises(StateConflictError):
+                draft.save(path, expected_revision=draft.context_revision, expected_cast_pairs=before)
+            loaded, _ = ProjectTranslationContext.load(sub)
+            self.assertEqual(loaded.cast_pairs, [*before, added])
+
     def test_alias_prompt_cache_and_affected_rows(self):
         term = web(aliases=("春葉", "主要って書く"))
         old = web(aliases=("春霞",))
@@ -155,6 +239,90 @@ class WebRulesTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_title_cleaning_matching_and_search_privacy(self):
+        title = "【偶像大师_幕后花絮】THE IDOLM@STER 765PRO ALLSTARS LIVE ～NEVER END IDOL!!!!!!!!!!!!!～"
+        self.assertTrue(wr._title_match(title, providers.Page("", "765PRO ALLSTARS LIVE NEVER END IDOL", "")))
+        for name, code in [("avfan07.com@DSOD-155", "DSOD-155"),
+                           ("[字幕组]avfan07.com@DSOD-155[1080p][LTX][中文字幕]", "DSOD-155"),
+                           ("489155.com@START-606-U.mp4", "START-606"),
+                           ("sub.host.example@START-606-C_1080p_LTX_中文搬运.mkv", "START-606")]:
+            self.assertEqual(wr.clean_media_title(name), code)
+            self.assertTrue(wr._title_match(name, providers.Page("", "", code.replace("-", ""))))
+            self.assertFalse(wr._title_match(name, providers.Page("", "", code + "1")))
+            with patch.object(wr, "search_links", return_value=[PRODUCT.url]) as search, \
+                    patch.object(wr, "fetch_page", return_value=PRODUCT):
+                analyze = MagicMock(return_value={})
+                wr.prefetch(name, threading.Event(), SETTINGS)
+                wr.research(name, [], config(), LANG, settings=SETTINGS, analyze=analyze, automatic=True)
+                self.assertEqual(search.call_args.args[0], code + " 公式")
+                self.assertEqual(analyze.call_args.args[0]["title"], code)
+        for name in ["ep01_2025", "ep01_1080", "720p-1080p-LTX", "2025"]:
+            self.assertFalse(wr._title_match(name, providers.Page("", "2025年のお知らせ", "1080p")))
+        self.assertEqual(wr.clean_media_title("第1集 avfan07.com@DSOD-155.mp4"), "第1集 DSOD-155")
+        self.assertEqual(wr.clean_media_title("THE.IDOLM@STER.765PRO.mp4"), "THE.IDOLM@STER.765PRO")
+        self.assertFalse(wr._title_match("DSOD-155_特別映像_2025", providers.Page("", "DSOD-156", "特別映像")))
+
+    def test_keyword_does_not_reuse_title_only_prefetch(self):
+        with patch.object(wr, "_take_first") as reuse, patch.object(wr, "_first", return_value=[]) as search:
+            wr.research("DSOD-155", [], config(), LANG, settings=SETTINGS, keyword="出演", analyze=MagicMock())
+            reuse.assert_not_called()
+            self.assertEqual(search.call_args.args[0], "出演 DSOD-155")
+
+    def test_parallel_fetch_order_fallback_and_redirect_dedup(self):
+        barrier = threading.Barrier(3, timeout=2)
+
+        def fetch(url, **_):
+            if url in "abc":
+                barrier.wait()
+            if url == "b":
+                raise TimeoutError
+            return providers.Page("a" if url == "c" else url, url, "text")
+
+        with patch.object(wr, "fetch_page", side_effect=fetch):
+            pages = wr._pages(["a", "b", "a", "c", "d", "e"], time.monotonic() + 3, threading.Event())
+        self.assertEqual([p.title for p in pages], ["a", "d", "e"])
+
+    def test_slow_page_does_not_delay_analysis_or_reduce_timeout(self):
+        release = threading.Event()
+
+        def fetch(url, **_):
+            if url == PROGRAM.url:
+                release.wait(3)
+            return PRODUCT
+
+        try:
+            with patch.object(wr, "FETCH_SECONDS", .2), patch.object(wr, "fetch_page", fetch), \
+                    patch.object(wr, "OpenAI") as client:
+                client.return_value.__enter__.return_value.chat.completions.create.return_value = response(terms=[])
+                start = time.monotonic()
+                result = wr.research(TITLE, [], config(), LANG, urls=[PROGRAM.url, PRODUCT.url], settings=SETTINGS)
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertEqual(result.sources, [PRODUCT.url])
+                self.assertEqual(client.call_args.kwargs["timeout"], 22)
+        finally:
+            release.set()
+
+    def test_examples_use_late_readings_and_preserve_both_ends(self):
+        texts = [f"架空字幕{i}" for i in range(330)]
+        texts[225:230] = ["こちらのしゅんよう", "合算の瓶", "みやちゃん", "ミナトさん", "ガスタンのサンブラー"]
+        page = providers.Page(PRODUCT.url, "", "\n".join([f"Title{i}" for i in range(130)])
+                              + "\n月山（がっさん） 春陽(しゅんよう)")
+        examples = wr._examples(texts, [page], [], "")
+        self.assertEqual(examples[:20], texts[:20])
+        self.assertEqual(examples[-20:], texts[-20:])
+        self.assertTrue(set(texts[225:230]) <= set(examples))
+        self.assertLessEqual(len(examples), 112)
+        self.assertEqual(wr._examples(texts[:30], [page], [], ""), texts[:30])
+
+    def test_followups_prioritize_position_and_filter_generic_names(self):
+        texts = ["こちらのメーカーさんです", "メーカーさん", "メーカーさんのお話", "吉田酒造株式会社代表をしております",
+                 "吉田智恵と申します", "社長の田中と申します", "春葉というお酒"]
+        terms = wr.extract_recurring_terms(texts)
+        self.assertFalse(any("メーカー" in t.forms for t in terms))
+        queries = wr._followup_queries(TITLE, ["吉田酒造"], "", terms, texts)
+        self.assertEqual(queries[:2], ["吉田酒造 代表", "吉田酒造 社長"])
+        self.assertLessEqual(len(queries), 3)
+
     def test_bounded_public_fetch(self):
         for addr in ("127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "fd00::1", "224.0.0.1"):
             with patch.object(socket, "getaddrinfo", return_value=[(0, 0, 0, "", (addr, 443))]):
@@ -190,6 +358,19 @@ class ProviderTests(unittest.TestCase):
             page = providers.fetch_page(PROGRAM.url)
             self.assertEqual(page.title, "节目")
             self.assertEqual(page.text, "角色 声优")
+        ruby = "<ruby>紫雲清夏<rp>(</rp><rt>しうんすみか</rt><rp>)</rp></ruby>役 湊みや"
+        with patch.object(providers, "_request", return_value=(PROGRAM.url, "text/html", ruby.encode())):
+            page = providers.fetch_page(PROGRAM.url)
+            self.assertEqual(page.text, "紫雲清夏（しうんすみか）役 湊みや")
+            self.assertTrue(wr._pair_on_page(wr.CastPair.from_dict(PAIR), page))
+        for ruby in ("<ruby>春<rt>しゅん</rt>陽<rt>よう</rt></ruby>",
+                     "<ruby>春陽<rp>（<rt>しゅんよう<rp>）</ruby>"):
+            raw = (ruby + "です<br>後の情報").encode()
+            with patch.object(providers, "_request", return_value=(PRODUCT.url, "text/html", raw)):
+                page = providers.fetch_page(PRODUCT.url)
+                self.assertEqual(page.text, "春陽（しゅんよう）です\n後の情報")
+                data = dict(terms=[dict(source="春陽", target="春阳", page=0)])
+                self.assertTrue(wr.validate_result(data, [page], ["春陽"], {}))
 
     def test_automatic_two_hop_and_ttl(self):
         searches = []
@@ -229,9 +410,37 @@ class ProviderTests(unittest.TestCase):
         result = validate_self_intro("はいミリオンライブ福田のりこ役の浜崎奈々です", cast_pairs=[pair])
         self.assertEqual(result.status, "auto_corrected")
         self.assertEqual(result.corrected_ja, "はいミリオンライブ福田のり子役の浜崎奈々です")
+        same = validate_self_intro("スタマス福田のり子役の浜崎奈々です", cast_pairs=[pair])
+        self.assertEqual(same.corrected_ja, "スタマス福田のり子役の浜崎奈々です")
         uncertain = validate_self_intro("楽園アイドルマスター新住彼役の湊美亜です!",
                                         cast_pairs=[wr.CastPair.from_dict(PAIR)])
         self.assertEqual(uncertain.status, "needs_review")
+        self.assertEqual(uncertain.intro.role, "新住彼")
+        self.assertGreater(uncertain.role_similarity, .4)
+        greeting = validate_self_intro("新住家役の美奈とみやですよろしくお願いします",
+                                       cast_pairs=[wr.CastPair.from_dict(PAIR)], target_language=LANG)
+        self.assertEqual(greeting.corrected_ja, "紫雲清夏役の湊みやですよろしくお願いします")
+        self.assertIn("请多关照", greeting.updated_translation)
+        self.assertEqual(validate_self_intro("新住家役の美奈とみやです別の話ですか").status, "none")
+
+    def test_same_voice_requires_two_exact_roles_in_order(self):
+        from app.core.subtitle_processor.cast_validator import resolve_cast_pairs, validate_self_intro
+        pairs = resolve_cast_pairs(project_hint="765PRO")
+        both = validate_self_intro("ふたみあみふたみまみ役の下田あさみです。", cast_pairs=pairs, target_language=LANG)
+        self.assertEqual(both.corrected_ja, "双海亜美・双海真美役の下田麻美です。")
+        self.assertIn("双海亚美和双海真美", both.updated_translation)
+        partial = [p for p in pairs if p.role_ja != "双海真美"]
+        for role in ("ふたみあみふたみまみ", "双海真美", "ふたみまみ"):
+            result = validate_self_intro(role + "役の下田あさみです。", cast_pairs=partial)
+            self.assertEqual(result.status, "needs_review")
+            self.assertFalse(result.corrected_ja)
+        exact = validate_self_intro("天海春香役の中村繪里子ですよろしくお願いします",
+                                    cast_pairs=pairs, target_language=LANG,
+                                    current_translation="我是饰演天海春香的中村绘里子。")
+        self.assertEqual(exact.status, "exact")
+        self.assertIn("请多关照", exact.updated_translation)
+        for phrase in ("ふたみえみ役のしもだあさみです。", "ふたみあみふたみまみ役の今井麻美です。"):
+            self.assertEqual(validate_self_intro(phrase, cast_pairs=pairs).status, "needs_review")
 
     def test_manual_urls_use_only_existing_chat_contract(self):
         with patch.object(wr, "search_links") as search, patch.object(wr, "fetch_page", return_value=PROGRAM), \
@@ -286,7 +495,100 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(wr._media_key("D:/Videos/Ep1.mp4"), wr._media_key("d:\\Videos\\Ep1.mp4"))
 
 
+class ResearchUiTests(IsolatedQtTestCase):
+    def test_persist_trust_only_on_confirmation_and_only_for_final_host(self):
+        from app.common.config import cfg
+        cfg.set(cfg.web_official_domains, "trusted.example", save=False)
+        parent = QWidget()
+        self._widgets.append(parent)
+        untrusted = providers.Page("https://shop.other.example/info", "", "商品名")
+        draft = wr.validate_result({"terms": [{"source": "商品名", "target": "商品", "page": 0}]},
+                                   [untrusted], ["商品名"], {})
+        draft.sources.extend([PROGRAM.url, "https://sub.trusted.example/", untrusted.url + "/2"])
+        dlg = ResultDialog(draft, parent)
+        self.assertEqual(dlg.domain_items.count(), 1)
+        choice = dlg.domain_items.item(0)
+        self.assertEqual(choice.checkState(), Qt.Unchecked)
+        choice.setCheckState(Qt.Checked)
+        self.assertEqual(cfg.web_official_domains.value, "trusted.example")
+        self.assertFalse(dlg.selected().entries[0].enabled)
+        dlg.yesButton.click()
+        self.assertEqual(providers.SearchSettings.configured().domains, ("trusted.example", "shop.other.example"))
+        self.assertFalse(draft.entries[0].enabled)
+        self.assertEqual(ResultDialog(draft, parent).domain_items.count(), 0)
+
+    def test_mixed_pages_keep_untrusted_content_out_of_prompt(self):
+        other = providers.Page("https://unlisted.example/info", "不可信标题", "不可信内容")
+        analyze = MagicMock(return_value=dict(cast_pairs=[PAIR]))
+        with patch.object(wr, "fetch_page", side_effect=lambda url, **_: other if url == other.url else PROGRAM):
+            result = wr.research(TITLE, [], config(), LANG, urls=[PROGRAM.url, other.url],
+                                 settings=SETTINGS, analyze=analyze)
+        self.assertEqual(result.sources, [PROGRAM.url])
+        self.assertNotIn("不可信", str(analyze.call_args.args[0]))
+        self.assertEqual(wr.trust_candidates(result, SETTINGS), {"unlisted.example": other.url})
+
+    def test_cast_table_import_edit_delete_save_reload(self):
+        with tempfile.TemporaryDirectory() as folder, patch("app.components.glossary_workbench.InfoBar"):
+            path = Path(folder) / "show.srt"
+            path.write_text("1\n00:00:00,000 --> 00:00:01,000\n自己紹介\n", encoding="utf8")
+            workspace = SubtitleWorkspace(model=SubtitleTableModel(""))
+            workspace.subtitle_path, workspace.target_language = str(path), LANG
+            widget = GlossaryWorkbenchWidget(workspace=workspace)
+            self._widgets.append(widget)
+            widget._apply_imported_payload({"cast_pairs": [dict(PAIR, role_aliases=["すみか"]),
+                                                           {"role": "双海亜美", "cv": "下田麻美"}]})
+            self.assertEqual(widget.cast_table.rowCount(), 2)
+            self.assertEqual(widget.cast_table.item(0, 1).text(), PAIR["va_ja"])
+
+            def edit(dialog):
+                dialog.fields["role_zh"].setText("紫云清夏")
+                return True
+
+            widget.cast_table.selectRow(0)
+            with patch.object(CastPairDialog, "exec_", edit):
+                widget.edit_cast_btn.click()
+            self.assertEqual(widget._ctx.cast_pairs[0].role_zh, "紫云清夏")
+            self.assertEqual(widget._ctx.cast_pairs[0].role_aliases, ("すみか",))
+            self.assertTrue(widget.save_changes(prompt_retranslate=False))
+            widget.reload_context()
+            self.assertEqual(widget.cast_table.rowCount(), 2)
+            widget.cast_table.selectRow(1)
+            widget.delete_cast_btn.click()
+            self.assertTrue(widget.has_unsaved_changes())
+            updated, _ = ProjectTranslationContext.merge_auto_glossary_on_disk(
+                str(path), None, LANG, [("温泉", "温泉", "")])
+            workspace.project_context_updated.emit(updated)
+            self.assertEqual(widget.cast_table.rowCount(), 1)
+            self.assertTrue(widget.save_changes(prompt_retranslate=False))
+            saved, _ = ProjectTranslationContext.load(str(path))
+            self.assertIn("温泉", [e.source for e in saved.glossary_for_language(LANG)])
+            self.assertEqual(len(saved.cast_pairs), 1)
+            self.assertEqual(saved.cast_pairs[0].role_zh, "紫云清夏")
+
+
 class IntegrationTests(unittest.TestCase):
+    def test_l3_rewrite_cannot_inherit_cast_approval(self):
+        from app.core.subtitle_processor.translate import OpenAITranslator
+
+        def send(**kwargs):
+            payload = json.loads(kwargs["messages"][-1]["content"])
+            review = "risks" in payload
+            return response(items=[dict(
+                id=payload["targets"][0]["id"],
+                corrected_text="東京都から来た山田太郎です" if review else None,
+                translation="我是从东京来的山田太郎" if review else "我是饰演紫云清夏的湊みやです",
+            )])
+
+        with patch("app.core.subtitle_processor.translate.OpenAI") as factory:
+            factory.return_value.chat.completions.create.side_effect = send
+            translator = OpenAITranslator(
+                target_language=LANG, source_language="ja", cast_pairs=[wr.CastPair.from_dict(PAIR)],
+                base_url="https://example.com", api_key="fake", use_cache=False, enable_l3_review=True)
+            self.addCleanup(translator.stop)
+            row = translator._translate_chunk({"1": "新住家役の美奈とみやですよろしくお願いします"})["1"]
+            self.assertIn("山田太郎", row.corrected_text)
+            self.assertIn("高风险改写", row.review_note)
+
     def test_pipeline_before_local_extraction_and_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dest = Path(tmp) / "ep.raw.srt", Path(tmp) / "ep.srt"

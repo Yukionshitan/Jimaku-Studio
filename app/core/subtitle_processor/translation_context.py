@@ -284,10 +284,19 @@ def _entry_sources(entry: GlossaryEntry) -> Set[str]:
     return {entry.source, *entry.aliases}
 
 
+def _literal_forms(entry: GlossaryEntry) -> Set[str]:
+    forms = _entry_sources(entry)
+    if entry.status == "model_suggested" and (variants := _generated_aliases(entry.source)):
+        # An old automatic "A/B" label denotes two spellings, not a third one.
+        forms.discard(entry.source)
+        forms.update(variants)
+    return forms
+
+
 def _term_keys(entry: GlossaryEntry) -> Set[str]:
     # Fold written kana and explicit readings. Do not guess readings of arbitrary
     # kanji here: unrelated people can share a dictionary reading.
-    forms = _entry_sources(entry) | {entry.reading}
+    forms = _literal_forms(entry) | {entry.reading}
     forms.update(re.sub(r"(?:ちゃん|さん|くん|君|様)$", "", x) for x in list(forms)
                  if re.fullmatch(r"[ぁ-ゖァ-ヶー]{2,12}(?:ちゃん|さん|くん|君|様)", x))
     return {
@@ -318,7 +327,13 @@ def resolve_glossary_conflicts(entries: Sequence[GlossaryEntry]) -> int:
             keys = _term_keys(entry)
             owner = next((owners[k] for k in sorted(keys) if k in owners and
                           (owners[k].status == "rejected" or owners[k].target != entry.target
-                           or owners[k].source == entry.source)), None)
+                           or (status == "web_verified" and owners[k].source == entry.source))), None)
+            if owner is None and status == "model_suggested":
+                # Readings and honorific stems help detect conflicts, but do not
+                # match literal subtitles. Keep any uncovered spellings active.
+                forms = _literal_forms(entry)
+                owner = next((owners[k] for k in sorted(keys) if k in owners
+                              and forms <= _entry_sources(owners[k])), None)
             if owner is not None:
                 entry.enabled = False
                 entry.superseded_by = owner.source
@@ -742,6 +757,7 @@ class ProjectTranslationContext:
                 if e.normalized_status() != "rejected"
             ],
             "do_not_translate": [e.to_dict() for e in self.do_not_translate],
+            "cast_pairs": [p.to_dict() for p in self.cast_pairs],
             "background": self.background,
             "web_background": self.web_background,
             "style_notes": self.style_notes,
@@ -755,7 +771,7 @@ class ProjectTranslationContext:
         merge: bool = True,
         include_background_style: bool = False,
     ) -> Tuple[int, int]:
-        """Import glossary & DNT rules from a preset or another project context JSON.
+        """Import glossary, DNT and explicit cast rules from a preset or project.
 
         Returns `(glossary_imported_count, dnt_imported_count)`.
         """
@@ -779,6 +795,12 @@ class ProjectTranslationContext:
             if raw_glossary and lang_key and source_lang and source_lang != lang_key:
                 raise ValueError(f"预设语言为{source_lang}，请切换到对应语言再导入")
         raw_dnt = payload.get("do_not_translate") or []
+        raw_cast = payload.get("cast_pairs")
+        if raw_cast is not None and not isinstance(raw_cast, list):
+            raise ValueError("角色表 cast_pairs 必须是列表")
+        imported_pairs = [pair for item in raw_cast or () if (pair := CastPair.from_dict(item))]
+        if not merge and raw_cast and len(imported_pairs) != len(raw_cast):
+            raise ValueError("角色表中有无效配对，未替换现有规则")
 
         imported_glossary: List[GlossaryEntry] = []
         for item in raw_glossary or ():
@@ -827,6 +849,14 @@ class ProjectTranslationContext:
         else:
             self.do_not_translate = list(imported_dnt)
             d_added = len(imported_dnt)
+
+        if raw_cast is not None:
+            # Legacy files without a cast table must not clear an existing one.
+            # Retain local readings, translations and aliases on merge.
+            pairs = {(p.role_ja, p.va_ja): p for p in self.cast_pairs} if merge else {}
+            for pair in imported_pairs:
+                pairs.setdefault((pair.role_ja, pair.va_ja), pair)
+            self.cast_pairs = list(pairs.values())
 
         if include_background_style:
             if payload.get("background"):
@@ -949,6 +979,7 @@ class ProjectTranslationContext:
         path: Path,
         *,
         expected_revision: Optional[int] = None,
+        expected_cast_pairs: Optional[Sequence[CastPair]] = None,
         merge_background_for_language: Optional[str] = None,
         write_kind: str = "manual",
     ) -> None:
@@ -969,7 +1000,9 @@ class ProjectTranslationContext:
                     )
                 # A concurrent web merge may change casts, aliases and background together.
                 # Require reload instead of silently dropping these when saving stale drafts.
-                if (disk_ctx.web_background != self.web_background or disk_ctx.cast_pairs != self.cast_pairs
+                cast_conflict = (disk_ctx.cast_pairs != self.cast_pairs
+                                 and disk_ctx.cast_pairs != expected_cast_pairs)
+                if (disk_ctx.web_background != self.web_background or cast_conflict
                         or any(e.source_urls and e not in self.glossary_for_language(lang)
                                for lang, items in disk_ctx.glossary_by_language.items() for e in items)):
                     raise StateConflictError("联网核查已更新项目上下文，请重新加载后再保存")
@@ -1033,6 +1066,7 @@ class ProjectTranslationContext:
             if not mark_legacy_migrated and (not ctx.glossary_enabled or not ctx.auto_glossary_enabled):
                 return ctx, 0
             before_migrated = list(ctx.migrated_legacy_auto_glossary_langs)
+            previously_enabled = [e for e in ctx.glossary_for_language(target_language) if e.enabled]
             added = ctx.merge_auto_glossary(
                 target_language,
                 entries,
@@ -1041,7 +1075,8 @@ class ProjectTranslationContext:
             if web_result is not None:
                 added += ctx.merge_web_research(target_language, web_result)
             migrated_changed = ctx.migrated_legacy_auto_glossary_langs != before_migrated
-            if added > 0 or migrated_changed:
+            # A legacy duplicate can be superseded without adding a new entry.
+            if added > 0 or migrated_changed or any(not e.enabled for e in previously_enabled):
                 ctx.context_revision = int(ctx.context_revision) + 1
                 ctx.last_write_kind = "auto_glossary"
                 atomic_write_json(path, ctx.to_dict(), keep_backup=True)

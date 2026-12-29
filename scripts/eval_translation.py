@@ -1,8 +1,8 @@
 """Translation core benchmark & A/B evaluation harness.
 
-Works identically across the pre-refactor baseline and v2.2 phases so every stage
-can be quantitatively and blindly evaluated on fixed ASR inputs with configured
-provider credentials (Gemini, DeepSeek, OpenAI-compatible, or local endpoints).
+Use the same input and --no-cache for both runs. Supply --context-json to the
+treatment run and to compare to measure verified target usage on paired cues.
+Both runs use production L3 targeted review unless --no-l3-review is specified.
 """
 
 import argparse
@@ -20,7 +20,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.subtitle_processor.term_rules import match_glossary_for_texts
 from app.core.subtitle_processor.translate import OpenAITranslator
+from app.core.subtitle_processor.translation_context import (
+    ProjectTranslationContext, normalize_glossary_language, resolve_glossary_conflicts,
+)
 
 
 PROVIDER_SETTINGS_KEYS = {
@@ -90,9 +94,11 @@ class _APISpy:
             if finish_reason == "length":
                 self.finish_reason_length_count += 1
             if usage is not None:
-                self.prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
-                self.completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
-                self.total_tokens += int(getattr(usage, "total_tokens", 0) or 0)
+                prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion = int(getattr(usage, "completion_tokens", 0) or 0)
+                self.prompt_tokens += prompt
+                self.completion_tokens += completion
+                self.total_tokens += int(getattr(usage, "total_tokens", 0) or prompt + completion)
         return resp
 
     def summary(self) -> Dict[str, Any]:
@@ -113,6 +119,22 @@ class _APISpy:
 
 def _norm_hash(text: str) -> str:
     return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def load_context(path: Path, language: str) -> ProjectTranslationContext:
+    """Read a project snapshot or exported rules without merging into a live project."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not any(k in data for k in (
+        "glossary", "glossary_by_language", "cast_pairs", "do_not_translate",
+        "background", "web_background", "style_notes",
+    )):
+        raise ValueError(f"Expected project context or term rules in {path}")
+    ctx = ProjectTranslationContext.from_dict(data)
+    lang = normalize_glossary_language(language)
+    if (lang not in ctx.glossary_by_language and any(k and v for k, v in ctx.glossary_by_language.items())):
+        raise ValueError(f"No glossary for {lang} in {path}")
+    resolve_glossary_conflicts(ctx.glossary_for_language(lang))
+    return ctx
 
 
 def run_eval(args) -> Dict[str, Any]:
@@ -142,6 +164,24 @@ def run_eval(args) -> Dict[str, Any]:
     if args.prompt_file and args.prompt_file.is_file():
         custom_prompt = args.prompt_file.read_text(encoding="utf-8").strip()
 
+    context_path = getattr(args, "context_json", None)
+    ctx = load_context(context_path, args.target_language) if context_path else None
+    context_options = {}
+    hint = args.input.name
+    if ctx:
+        lang = args.target_language
+        base = ctx.compile_base_prompt_text()
+        custom_prompt = "\n\n".join(dict.fromkeys(x for x in (base, custom_prompt) if x))
+        hint += "\n" + ctx.project_label
+        context_options = dict(
+            source_language=ctx.source_language,
+            glossary_version=ctx.global_context_version(lang),
+            verified_glossary=ctx.verified_glossary(lang),
+            glossary_entries=ctx.active_glossary_entries(lang),
+            do_not_translate_rules=ctx.active_do_not_translate(),
+            cast_pairs=ctx.effective_cast_pairs(lang),
+        )
+    l3_enabled = not getattr(args, "no_l3_review", False)
     translator = OpenAITranslator(
         thread_num=args.threads,
         batch_num=args.batch_size,
@@ -154,6 +194,9 @@ def run_eval(args) -> Dict[str, Any]:
         use_cache=not args.no_cache,
         base_url=cfg_info["base_url"],
         api_key=cfg_info["api_key"],
+        project_hint=hint,
+        enable_l3_review=l3_enabled,
+        **context_options,
     )
     spy = _APISpy(translator.client.chat.completions.create)
     translator.client.chat.completions.create = spy
@@ -232,6 +275,9 @@ def run_eval(args) -> Dict[str, Any]:
         "threads": args.threads,
         "temperature": args.temperature,
         "target_language": args.target_language,
+        "context_json": str(context_path) if ctx else None,
+        "context_version": ctx.glossary_version(args.target_language) if ctx else None,
+        "l3_review_enabled": l3_enabled,
         "use_cache": not args.no_cache,
         "reflect": bool(args.reflect),
         "elapsed_seconds": elapsed,
@@ -302,6 +348,9 @@ def compare_reports(args) -> None:
     add_row("Unapproved original overwrites", ia["unapproved_original_overwrites"], ib["unapproved_original_overwrites"])
     add_row("Proposed corrections", ia["proposed_corrections"], ib["proposed_corrections"])
     add_row("Review notes", ia["review_notes"], ib["review_notes"])
+    add_row("L3 review enabled", str(a.get("l3_review_enabled", False)), str(b.get("l3_review_enabled", False)))
+    add_row("L3 review requests", (a.get("core_metrics") or {}).get("l3_review_requests", "-"),
+            (b.get("core_metrics") or {}).get("l3_review_requests", "-"))
     add_row("API calls", sa["api_calls"], sb["api_calls"])
     add_row("Error calls", sa["error_calls"], sb["error_calls"])
     add_row("HTTP 429 count", sa["http_429_count"], sb["http_429_count"])
@@ -328,9 +377,20 @@ def compare_reports(args) -> None:
     cue_fields = ("original_text", "start_time", "end_time")
     comparable = 0
     source_mismatches = 0
+    reference_path = getattr(args, "context_json", None)
+    if reference_path:
+        lang = a["target_language"]
+        if lang != b["target_language"]:
+            raise ValueError("Glossary comparison requires the same target language")
+        reference = load_context(reference_path, lang)
+        verified = reference.active_glossary_entries(lang, include_suggested=False)
+        dnt = reference.active_do_not_translate()
+        hits_a = hits_b = opportunities = 0
     for idx in sorted(rows_a.keys() & rows_b.keys()):
         ra, rb = rows_a[idx], rows_b[idx]
-        if not ra.get("original_text") or any(ra.get(field) != rb.get(field) for field in cue_fields):
+        if not ra.get("original_text") or any(
+            ra.get(field) is None or ra[field] != rb.get(field) for field in cue_fields
+        ):
             source_mismatches += 1
             continue
         ta = (ra.get("translated_text") or "").strip()
@@ -338,6 +398,12 @@ def compare_reports(args) -> None:
         if ta in ("", "ERROR") or tb in ("", "ERROR"):
             continue
         comparable += 1
+        if reference_path:
+            rules = match_glossary_for_texts([ra["original_text"]], verified, dnt_rules=dnt)
+            targets = {r.target for r in rules if r.target}
+            opportunities += len(targets)
+            hits_a += sum(t in ta for t in targets)
+            hits_b += sum(t in tb for t in targets)
         ca = ra.get("corrected_text")
         cb = rb.get("corrected_text")
         if ta == tb and ca == cb and not args.include_identical:
@@ -357,6 +423,13 @@ def compare_reports(args) -> None:
         src = (ra.get("original_text") or rb.get("original_text") or "").replace("|", "\\|")
         blind_lines.append(f"| {idx} | {src} | {_fmt(*opt1)} | {_fmt(*opt2)} |  |  |")
 
+    if reference_path:
+        add_row("Verified term hits", hits_a, hits_b)
+        if opportunities:
+            add_row("Verified term hit rate (%)", round(100 * hits_a / opportunities, 2),
+                    round(100 * hits_b / opportunities, 2))
+        lines.extend(["", f"Reference glossary: {opportunities} distinct expected targets across paired cues. "
+                      "Counts measure literal target presence per cue, excluding do-not-translate spans."])
     coverage = f"Comparable pairs: {comparable}. Source mismatches: {source_mismatches}."
     if not comparable:
         coverage += " No paired translations are available for semantic evaluation."
@@ -387,6 +460,8 @@ def main():
     run_p.add_argument("--timeout", type=int, default=90)
     run_p.add_argument("--target-language", default="简体中文")
     run_p.add_argument("--prompt-file", type=Path, default=None)
+    run_p.add_argument("--context-json", type=Path, help="Project context or exported rules, combined with --prompt-file")
+    run_p.add_argument("--no-l3-review", action="store_true", help="Disable production L3 targeted review for this run")
     run_p.add_argument("--reflect", action="store_true")
     run_p.add_argument("--no-cache", action="store_true")
     run_p.add_argument("--tag", required=True)
@@ -398,6 +473,7 @@ def main():
     cmp_p.add_argument("--out", required=True)
     cmp_p.add_argument("--seed", type=int, default=42)
     cmp_p.add_argument("--include-identical", action="store_true")
+    cmp_p.add_argument("--context-json", type=Path, help="Score both reports against the same verified glossary")
 
     args = parser.parse_args()
     if args.cmd == "run":

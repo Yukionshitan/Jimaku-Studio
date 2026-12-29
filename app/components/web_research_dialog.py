@@ -209,7 +209,7 @@ class ResearchThread(CancellableThread):
         from app.core.subtitle_processor.web_research import research
         from app.core.task_factory import TaskFactory
         try:
-            config = TaskFactory.create_subtitle_task(file_path="subtitle.srt").subtitle_config
+            config = TaskFactory.create_subtitle_config()
             result = research(self.media, self.texts, config, self.language,
                               stop=self.cancel_token.event, **self.options)
             if not self.cancel_token.event.is_set():

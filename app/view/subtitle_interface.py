@@ -1529,6 +1529,8 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             self.workspace.work_output_path = output_path
             if review_target:
                 self.workspace.publish_output_path = review_target
+            elif getattr(self.task, "deferred_output", None):
+                self.workspace.publish_output_path = self.task.deferred_output
             elif not getattr(self.task, "stage_for_review", False) and Path(output_path).suffix.lower() == ".srt":
                 self.workspace.publish_output_path = output_path
             else:
@@ -1542,6 +1544,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         if output_path:
             staged = getattr(self.task, "stage_for_review", False)
             self.workspace.output_status = "draft" if staged or skipped else "published"
+            self.workspace.auto_review_pending = bool(getattr(self.task, "auto_review_after_translation", False))
         self._dirty = False
         self.project_service.clear_review_drafts()
         self._clear_failure_state(clear_skips=True)
@@ -1572,7 +1575,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         )
         if review_target:
             notes.insert(0, f"{len(self.task.hallucination_rows)} 行疑似幻觉待确认，已暂存草稿")
-        if should_pause_for_review or review_target:
+        if should_pause_for_review or review_target or getattr(self.task, "auto_review_after_translation", False):
             self._pending_synthesis = (video_path or "", output_path)
             if self._delegate_review_to_parent:
                 self._clear_confirm_state()

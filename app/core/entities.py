@@ -669,6 +669,8 @@ class SubtitleTask:
     # Automatic publication was diverted to a working copy for a human decision.
     hallucination_review_target: Optional[str] = None
     hallucination_rows: List[str] = field(default_factory=list)
+    auto_review_after_translation: bool = False
+    deferred_output: Optional[str] = None
 
 
 @dataclass

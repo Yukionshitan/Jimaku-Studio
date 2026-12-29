@@ -297,6 +297,9 @@ class Config(QConfig):
     review_before_synthesis = ConfigItem(
         "Subtitle", "ReviewBeforeSynthesis", True, BoolValidator()
     )
+    auto_review_after_translation = ConfigItem(
+        "Subtitle", "AutoReviewAfterTranslation", False, BoolValidator()
+    )
     asr_review_mode = OptionsConfigItem(
         "Subtitle",
         "ASRReviewMode",

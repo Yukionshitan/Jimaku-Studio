@@ -877,7 +877,8 @@ class SubtitlePipelineRunner:
                 if raw_source != output_path and raw_source.is_file():
                     project_state.record_reviewed_subtitle(
                         raw_source, output_path, [seg.segment_id for seg in asr_data.segments], draft=draft,
-                        deferred_output=review_target,
+                        deferred_output=review_target or getattr(task, "deferred_output", None),
+                        auto_review_pending=getattr(task, "auto_review_after_translation", False),
                     )
                 try:
                     evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)

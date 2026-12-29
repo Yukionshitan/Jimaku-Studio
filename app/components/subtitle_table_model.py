@@ -189,7 +189,8 @@ class SubtitleTableModel(QAbstractTableModel):
         self._data = {}
         self._row_errors: dict[str, dict] = {}
         self.row_error_revision = ""
-        self._mono_font = mono_font(12)
+        # Batch review uses the model without a view or access to the font database.
+        self._mono_font = None
         self._workspace: SubtitleWorkspace | None = None
         if isinstance(data, str):
             self.load_data(data)
@@ -493,6 +494,8 @@ class SubtitleTableModel(QAbstractTableModel):
                 return segment["translated_subtitle"]
         elif role == Qt.FontRole:
             if col in (0, 1):
+                if self._mono_font is None:
+                    self._mono_font = mono_font(12)
                 return self._mono_font
         elif role == Qt.ForegroundRole:
             if col in (0, 1):

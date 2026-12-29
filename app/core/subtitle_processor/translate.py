@@ -44,6 +44,7 @@ from app.core.subtitle_processor.rate_limit import (
     RateLimitRegistry,
     TranslationMetrics,
     close_llm_client,
+    is_unsupported_response_format,
     normalize_llm_credentials,
 )
 from app.core.subtitle_processor.segment_cache import (
@@ -2397,16 +2398,7 @@ class OpenAITranslator(BaseTranslator):
         try:
             return self.client.chat.completions.create(**options, **formats[level])
         except Exception as error:
-            if (
-                level < len(formats) - 1
-                and getattr(error, "status_code", None) in (400, 422)
-                and re.search(
-                    r"response[_. -]?(?:format|schema)|json[_. -]?(?:schema|object)|structured output|"
-                    r"anyOf|nullable|\bstrict\b|additionalProperties",
-                    str(error),
-                    re.I,
-                )
-            ):
+            if level < len(formats) - 1 and is_unsupported_response_format(error):
                 raise _UnsupportedResponseFormat(level) from error
             raise
 

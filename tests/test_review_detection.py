@@ -203,8 +203,7 @@ class DetectionUiTests(unittest.TestCase):
         config = NS(base_url="http://localhost:1234/v1", api_key="", llm_model="mock", thread_num=1)
         def decode(media, rows, config, **opts):
             return [MultiPassRowResult(*r, candidates=[MultiPassCandidate("花さん", ["千问快听"])]) for r in rows]
-        with (patch("app.view.subtitle_review_interface.TaskFactory.create_subtitle_task",
-                    return_value=NS(subtitle_config=config)),
+        with (patch("app.view.subtitle_review_interface.TaskFactory.create_subtitle_config", return_value=config),
               patch("app.view.subtitle_review_interface.TaskFactory.create_transcribe_task",
                     return_value=NS(transcribe_config=object())),
               patch.object(ui, "_resolve_audition_media", return_value=str(self.media)),

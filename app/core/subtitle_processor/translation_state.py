@@ -444,7 +444,8 @@ class ProjectTranslationState:
         return ""
 
     def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str],
-                                 *, draft: bool = False, deferred_output: Optional[str] = None) -> None:
+                                 *, draft: bool = False, deferred_output: Optional[str] = None,
+                                 auto_review_pending: bool = False) -> None:
         source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
         output_sha = hashlib.sha256(output.read_bytes()).hexdigest()
         target = str(output.resolve())
@@ -468,6 +469,8 @@ class ProjectTranslationState:
         # A deferred path is an intention, never proof that we own an existing file.
         if draft and deferred_output:
             record["deferred_output"] = str(deferred_output)
+        if draft and auto_review_pending:
+            record["auto_review_pending"] = True
         record[record["status"]] = {"path": target, "sha256": output_sha}
         self.reviewed_subtitle = record
         logger.info("记录%s project=%s rows=%d output=%s sha256=%s",

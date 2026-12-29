@@ -114,6 +114,7 @@ class SubtitleWorkspace(QObject):
         self.pending_synthesis: Optional[Tuple[str, str]] = None
         self.work_output_path: Optional[str] = None
         self.output_status = ""
+        self.auto_review_pending = False
         self.publish_output_path: Optional[str] = None
         self.batch_review_layout: Optional[str] = None
         self.batch_review_file_path: Optional[str] = None

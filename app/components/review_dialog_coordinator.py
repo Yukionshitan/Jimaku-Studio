@@ -183,7 +183,7 @@ class ReviewDialogCoordinator(QObject):
             return RetranscribeDialogOutcome()
 
         config = TaskFactory.create_transcribe_task(media).transcribe_config
-        sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path or "subtitle.srt").subtitle_config
+        sub_cfg = TaskFactory.create_subtitle_config()
         audio = resolve_project_audio(source_path, media)
         audio_context = self._audio_context(media)
         verification_spans = self.workspace.project_service.relisten_verification_spans(media)

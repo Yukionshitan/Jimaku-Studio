@@ -175,13 +175,19 @@ class TaskFactory:
         *,
         soft_subtitle: Optional[bool] = None,
         stage_for_review: Optional[bool] = None,
+        auto_review_after_translation: Optional[bool] = None,
     ) -> SubtitleTask:
         """创建字幕任务"""
         source_path = Path(file_path)
         output_name = clean_subtitle_stem(file_path, video_path)
         audio_only = bool(video_path and is_audio_only_media(video_path))
         is_soft = True if audio_only else (cfg.soft_subtitle.value if soft_subtitle is None else bool(soft_subtitle))
-        defer_publish = bool(
+        config = TaskFactory.create_subtitle_config()
+        auto_review = bool(config.need_translate and (
+            cfg.auto_review_after_translation.value
+            if auto_review_after_translation is None else auto_review_after_translation
+        ))
+        defer_publish = auto_review or bool(
             stage_for_review
             if stage_for_review is not None
             else (need_next_task and video_path and cfg.review_before_synthesis.value)
@@ -224,6 +230,31 @@ class TaskFactory:
         else:
             output_path = _avoid_source_collision(source_path.parent / f"{output_name}.srt")
 
+        # Standalone subtitle tasks normally publish next to the input. Keep
+        # their intended destination separate until the review is confirmed.
+        deferred_output = None
+        if auto_review and not staged:
+            from app.core.subtitle_processor.export_hallucinations import review_draft_path
+
+            deferred_output = str(Path(output_path).absolute())
+            output_path = str(review_draft_path(file_path, video_path, output_name))
+            staged = True
+        return SubtitleTask(
+            queued_at=datetime.datetime.now(),
+            subtitle_path=file_path,
+            video_path=video_path,
+            output_path=output_path,
+            subtitle_config=config,
+            need_next_task=need_next_task,
+            stage_for_review=staged,
+            review_before_synthesis=defer_publish,
+            auto_review_after_translation=auto_review,
+            deferred_output=deferred_output,
+        )
+
+    @staticmethod
+    def create_subtitle_config() -> SubtitleConfig:
+        """Read current subtitle settings without resolving media or output paths."""
         if cfg.split_type.value == SplitTypeEnum.SENTENCE.value:
             split_type = "sentence"
         else:
@@ -264,7 +295,7 @@ class TaskFactory:
             api_key = ""
             llm_model = ""
 
-        config = SubtitleConfig(
+        return SubtitleConfig(
             # 翻译配置
             base_url=base_url,
             api_key=api_key,
@@ -298,17 +329,6 @@ class TaskFactory:
             export_all_layouts=cfg.export_all_layouts.value,
             use_cache=cfg.use_translation_cache.value,
             segmentation_backend=cfg.segmentation_backend.value,
-        )
-
-        return SubtitleTask(
-            queued_at=datetime.datetime.now(),
-            subtitle_path=file_path,
-            video_path=video_path,
-            output_path=output_path,
-            subtitle_config=config,
-            need_next_task=need_next_task,
-            stage_for_review=staged,
-            review_before_synthesis=defer_publish,
         )
 
     @staticmethod

@@ -21,7 +21,7 @@ from app.core.bk_asr.row_retranscriber import MultiPassRowResult, long_span_dial
 from app.core.subtitle_processor.agent_review.models import is_row_protected_from_agent
 from app.core.subtitle_processor.rate_limit import (
     OVERLOAD_STATUSES, BatchTransportError, FatalAPIError, LLMRequestRunner, RateLimitRegistry,
-    close_llm_client, normalize_llm_credentials,
+    close_llm_client, is_unsupported_response_format, normalize_llm_credentials,
 )
 from app.core.subtitle_processor.review_detection import local_signals, nearby_context, text_only
 from app.core.subtitle_processor.review_policy import (
@@ -35,7 +35,7 @@ from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v9"
+SEMANTIC_REVIEW_VERSION = "semantic-v10"
 RARE_HITS = 3
 BATCH_ROWS = 100
 BATCH_CHARS = 8000
@@ -45,6 +45,34 @@ _LABELS = {
     "roles": "主客体存疑", "turn": "疑似对白缺失",
     "translation": "疑似误译", "omission": "疑似漏听", "kana": "假名残留",
 }
+_ISSUES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "kind": {"type": "string", "enum": list(_LABELS)},
+                    "reason": {"type": "string"},
+                },
+                "required": ["id", "kind", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["issues"],
+    "additionalProperties": False,
+}
+_FORMATS = (
+    {"response_format": {"type": "json_schema", "json_schema": {
+        "name": "subtitle_review_issues", "strict": True, "schema": _ISSUES_SCHEMA,
+    }}},
+    {"response_format": {"type": "json_object"}},
+    {},
+)
+_REFUSED = object()
 _SYSTEM = """你是双语字幕审校员，只有文本，未听音频。通读整批，结合前后问答、人物称呼和场景判断。
 检查字面通顺但剧情荒谬的直译、日语近音或断句错听、语义突变、双关多义词误译、
 普通语气词或短语被听成人名、称呼不一致、长时段漏听和译文残留源语言。术语尤其低频人名也可能是误听。
@@ -229,6 +257,26 @@ def row_stamp(row):
                   or row.get("edit_origin") == "user_edited") else ""
     return _digest([row.get("start_time"), row.get("end_time"), source, row.get("translated_subtitle") or "",
                     correction])
+
+
+def semantic_readings(rows, cache, *, resolve=None):
+    """Long-span readings from the current audio only, including unsaved UI results."""
+    readings = {}
+    for idx, row in enumerate(rows):
+        if row.get("review_status") == "ignored" or row["end_time"] - row["start_time"] < 7000:
+            continue
+        if resolve is not None:
+            hit = resolve(idx)
+        else:
+            key = relisten_span_key(row["start_time"], row["end_time"], row.get("original_subtitle") or "")
+            hit = next((cache[f"{mode}|{key}"] for mode in RELISTEN_DISPLAY_MODES if f"{mode}|{key}" in cache), None)
+        if hit and not isinstance(hit, MultiPassRowResult):
+            hit = hit.to_multipass_result()
+        alternatives = long_span_dialogue(hit) if hit else []
+        text = alternatives[0].text if alternatives else original_dialogue(row, cache)
+        if text:
+            readings[idx] = text
+    return readings
 
 
 def original_dialogue(row, cache):
@@ -424,6 +472,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     usage = []
     no_response = 0
     usage_lock = threading.Lock()
+    format_level = 0
     pending = []
     # Keep adjacent context in original order even when resuming a sparse subset.
     for start, end in _batches(lines):
@@ -435,7 +484,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
             a = pos
             while pos < end and rows[lines[pos][0] - 1]["segment_id"] not in cached:
                 pos += 1
-            pending.append((a, pos, 0))
+            pending.append((a, pos, 0, False))
     background = (context.background or "")[:600] if context else ""
     runner = None
     deferred = []
@@ -445,7 +494,8 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
 
     workers = max(1, min(8, int(getattr(config, "thread_num", 1) or 1)))
 
-    def request_batch(start, end):
+    def request_batch(start, end, repair):
+        nonlocal format_level
         check()
         batch = lines[start:end]
         request = {
@@ -453,14 +503,19 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
             "before": lines[max(0, start - CONTEXT_ROWS):start], "rows": batch,
             "after": lines[end:end + CONTEXT_ROWS],
         }
-        messages = [{"role": "system", "content": _SYSTEM}, {
+        prompt = _SYSTEM
+        if repair:
+            prompt += "\n上次回复格式无效，请重新核查本批。只返回一个含 issues 数组的 JSON 对象，行号必须是 rows 中不重复的整数。"
+        messages = [{"role": "system", "content": prompt}, {
             "role": "user", "content": json.dumps(request, ensure_ascii=False, separators=(",", ":")),
         }]
 
         def send():
             nonlocal no_response
             try:
-                response = client.chat.completions.create(model=model, messages=messages, temperature=0.1)
+                response = client.chat.completions.create(
+                    model=model, messages=messages, temperature=0.1, **_FORMATS[level],
+                )
             except Exception:
                 with usage_lock:
                     no_response += 1
@@ -479,8 +534,24 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                 usage.append((inp, out, estimated))
             return response
 
-        response = runner.invoke(send, max_rate_limit_retries=1, max_transient_retries=1) if runner else send()
+        while True:
+            check()
+            with usage_lock:
+                level = format_level
+            try:
+                response = runner.invoke(send, max_rate_limit_retries=1, max_transient_retries=1) if runner else send()
+                break
+            except Exception as exc:
+                if level == len(_FORMATS) - 1 or not is_unsupported_response_format(exc):
+                    raise
+                # Concurrent rejections at the same level must not skip a format.
+                with usage_lock:
+                    format_level = max(format_level, level + 1)
         check()
+        choices = getattr(response, "choices", None)
+        if choices and (getattr(choices[0], "finish_reason", None) == "content_filter"
+                        or getattr(getattr(choices[0], "message", None), "refusal", None)):
+            return _REFUSED
         try:
             choice = response.choices[0]
             if getattr(choice, "finish_reason", None) not in ("stop", None):
@@ -523,10 +594,11 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                 if progress:
                     progress(int(95 * len(cached) / len(lines)), f"AI 语义体检 · 已覆盖 {len(cached)}/{len(lines)} 行")
                 args = queue.popleft()
-                active[pool.submit(request_batch, *args[:2])] = args
+                start, end, _, repair = args
+                active[pool.submit(request_batch, start, end, repair)] = args
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
-                start, end, depth = active.pop(future)
+                start, end, depth, repair = active.pop(future)
                 check()
                 try:
                     issues = future.result()
@@ -534,7 +606,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                     if not exc.retryable and exc.status_code in OVERLOAD_STATUSES:
                         fatal = fatal or exc
                     elif not replay and exc.retryable and exc.status_code in OVERLOAD_STATUSES:
-                        deferred.append((start, end, depth))
+                        deferred.append((start, end, depth, repair))
                     else:
                         failures.append((start, end, str(exc)))
                 except FatalAPIError as exc:
@@ -543,12 +615,18 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                     check()
                     failures.append((start, end, type(exc).__name__))
                 else:
-                    if issues is not None:
+                    if issues is _REFUSED:
+                        failures.append((start, end, "模型拒绝回答或触发内容过滤"))
+                    elif issues is not None:
                         record(start, end, issues)
                     elif end - start > 1 and depth < 2:
                         mid = (start + end) // 2
-                        queue.appendleft((mid, end, depth + 1))
-                        queue.appendleft((start, mid, depth + 1))
+                        queue.appendleft((mid, end, depth + 1, False))
+                        queue.appendleft((start, mid, depth + 1, False))
+                    elif not repair:
+                        # One final attempt only for the unresolved leaf. Never
+                        # re-submit a sibling that already has a valid checkpoint.
+                        queue.append((start, end, depth, True))
                     else:
                         failures.append((start, end, "回复格式无效"))
             if fatal and not active:

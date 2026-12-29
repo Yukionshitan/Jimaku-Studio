@@ -1190,9 +1190,7 @@ class ASRReviewInterface(QWidget):
         self._compare_request_generation = request_gen
         sub_cfg = None
         try:
-            sub_cfg = TaskFactory.create_subtitle_task(
-                file_path=self.workspace.subtitle_path or "subtitle.srt"
-            ).subtitle_config
+            sub_cfg = TaskFactory.create_subtitle_config()
         except Exception:
             sub_cfg = None
 

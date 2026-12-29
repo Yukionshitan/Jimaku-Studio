@@ -1231,7 +1231,7 @@ class RowRetranscribeDialog(QDialog):
             if sub_cfg is None:
                 from app.core.task_factory import TaskFactory
 
-                sub_cfg = TaskFactory.create_subtitle_task(file_path="subtitle.srt").subtitle_config
+                sub_cfg = TaskFactory.create_subtitle_config()
 
             worker = CompareCandidatesThread({
                 "label_a": label_a,

@@ -169,6 +169,13 @@ class SettingInterface(ScrollArea):
             cfg.review_before_synthesis,
             self.subtitleGroup,
         )
+        self.autoReviewCard = SwitchSettingCard(
+            FIF.HEADPHONE,
+            self.tr("翻译完成后自动体检并快听"),
+            self.tr("单片和批量均调用所选 LLM 体检，用本地千问快听日语疑点，等你确认后再交付。"),
+            cfg.auto_review_after_translation,
+            self.subtitleGroup,
+        )
         self.subtitleAdvancedCard = _DynamicExpandGroupCard(
             FIF.SETTING,
             self.tr("更多合成与布局选项"),
@@ -274,6 +281,7 @@ class SettingInterface(ScrollArea):
         self.subtitleGroup.addSettingCard(self.subtitleStyleCard)
         self.subtitleGroup.addSettingCard(self.needVideoCard)
         self.subtitleGroup.addSettingCard(self.reviewBeforeSynthesisCard)
+        self.subtitleGroup.addSettingCard(self.autoReviewCard)
         self.subtitleGroup.addSettingCard(self.subtitleAdvancedCard)
 
         self.saveGroup.addSettingCard(self.savePathCard)

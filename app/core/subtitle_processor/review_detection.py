@@ -237,6 +237,22 @@ def plan_audio_checks(items, data, pending, advisories):
     return sorted([*targets.values(), *gaps.values()], key=lambda t: t[2])
 
 
+def validated_audio_checks(payload, results, spans):
+    """Accept at most one successful reading per exact requested row or gap."""
+    from app.core.bk_asr.row_retranscriber import MultiPassRowResult, with_verification_spans
+
+    expected = set(payload)
+    valid = []
+    for mp in results:
+        if not isinstance(mp, MultiPassRowResult) or not mp.decode_succeeded or mp.is_merged:
+            continue
+        key = (mp.row_index, mp.row_key, mp.start_ms, mp.end_ms, mp.current_text)
+        if key in expected:
+            expected.remove(key)
+            valid.append(with_verification_spans(mp, spans))
+    return valid, len(expected)
+
+
 def audit_key(row, language):
     from app.core.subtitle_processor.semantic_review import row_stamp
     return f"heur-audit:{language}:{row.get('segment_id')}@{row_stamp(row)}"

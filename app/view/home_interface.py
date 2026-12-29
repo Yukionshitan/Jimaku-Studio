@@ -540,6 +540,9 @@ class HomeInterface(QWidget):
         """Transition seamlessly from `4 字幕翻译` into `5 字幕审校` with shared live state."""
         self.subtitle_workspace.pending_synthesis = (video_path, subtitle_path)
         self.open_subtitle_review()
+        task = self.subtitle_workspace.task
+        if getattr(task, "auto_review_after_translation", False):
+            self.subtitle_review_interface.start_post_translation_review(task)
 
     def open_subtitle_review(self):
         self.stackedWidget.setCurrentWidget(self.subtitle_review_interface)

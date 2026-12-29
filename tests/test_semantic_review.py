@@ -60,6 +60,63 @@ def client(create=lambda **kw: response([])):
 
 
 class SemanticTests(unittest.TestCase):
+    def test_structured_review_negotiates_once_and_counts_failed_requests(self):
+        formats = []
+
+        def create(**kwargs):
+            fmt = kwargs.get("response_format", {})
+            formats.append(fmt)
+            if fmt:
+                error = RuntimeError("unsupported response_format")
+                error.status_code = 400 if fmt["type"] == "json_schema" else 422
+                raise error
+            return response([])
+
+        config = SimpleNamespace(base_url="http://localhost:1234/v1", api_key="", llm_model="test", thread_num=1)
+        with patch("app.core.subtitle_processor.semantic_review.OpenAI", return_value=client(create)):
+            report = scan_subtitles([row(i) for i in range(101)], language=LANG, config=config)
+        self.assertEqual([fmt.get("type") for fmt in formats], ["json_schema", "json_object", None, None])
+        self.assertTrue(formats[0]["json_schema"]["strict"])
+        schema = formats[0]["json_schema"]["schema"]
+        self.assertEqual(schema["required"], ["issues"])
+        self.assertEqual(schema["properties"]["issues"]["items"]["required"], ["id", "kind", "reason"])
+        self.assertEqual((report.scanned, report.warning, report.requests, report.no_response), (101, "", 4, 2))
+
+    def test_invalid_review_is_retried_once_and_never_cached_as_clean(self):
+        rows = [row(0)]
+        sent = []
+
+        def invalid(**kwargs):
+            sent.append(kwargs["messages"][0]["content"])
+            return response([dict(id=2, kind="name", reason="行号越界")])
+
+        report = scan_subtitles(rows, language=LANG, client=client(invalid))
+        self.assertEqual(len(sent), 2)
+        self.assertIn("上次回复格式无效", sent[1])
+        self.assertEqual((report.scanned, report.results), (0, ()))
+        self.assertIn("回复格式无效", report.warning)
+        retry = scan_subtitles(rows, language=LANG, client=client(), previous=report)
+        self.assertEqual((retry.scanned, retry.cache_hits), (1, 0))
+
+    def test_auth_failure_and_content_filter_do_not_trigger_format_retries(self):
+        config = SimpleNamespace(base_url="http://localhost:1234/v1", api_key="", llm_model="test", thread_num=1)
+
+        def unauthorized(**kwargs):
+            error = RuntimeError("API_KEY_INVALID response_format")
+            error.status_code = 400
+            raise error
+
+        def filtered(**kwargs):
+            result = response([])
+            result.choices[0].finish_reason = "content_filter"
+            return result
+
+        for create in (unauthorized, filtered):
+            with patch("app.core.subtitle_processor.semantic_review.OpenAI", return_value=client(create)):
+                report = scan_subtitles([row(0), row(1)], language=LANG, config=config)
+            self.assertEqual((report.requests, report.scanned), (1, 0))
+            self.assertIn("API Key" if create is unauthorized else "内容过滤", report.warning)
+
     def test_all_743_active_rows_scan_once_with_context_including_frozen(self):
         rows = [row(n, review_status="frozen") for n in range(744)]
         rows[1] = row(1, "不要发送", review_status="ignored")
@@ -550,8 +607,7 @@ class SemanticTests(unittest.TestCase):
                     return response([dict(id=1, kind="name", reason="疑似近音假人名"),
                                      dict(id=2, kind="translation", reason="结合前文可能指胡萝卜")])
                 config = SimpleNamespace(base_url="http://localhost:1234/v1", api_key="", llm_model="fake-model", thread_num=1)
-                with (patch("app.view.subtitle_review_interface.TaskFactory.create_subtitle_task",
-                            return_value=SimpleNamespace(subtitle_config=config)),
+                with (patch("app.view.subtitle_review_interface.TaskFactory.create_subtitle_config", return_value=config),
                       patch("app.core.subtitle_processor.semantic_review.OpenAI", return_value=client(create))):
                     ui.semantic_scan_btn.click()
                     self.assertTrue(ui._local_worker.wait(5000))

@@ -98,7 +98,7 @@ class RetranslateRowsThread(CancellableThread):
     @classmethod
     def for_workspace(cls, workspace: SubtitleWorkspace, rows: list[int], media_path: str | None, *, resume_keys=()):
         source = workspace.subtitle_path
-        subtitle_config = TaskFactory.create_subtitle_task(file_path=source or "subtitle.srt").subtitle_config
+        subtitle_config = TaskFactory.create_subtitle_config()
         project_lang = workspace.effective_target_language()
         if project_lang:
             subtitle_config.target_language = project_lang

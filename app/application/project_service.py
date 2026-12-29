@@ -775,6 +775,10 @@ class ProjectService:
             elif not publish_output_path and state.output_status(reviewed_output) == "published":
                 resolved_publish = str(reviewed_output)
         self.workspace.output_status = opened_role or state.output_status(reviewed_output or resolved_work)
+        self.workspace.auto_review_pending = bool(
+            restore_reviewed and self.workspace.output_status == "draft"
+            and state.reviewed_subtitle.get("auto_review_pending") is True
+        )
         self.workspace.work_output_path = resolved_work
         self.workspace.publish_output_path = resolved_publish
         self.workspace.structural_edit_occurred.emit()
@@ -950,7 +954,14 @@ class ProjectService:
             sub_cfg = getattr(task, "subtitle_config", None)
             publish_target = self.resolve_save_target(publish=True) if not require_unchanged_source else None
             publishing = bool(publish_target and Path(publish_target).resolve() == output_path)
-            export_all = is_main_output and cfg.export_all_layouts.value and getattr(sub_cfg, "need_translate", False)
+            # An automatic review can be resumed without the original SubtitleTask.
+            # Only final delivery writes the extra layouts. The batch publisher
+            # handles its own layouts after the editor has saved the working copy.
+            pending_review = self.workspace.auto_review_pending
+            confirming = freeze_all and publishing and not self.workspace.batch_review_file_path
+            export_all = is_main_output and cfg.export_all_layouts.value and (
+                confirming if pending_review else getattr(sub_cfg, "need_translate", False)
+            )
             state_source = self.workspace.subtitle_path or resolved_target
             saving_source = output_path == Path(state_source).resolve()
             save_to_draft = False
@@ -1005,6 +1016,7 @@ class ProjectService:
             proj_state.audio_review = self.workspace.review_service.review_snapshot()
             is_working_copy = bool(
                 self.workspace.batch_review_file_path
+                or (pending_review and not confirming and not explicit_export)
                 or (publish_target and not publishing)
                 or (not self.workspace.publish_output_path and not freeze_all
                     and is_main_output and getattr(task, "stage_for_review", False))
@@ -1043,6 +1055,7 @@ class ProjectService:
                         canonical_source, output_path, [seg.segment_id for seg in asr_data.segments],
                         draft=is_working_copy or incomplete,
                         deferred_output=publish_target if save_to_draft else None,
+                        auto_review_pending=pending_review and not confirming,
                     )
                 if saving_source:
                     saved_source_inputs = _subtitle_inputs(state_source)
@@ -1059,6 +1072,7 @@ class ProjectService:
             if saving_source:
                 self._loaded_subtitle_inputs = saved_source_inputs
                 self.workspace.output_status = ""
+                self.workspace.auto_review_pending = False
             elif output_path != canonical_source and (
                 is_main_output or publishing
                 or (self._reviewed_output_inputs is not None and self._reviewed_output_inputs[0] == output_path)
@@ -1066,6 +1080,7 @@ class ProjectService:
                 self._reviewed_output_inputs = _subtitle_inputs(resolved_target)
             if (is_main_output or publishing) and output_path != canonical_source:
                 self.workspace.output_status = proj_state.reviewed_subtitle.get("status", "")
+                self.workspace.auto_review_pending = proj_state.reviewed_subtitle.get("auto_review_pending") is True
             if publishing and not saving_source:
                 # An automatically resolved video-side path may not have been
                 # supplied on load. Keep it distinct when task.output_path changes.
@@ -1090,17 +1105,17 @@ class ProjectService:
                 if sub_cfg is not None:
                     sub_cfg.subtitle_layout = resolved_layout
                     sub_cfg.subtitle_style = style_str
-                if export_all:
-                    written = self.export_all_layouts_to_dir(
-                        asr_data,
-                        Path(resolved_target).parent,
-                        clean_subtitle_stem(
-                            self.workspace.subtitle_path or resolved_target,
-                            getattr(task, "video_path", None),
-                        ),
-                        skip_path=Path(resolved_target),
-                    )
-                    exported_count = len(written)
+            if export_all:
+                written = self.export_all_layouts_to_dir(
+                    asr_data,
+                    Path(resolved_target).parent,
+                    clean_subtitle_stem(
+                        self.workspace.subtitle_path or resolved_target,
+                        getattr(task, "video_path", None),
+                    ),
+                    skip_path=Path(resolved_target),
+                )
+                exported_count = len(written)
             if is_main_output:
                 if self.workspace.pending_synthesis is not None:
                     self.workspace.pending_synthesis = (

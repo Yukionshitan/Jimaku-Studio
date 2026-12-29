@@ -158,7 +158,7 @@ class BatchProcessInterface(QWidget):
         self.task_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
         self.task_table.setColumnWidth(1, 110)
         self.task_table.setColumnWidth(2, 180)
-        self.task_table.setColumnWidth(3, 160)
+        self.task_table.setColumnWidth(3, 184)
 
         # 设置行高
         self.task_table.verticalHeader().setDefaultSectionSize(40)  # 设置默认行高
@@ -343,9 +343,10 @@ class BatchProcessInterface(QWidget):
             review_action.triggered.connect(lambda: self._open_task_in_review(file_path))
             menu.addAction(review_action)
 
-            resume_action = Action(FIF.PLAY, "补齐后继续任务")
-            resume_action.triggered.connect(lambda: self.resume_synthesis_task(file_path))
-            menu.addAction(resume_action)
+            if not getattr(task, "wants_auto_review", False):
+                resume_action = Action(FIF.PLAY, "补齐后继续任务")
+                resume_action.triggered.connect(lambda: self.resume_synthesis_task(file_path))
+                menu.addAction(resume_action)
         else:
             start_action = Action(FIF.PLAY, "重试" if status == str(BatchTaskStatus.FAILED) else "开始")
             start_action.triggered.connect(lambda: self.start_task(file_path))
@@ -421,8 +422,22 @@ class BatchProcessInterface(QWidget):
             risks = getattr(task, "hallucination_rows", ())
             if risks:
                 label = (f"{label} · " if missing_count else "待审校 · ") + f"疑似幻觉 {len(risks)} 行"
-            status_item.setText(self.tr(label))
             lines = []
+            if getattr(task, "review_summary", ""):
+                lines.append(task.review_summary)
+                label = "待审校 · 体检未完成" if task.review_incomplete else "待审校 · 已体检"
+                if risks:
+                    label = f"待审校 · 疑似幻觉 {len(risks)} 行"
+                elif stale:
+                    label = f"待审校 · 过期 {stale} 行"
+                elif missing_count:
+                    label = f"待审校 · 缺译 {missing_count} 行"
+                elif not task.review_incomplete:
+                    skipped = {entry["row_key"] for entry in task.review_rows
+                               if entry.get("stage") == "translate" and entry.get("row_key")}
+                    if skipped:
+                        label = f"待审校 · 跳过翻译 {len(skipped)} 行"
+            status_item.setText(self.tr(label))
             if risks:
                 lines.append(f"高风险幻觉待确认：第 {', '.join(risks[:12])} 行")
             if task and task.untranslated_rows:
@@ -487,7 +502,7 @@ class BatchProcessInterface(QWidget):
     def resume_synthesis_task(self, file_path: str, *, force: bool = False, notify=True, from_review=False) -> bool:
         if not from_review and not self._may_start(file_path, notify=notify):
             return False
-        if not self.batch_thread.resume_synthesis(file_path, force=force):
+        if not self.batch_thread.resume_synthesis(file_path, force=force, from_review=from_review):
             task = self.batch_thread.current_tasks.get(file_path)
             if notify and task is not None and task.status == BatchTaskStatus.FAILED and task.error_message:
                 InfoBar.warning(self.tr("无法继续合成"), task.error_message, duration=4500, parent=self)
@@ -567,6 +582,13 @@ class BatchProcessInterface(QWidget):
                   if task.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING)]
         for task in active:
             self.batch_thread.stop_task(task.file_path)
+            if task.review_job is not None:
+                # Leave the cancelled worker with its original task identity.
+                pending = copy(task)
+                pending.interrupt_review()
+                self.batch_thread.current_tasks[task.file_path] = pending
+                self.on_task_needs_review(task.file_path, len(pending.untranslated_rows))
+                continue
             task.status = BatchTaskStatus.WAITING
             task.progress = 66 if task.synthesis_only else 0
             self._paused_tasks[task.file_path] = task
@@ -602,6 +624,11 @@ class BatchProcessInterface(QWidget):
             path = self.task_table.item(row, 0).toolTip()
             task = self.batch_thread.current_tasks.get(path) or self._paused_tasks.get(path)
             task = task or BatchTask(path, self._row_task_type(row))
+            # A translated draft is already durable. If interrupted during the
+            # optional review, restore the draft for manual review, never publish it.
+            if task.review_job is not None:
+                task = copy(task)
+                task.interrupt_review()
             sub_cfg = task.subtitle_config
             subtitle = None
             if sub_cfg:
@@ -614,6 +641,9 @@ class BatchProcessInterface(QWidget):
                 "source_subtitle": task.source_subtitle_path, "subtitle_output": task.subtitle_output_path,
                 "video_output": task.video_output_path, "synthesis_only": task.synthesis_only,
                 "review_before_synthesis": task.review_before_synthesis,
+                "auto_review_after_translation": task.auto_review_after_translation,
+                "review_summary": task.review_summary,
+                "review_incomplete": task.review_incomplete,
                 "untranslated_rows": list(task.untranslated_rows),
                 "stale_rows": list(task.stale_rows),
                 "hallucination_rows": list(task.hallucination_rows),
@@ -645,7 +675,10 @@ class BatchProcessInterface(QWidget):
                     if not isinstance(path, str) or not path or self._find_row(path) >= 0:
                         continue
                     task = BatchTask(path, BatchTaskType[entry["type"]],
-                                     review_before_synthesis=entry.get("review_before_synthesis"))
+                                     review_before_synthesis=entry.get("review_before_synthesis"),
+                                     auto_review_after_translation=entry.get("auto_review_after_translation"))
+                    task.review_summary = str(entry.get("review_summary") or "")
+                    task.review_incomplete = bool(entry.get("review_incomplete"))
                     status = BatchTaskStatus[entry["status"]]
                     task.status = BatchTaskStatus.WAITING if status == BatchTaskStatus.RUNNING else status
                     task.source_subtitle_path = entry.get("source_subtitle")

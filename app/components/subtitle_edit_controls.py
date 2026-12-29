@@ -497,7 +497,7 @@ def confirm_subtitle_output(view, *, all_layouts=False, main_output=False, final
         extra = getattr(task_config, "export_all_layouts", cfg.export_all_layouts.value)
     else:
         task_config = getattr(view.workspace.task, "subtitle_config", None)
-        need_translate = getattr(task_config, "need_translate", False)
+        need_translate = getattr(task_config, "need_translate", False) or getattr(view.workspace, "auto_review_pending", False)
         extra = cfg.export_all_layouts.value
     if main_output and extra and need_translate:
         all_layouts = True

@@ -101,7 +101,6 @@ from app.core.bk_asr.row_retranscriber import (
     MultiPassCandidate,
     MultiPassRowResult,
     RowRetranscribeResult,
-    long_span_dialogue,
     relisten_span_key,
     with_verification_spans,
 )
@@ -136,9 +135,9 @@ from app.core.subtitle_processor.review_policy import (
     merge_repetition_alerts,
     review_sort_key,
 )
-from app.core.subtitle_processor.review_detection import audio_observation, timing_evidence
+from app.core.subtitle_processor.review_detection import audio_observation, timing_evidence, validated_audio_checks
 from app.core.subtitle_processor.review_policy import review_method
-from app.core.subtitle_processor.semantic_review import original_dialogue, semantic_coverage
+from app.core.subtitle_processor.semantic_review import semantic_readings, semantic_coverage
 from app.core.subtitle_processor.review_assistant import (
     comparison_context,
     CATEGORY_ALIGNMENT,
@@ -279,6 +278,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self._split_target_item_id: str = ""
         self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
         self._shadow_jobs.completed.connect(self._on_shadow_result)
+        self._pending_auto_review = None
         self._notify_shadow = False
         self._operation_generation = -1
         self._retranslate_applied_count = 0
@@ -1431,6 +1431,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self._shadow_jobs.request()
 
     def _on_workspace_project_loaded(self, path: str) -> None:
+        if self._pending_auto_review is not None:
+            self.cancel_active_operation()
         if self._queue_filter in DELIVERY_FILTERS:
             self._queue_filter = "all"
             self.filter_all_btn.setChecked(True)
@@ -1675,6 +1677,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.cancel_button.setEnabled(True)
         if cancelled:
             self.task_progress.cancel(self.tr("已取消操作"))
+        elif not same_project:
+            self.task_progress.cancel(self.tr("工程已切换，已取消原任务"))
         return not cancelled and same_project
 
     # ------------------------------------------------------------------ Queue & Inspector
@@ -2834,9 +2838,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             return
 
         context = comparison_context(self.model._data, item)
-        source_path = self.workspace.subtitle_path or "subtitle.srt"
         try:
-            sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path).subtitle_config
+            sub_cfg = TaskFactory.create_subtitle_config()
             worker = CompareCandidatesThread({
                 "label_a": label_a,
                 "text_a": text_a,
@@ -3038,6 +3041,14 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     def _on_shadow_result(self, shadow, error):
         notify, self._notify_shadow = self._notify_shadow, False
+        if self._pending_auto_review is not None:
+            task, self._pending_auto_review = self._pending_auto_review, None
+            self.workspace.set_processing(self, False)
+            if self.workspace.task is task and self.workspace.project_generation == self._operation_generation:
+                self.start_semantic_scan(auto_listen=True, config=task.subtitle_config)
+            else:
+                self.task_progress.cancel(self.tr("工程已切换，已取消自动体检和快听"))
+                return
         if self._is_tab_sleeping() or not notify:
             return
         if error:
@@ -3251,9 +3262,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         )
         try:
             config = TaskFactory.create_transcribe_task(media).transcribe_config
-            sub_cfg = TaskFactory.create_subtitle_task(
-                file_path=self.workspace.subtitle_path or "subtitle.srt"
-            ).subtitle_config
+            sub_cfg = TaskFactory.create_subtitle_config()
             audio = resolve_project_audio(self.workspace.subtitle_path, media)
             audio_signature = self.project_service.relisten_audio_signature(media)
             worker = MultiPassRetranscribeThread(
@@ -4069,22 +4078,31 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if not signature:
             return {}
         cache = self._persisted_relisten_cache if signature == self._persisted_relisten_audio else {}
-        readings = {}
-        for idx, row in enumerate(rows):
-            if row.get("review_status") == "ignored" or row["end_time"] - row["start_time"] < 7000:
-                continue
-            resolved = self._resolve_multipass_for_row(idx, signature)
-            alternatives = long_span_dialogue(resolved[1]) if resolved else []
-            text = alternatives[0].text if alternatives else original_dialogue(row, cache)
-            if text:
-                readings[idx] = text
-        return readings
 
-    def start_semantic_scan(self, *, auto_listen=False) -> None:
+        def resolve(idx):
+            resolved = self._resolve_multipass_for_row(idx, signature)
+            return resolved[1] if resolved else None
+
+        return semantic_readings(rows, cache, resolve=resolve)
+
+    def start_post_translation_review(self, task) -> None:
+        """Wait for timing evidence rebound to the translated rows before planning quick listens."""
+        if self.is_processing or self.workspace.task is not task:
+            return
+        if self._shadow_jobs.worker is None:
+            self.start_semantic_scan(auto_listen=True, config=task.subtitle_config)
+            return
+        self._pending_auto_review = task
+        self._operation_generation = self.workspace.project_generation
+        self.workspace.set_processing(self, True)
+        self.task_progress.begin(self.tr("正在核查原声证据，随后自动体检并快听…"))
+
+    def start_semantic_scan(self, *, auto_listen=False, config=None) -> None:
         if self.is_processing:
             return
         self._commit_subtitle_editor()
         if not any(r.get("review_status") != "ignored" for r in self.model._data.values()):
+            self.task_progress.reset(self.tr("没有可审校的字幕行"))
             InfoBar.info(self.tr("AI 语义体检"), self.tr("请先加载有可审校行的字幕。"), parent=self)
             return
         self.task_progress.begin(self.tr("正在检查低频术语、假名残留和重听候选…"))
@@ -4100,9 +4118,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 rows=rows, language=self._agent_target_language(),
                 context=deepcopy(self.workspace.active_project_context),
                 readings=self._semantic_readings(rows),
-                config=TaskFactory.create_subtitle_task(
-                    file_path=self.workspace.subtitle_path or "subtitle.srt"
-                ).subtitle_config,
+                config=config or TaskFactory.create_subtitle_config(),
             )
             worker.progress.connect(self._on_agent_progress)
             worker.finished.connect(self._on_semantic_finished)
@@ -4261,17 +4277,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 or signature != self.project_service.relisten_audio_signature(media)):
             self.task_progress.fail(self.tr("字幕、项目语境或音频已变化，已丢弃过期重听结果"))
             return
-        expected = set(worker.rows_payload)
         spans = self.project_service.relisten_verification_spans(media)
-        valid = []
-        for mp in results:
-            if not isinstance(mp, MultiPassRowResult) or not mp.decode_succeeded or mp.is_merged:
-                continue
-            key = (mp.row_index, mp.row_key, mp.start_ms, mp.end_ms, mp.current_text)
-            if key not in expected:
-                continue
-            expected.remove(key)
-            valid.append(with_verification_spans(mp, spans))
+        valid, missing = validated_audio_checks(worker.rows_payload, results, spans)
         saved = self.project_service.save_relisten_results(
             valid, mode=QWEN_FAST_MODE, media_path=media, audio_signature=signature,
         )
@@ -4285,10 +4292,10 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             else:
                 self._multipass_cache[mp.row_index] = (self._multipass_key(mp.row_index, signature), mp)
         self._refresh_queue()
-        note = worker.detection_brief + f" · 新听 {len(valid)} 段 · 未完成 {len(expected)} 段"
+        note = worker.detection_brief + f" · 新听 {len(valid)} 段 · 未完成 {missing} 段"
         if saved < len(valid):
             note += " · 部分结果仅本次可用"
-        if expected:
+        if missing:
             self.task_progress.fail(note)
         else:
             self._finish_detection(note, worker.incomplete_scan)
@@ -5598,6 +5605,11 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             )
 
     def cancel_active_operation(self) -> None:
+        if self._pending_auto_review is not None:
+            self._pending_auto_review = None
+            self.workspace.set_processing(self, False)
+            self.task_progress.cancel(self.tr("已取消自动体检和快听"))
+            return
         if self._local_worker is not None and self.workspace.is_processing_for(self):
             self._local_worker.stop()
             self.cancel_button.setEnabled(False)
@@ -5636,6 +5648,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 cfg_item.valueChanged.disconnect(slot)
             except TypeError:
                 pass
+        self._pending_auto_review = None
         self._shadow_jobs.stop()
         self._stop_comparison()
         if self._local_worker is not None:

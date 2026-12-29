@@ -160,6 +160,14 @@ def classify_fatal_api_error(error: Any) -> Optional[FatalAPIError]:
     return None
 
 
+def is_unsupported_response_format(error: Exception) -> bool:
+    """Only downgrade an explicit format rejection, never a global API failure."""
+    if getattr(error, "status_code", None) not in (400, 422) or classify_fatal_api_error(error):
+        return False
+    message = f"{error} {getattr(error, 'body', '')}".replace("_", " ").replace("-", " ")
+    return bool(_FORMAT_DOWNGRADE_ERR_RE.search(message))
+
+
 class BatchTransportError(RuntimeError):
     """Retryable transport/rate-limit error (429/5xx/timeout) after bounded retries exhausted.
 

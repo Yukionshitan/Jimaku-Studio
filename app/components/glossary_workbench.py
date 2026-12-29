@@ -146,8 +146,7 @@ class AutoGlossaryExtractThread(CancellableThread):
     @cancellable_run
     def run(self):
         try:
-            task = TaskFactory.create_subtitle_task(file_path="subtitle.srt")
-            sub_cfg = task.subtitle_config
+            sub_cfg = TaskFactory.create_subtitle_config()
             res = build_auto_glossary(
                 self.texts,
                 target_language=self.target_language,

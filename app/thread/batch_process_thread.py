@@ -17,6 +17,7 @@ from app.core.task_scheduler import (
     classify_subtitle_lane,
     classify_synthesis_lane,
     classify_transcribe_lane,
+    is_local_llm_endpoint,
 )
 from app.core.entities import (
     SynthesisConfig,
@@ -36,6 +37,7 @@ from app.core.subtitle_processor.export_hallucinations import pending_hallucinat
 from app.core.utils.video_utils import is_audio_only_media
 from app.core.utils.atomic_io import restore_file, snapshot_file
 from app.thread.transcript_thread import TranscriptThread
+from app.thread.batch_review_thread import BatchReviewJob, BatchReviewThread
 from app.thread.subtitle_thread import SubtitleThread
 from app.thread.video_synthesis_thread import VideoSynthesisThread
 from app.core.utils.logger import setup_logger
@@ -83,6 +85,7 @@ class BatchTask:
         task_type: BatchTaskType,
         *,
         review_before_synthesis: Optional[bool] = None,
+        auto_review_after_translation: Optional[bool] = None,
     ):
         self.file_path = file_path
         self.task_type = task_type
@@ -99,6 +102,11 @@ class BatchTask:
         self.subtitle_config = None
         self.synthesis_config: Optional[SynthesisConfig] = None
         self.review_before_synthesis: Optional[bool] = review_before_synthesis
+        self.auto_review_after_translation = auto_review_after_translation
+        self.review_job: Optional[BatchReviewJob] = None
+        self.review_summary = ""
+        self.review_incomplete = False
+        self.transcribe_config = None
         self.synthesis_only = False
         self.force_synthesis = False
         self.current_thread: Optional[QThread] = None
@@ -106,6 +114,24 @@ class BatchTask:
         self.active_generation: Optional[int] = None
         self.pending_transcribe_task: Optional[TranscribeTask] = None
         self.pending_subtitle_task: Optional[SubtitleTask] = None
+
+    @property
+    def wants_auto_review(self):
+        # During transcription the subtitle task has not been constructed yet.
+        if not self.auto_review_after_translation or self.task_type == BatchTaskType.TRANSCRIBE:
+            return False
+        return bool(self.subtitle_config.need_translate if self.subtitle_config is not None else cfg.need_translate.value)
+
+    def interrupt_review(self):
+        """Keep an already translated draft available after stopping the queue."""
+        self.review_job = None
+        self.current_thread = None
+        self.active_generation = None
+        self.status = BatchTaskStatus.NEEDS_REVIEW
+        self.synthesis_only = True
+        self.progress = 66
+        self.review_incomplete = True
+        self.review_summary = "自动体检中断，请在审校页补跑体检并重听"
 
 
 class BatchProcessThread(QThread):
@@ -131,6 +157,8 @@ class BatchProcessThread(QThread):
 
     @staticmethod
     def _review_before_synthesis(batch_task: BatchTask) -> bool:
+        if batch_task.wants_auto_review:
+            return True
         if batch_task.review_before_synthesis is not None:
             return bool(batch_task.review_before_synthesis)
         return bool(cfg.review_before_synthesis.value)
@@ -178,7 +206,9 @@ class BatchProcessThread(QThread):
                 "synthesis",
             )
         if batch_task.task_type == BatchTaskType.SUBTITLE:
-            sub_task = self.factory.create_subtitle_task(batch_task.file_path)
+            sub_task = self.factory.create_subtitle_task(
+                batch_task.file_path, auto_review_after_translation=batch_task.auto_review_after_translation,
+            )
             batch_task.pending_subtitle_task = sub_task
             batch_task.subtitle_config = sub_task.subtitle_config
             batch_task.subtitle_output_path = sub_task.output_path
@@ -302,6 +332,8 @@ class BatchProcessThread(QThread):
             return False
         if task.review_before_synthesis is None:
             task.review_before_synthesis = bool(cfg.review_before_synthesis.value)
+        if task.auto_review_after_translation is None:
+            task.auto_review_after_translation = bool(cfg.auto_review_after_translation.value)
         self.current_tasks[task.file_path] = task
         self._enqueue(task)
         return True
@@ -415,6 +447,13 @@ class BatchProcessThread(QThread):
         """错误信号包装器"""
         if not self._accept_stage_end(batch_task, generation):
             return
+        if batch_task.review_job is not None:
+            logger.warning("批量自动审校未完成 %s: %s", batch_task.file_path, error)
+            job = batch_task.review_job
+            job.incomplete = True
+            job.notes.append("快听失败，可在审校页重试" if job.payload else "自动体检中断，可在审校页重试")
+            self._finish_auto_review(batch_task, generation)
+            return
         batch_task.current_thread = None
         effective_gen = (
             generation if generation is not None else batch_task.active_generation
@@ -430,6 +469,7 @@ class BatchProcessThread(QThread):
         batch_task.error_message = error
         self.task_error.emit(batch_task.file_path, error)
 
+    @stage_transition
     def _on_finished_wrapper(
         self, batch_task: BatchTask, *result, generation: Optional[int] = None
     ):
@@ -448,6 +488,11 @@ class BatchProcessThread(QThread):
             # SubtitleThread returns the actual path chosen under the project lock.
             batch_task.subtitle_output_path = result[1]
             staged = getattr(prev_thread, "task", None)
+            if batch_task.wants_auto_review:
+                batch_task.source_subtitle_path = batch_task.file_path
+                batch_task.synthesis_config = SynthesisConfig(need_video=False, soft_subtitle=True)
+                self._begin_auto_review(batch_task, prev_thread)
+                return
             if getattr(staged, "hallucination_review_target", None):
                 batch_task.source_subtitle_path = batch_task.file_path
                 batch_task.hallucination_rows = list(staged.hallucination_rows)
@@ -525,7 +570,9 @@ class BatchProcessThread(QThread):
         task = batch_task.pending_subtitle_task
         batch_task.pending_subtitle_task = None
         if task is None:
-            task = self.factory.create_subtitle_task(batch_task.file_path)
+            task = self.factory.create_subtitle_task(
+                batch_task.file_path, auto_review_after_translation=batch_task.auto_review_after_translation,
+            )
         batch_task.subtitle_output_path = task.output_path
         batch_task.subtitle_config = task.subtitle_config
         thread = SubtitleThread(task)
@@ -533,11 +580,14 @@ class BatchProcessThread(QThread):
         self._start_worker(
             batch_task,
             thread,
-            on_progress=self._on_progress_wrapper,
+            on_progress=self._on_standalone_subtitle_progress,
             on_finished=self._on_finished_wrapper,
             generation=generation,
             connect_skipped_summary=True,
         )
+
+    def _on_standalone_subtitle_progress(self, task, progress, message):
+        self._on_progress_wrapper(task, progress // 2 if task.wants_auto_review else progress, message)
 
     def _handle_trans_sub_task(
         self, batch_task: BatchTask, *, generation: Optional[int] = None
@@ -564,7 +614,7 @@ class BatchProcessThread(QThread):
         """转录+字幕任务进度包装器"""
         if not self._active(batch_task):
             return
-        progress = progress // 2  # 转录占50%进度
+        progress = progress // (3 if batch_task.wants_auto_review else 2)
         self.task_progress.emit(batch_task.file_path, progress, message)
 
     @stage_transition
@@ -583,6 +633,7 @@ class BatchProcessThread(QThread):
 
         # 转录+字幕也先写工作目录，避免字幕线程提前覆盖视频旁的文件。
         batch_task.source_subtitle_path = task.output_path
+        batch_task.transcribe_config = getattr(task, "transcribe_config", None)
         batch_task.synthesis_config = SynthesisConfig(need_video=False, soft_subtitle=True)
         subtitle_task = self.factory.create_subtitle_task(
             task.output_path,
@@ -590,6 +641,7 @@ class BatchProcessThread(QThread):
             need_next_task=True,
             soft_subtitle=True,
             stage_for_review=True,
+            auto_review_after_translation=batch_task.auto_review_after_translation,
         )
         batch_task.subtitle_output_path = subtitle_task.output_path
         batch_task.subtitle_config = subtitle_task.subtitle_config
@@ -614,7 +666,7 @@ class BatchProcessThread(QThread):
             subtitle_lane,
             "subtitle",
             _start_subtitle,
-            wait_progress=50,
+            wait_progress=33 if batch_task.wants_auto_review else 50,
         )
 
     @stage_transition
@@ -623,6 +675,14 @@ class BatchProcessThread(QThread):
             self._release_task_lane(batch_task, generation=generation)
             return
         batch_task.subtitle_output_path = subtitle_path
+        if batch_task.wants_auto_review:
+            if self._accept_stage_end(batch_task, generation):
+                prev_thread = batch_task.current_thread
+                batch_task.current_thread = None
+                self._merge_skipped_rows(batch_task, getattr(prev_thread, "skipped_items", ()))
+                self._release_task_lane(batch_task, generation=generation)
+                self._begin_auto_review(batch_task, prev_thread)
+            return
         remaining = self._find_remaining_untranslated_rows(
             batch_task, subtitle_path, include_missing=self._review_before_synthesis(batch_task),
         )
@@ -643,7 +703,7 @@ class BatchProcessThread(QThread):
         """转录+字幕任务字幕进度包装器"""
         if not self._active(batch_task):
             return
-        progress = 50 + progress // 2  # 字幕处理占后50%进度
+        progress = 33 + progress * 17 // 100 if batch_task.wants_auto_review else 50 + progress // 2
         self.task_progress.emit(batch_task.file_path, progress, message)
 
     def _handle_full_process_task(
@@ -691,6 +751,7 @@ class BatchProcessThread(QThread):
         if batch_task.review_before_synthesis is None:
             batch_task.review_before_synthesis = bool(cfg.review_before_synthesis.value)
         batch_task.source_subtitle_path = task.output_path
+        batch_task.transcribe_config = getattr(task, "transcribe_config", None)
         batch_task.synthesis_config = SynthesisConfig(
             need_video=cfg.need_video.value,
             soft_subtitle=cfg.soft_subtitle.value,
@@ -705,6 +766,7 @@ class BatchProcessThread(QThread):
             soft_subtitle=batch_task.synthesis_config.soft_subtitle,
             # Always stage soft subtitles. Only the final delivery step may write beside the video.
             stage_for_review=True,
+            auto_review_after_translation=batch_task.auto_review_after_translation,
         )
         batch_task.subtitle_output_path = subtitle_task.output_path
         batch_task.subtitle_config = subtitle_task.subtitle_config
@@ -738,8 +800,61 @@ class BatchProcessThread(QThread):
     ):
         """处理全流程任务中字幕部分的进度"""
         if self._active(batch_task) and batch_task.status == BatchTaskStatus.RUNNING:
-            progress_value = 33 + progress // 3  # 字幕处理占中间33%进度
+            progress_value = 33 + (progress * 17 // 100 if batch_task.wants_auto_review else progress // 3)
             self.task_progress.emit(batch_task.file_path, progress_value, message)
+
+    def _begin_auto_review(self, task, worker):
+        media = getattr(worker, "project_media_path", None) or _project_media(task)
+        task.untranslated_rows = list(getattr(worker, "untranslated_rows", ()))
+        job = task.review_job = BatchReviewJob(
+            source=task.source_subtitle_path, output=task.subtitle_output_path, media=media,
+            snapshot=getattr(worker, "saved_state_snapshot", None),
+            config=task.subtitle_config, transcribe_config=task.transcribe_config,
+        )
+        self.task_checkpoint.emit()
+        if media and job.transcribe_config is None:
+            job.transcribe_config = self.factory.create_transcribe_task(media).transcribe_config
+        self._schedule_review_step(task, job.verify, ResourceLane.GPU, 50, 52)
+
+    def _schedule_review_step(self, task, operation, lane, start, end):
+        def progress(current, value, message):
+            self._on_progress_wrapper(current, start + value * (end - start) // 100, message)
+
+        def run(generation):
+            self._start_worker(
+                task, BatchReviewThread(operation), generation=generation,
+                on_progress=progress, on_finished=self._on_review_step_finished,
+            )
+
+        self._schedule_next_stage(task, lane, operation.__name__, run, wait_progress=start)
+
+    @stage_transition
+    def _on_review_step_finished(self, task, operation, *, generation=None):
+        if not self._accept_stage_end(task, generation):
+            return
+        task.current_thread = None
+        self._release_task_lane(task, generation=generation)
+        job = task.review_job
+        if operation == job.verify:
+            lane = ResourceLane.GPU if is_local_llm_endpoint(job.config.base_url) else ResourceLane.NETWORK
+            self._schedule_review_step(task, job.scan, lane, 52, 60)
+        elif operation == job.scan and job.payload:
+            self._schedule_review_step(task, job.listen, ResourceLane.GPU, 60, 66)
+        else:
+            self._finish_auto_review(task)
+
+    def _finish_auto_review(self, task, generation=None):
+        job, task.review_job = task.review_job, None
+        task.review_incomplete = job.incomplete
+        task.review_summary = " · ".join(job.notes) or "已体检"
+        try:
+            remaining = self._find_remaining_untranslated_rows(task, task.subtitle_output_path)
+        except Exception:
+            logger.exception("自动体检后无法核验待交付字幕")
+            task.review_incomplete = True
+            task.review_summary += " · 字幕需重新核验"
+            remaining = task.untranslated_rows
+        self._pause_for_translation_review(task, remaining, generation=generation)
 
     @staticmethod
     def _publish_staged_soft_subtitle(
@@ -946,10 +1061,12 @@ class BatchProcessThread(QThread):
                 pass
         return batch_task.subtitle_output_path or source or ""
 
-    def resume_synthesis(self, file_path: str, *, force: bool = False) -> bool:
+    def resume_synthesis(self, file_path: str, *, force: bool = False, from_review: bool = False) -> bool:
         """Resume a paused NEEDS_REVIEW batch item from synthesis only after verifying no missing translations."""
         task = self.current_tasks.get(file_path)
         if task is None or task.status not in (BatchTaskStatus.NEEDS_REVIEW, BatchTaskStatus.FAILED):
+            return False
+        if task.status == BatchTaskStatus.NEEDS_REVIEW and task.wants_auto_review and not from_review:
             return False
         try:
             latest_sub = self._resolve_latest_subtitle_for_synthesis(task)
@@ -1104,6 +1221,13 @@ class BatchProcessThread(QThread):
         )
         self._release_task_lane(batch_task, generation=generation)
 
+        batch_task.subtitle_output_path = subtitle_path
+        if subtitle_config is not None:
+            batch_task.subtitle_config = subtitle_config
+        if batch_task.wants_auto_review:
+            self._begin_auto_review(batch_task, prev_thread)
+            return
+
         untranslated = list(getattr(prev_thread, "untranslated_rows", ()) or ())
         translate_skips = [
             str(entry.get("row_key", ""))
@@ -1115,10 +1239,6 @@ class BatchProcessThread(QThread):
             key=lambda k: (int(k) if k.isdigit() else 0, k),
         )
         batch_task.untranslated_rows = missing_keys
-        batch_task.subtitle_output_path = subtitle_path
-        if subtitle_config is not None:
-            batch_task.subtitle_config = subtitle_config
-
         exports_translated = self._exports_translated_output(batch_task, subtitle_config)
         review_missing = self._review_before_synthesis(batch_task) and exports_translated
         remaining = (

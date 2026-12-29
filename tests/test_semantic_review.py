@@ -92,11 +92,41 @@ class SemanticTests(unittest.TestCase):
 
         report = scan_subtitles(rows, language=LANG, client=client(invalid))
         self.assertEqual(len(sent), 2)
-        self.assertIn("上次回复格式无效", sent[1])
+        self.assertIn("上次回复格式无效（行号 2 超出本批范围）", sent[1])
+        self.assertIn("允许行号仅 1", sent[1])
+        self.assertIn("before/after", sent[1])
+        self.assertIn('{"issues":[]}', sent[1])
         self.assertEqual((report.scanned, report.results), (0, ()))
-        self.assertIn("回复格式无效", report.warning)
+        self.assertIn("回复格式无效（行号 2 超出本批范围）", report.warning)
         retry = scan_subtitles(rows, language=LANG, client=client(), previous=report)
         self.assertEqual((retry.scanned, retry.cache_hits), (1, 0))
+
+    def test_invalid_reply_diagnostics_distinguish_duplicate_and_truncated_outputs(self):
+        # 8 rows bisect twice to 2-row leaves at depth 2; repair prompt lists exact allowed ids.
+        rows = [row(i) for i in range(8)]
+        dup_prompts = []
+
+        def duplicate(**kwargs):
+            dup_prompts.append(kwargs["messages"][0]["content"])
+            return response([
+                dict(id=1, kind="context", reason="第一条"),
+                dict(id=1, kind="translation", reason="重复行号"),
+            ])
+
+        dup_report = scan_subtitles(rows, language=LANG, client=client(duplicate))
+        self.assertEqual(dup_report.scanned, 0)
+        self.assertIn("回复格式无效（行号 1 重复）", dup_report.warning)
+        self.assertTrue(any("行号 1 重复" in p and "允许行号仅限 1,2" in p for p in dup_prompts))
+
+        # Truncated finish_reason reports the exact finish reason.
+        def truncated(**kwargs):
+            res = response([])
+            res.choices[0].finish_reason = "length"
+            return res
+
+        trunc_report = scan_subtitles([row(0)], language=LANG, client=client(truncated))
+        self.assertEqual(trunc_report.scanned, 0)
+        self.assertIn("模型回复不完整(length)", trunc_report.warning)
 
     def test_auth_failure_and_content_filter_do_not_trigger_format_retries(self):
         config = SimpleNamespace(base_url="http://localhost:1234/v1", api_key="", llm_model="test", thread_num=1)
@@ -132,8 +162,10 @@ class SemanticTests(unittest.TestCase):
         report = scan_subtitles(rows, language=LANG, client=client(create))
         self.assertEqual((report.total, report.scanned, report.warning), (743, 743, ""))
         self.assertEqual([r[0] for b in requests for r in b["rows"]], [i for i in range(1, 745) if i != 2])
-        self.assertEqual(requests[0]["after"], requests[1]["rows"][:3])
-        self.assertEqual(requests[1]["before"], requests[0]["rows"][-3:])
+        self.assertEqual(requests[0]["after"], [r[2:] for r in requests[1]["rows"][:3]])
+        self.assertEqual(requests[1]["before"], [r[2:] for r in requests[0]["rows"][-3:]])
+        self.assertTrue(all(len(c) == 2 and all(isinstance(x, str) for x in c) for c in requests[0]["after"]))
+        self.assertTrue(all(len(c) == 2 and all(isinstance(x, str) for x in c) for c in requests[1]["before"]))
         self.assertEqual(rows, before)
         data = dict(enumerate(rows))
         items = semantic_items(report, data, LANG, set())

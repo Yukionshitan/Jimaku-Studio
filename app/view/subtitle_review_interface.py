@@ -1701,6 +1701,14 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             and self.workspace.is_processing_for(self)
         )
 
+    def _accept_worker_update(self) -> bool:
+        # Terminal signals must still release the worker after a project change.
+        return (
+            self._is_current_operation()
+            and self._operation_generation == self.workspace.project_generation
+            and not self._local_worker.cancel_token.event.is_set()
+        )
+
     def _finish_local_worker(self) -> bool:
         if not self._is_current_operation():
             return False
@@ -2978,7 +2986,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     @pyqtSlot(str)
     def _on_gap_scan_status(self, message: str) -> None:
-        if self._is_current_operation() and not self._local_worker.cancel_token.event.is_set():
+        if self._accept_worker_update():
             self.status_label.setText(message)
 
     @pyqtSlot(list)
@@ -3326,7 +3334,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     @pyqtSlot(int, str)
     def _on_multipass_progress(self, percent: int, message: str) -> None:
-        if self._is_current_operation() and not self._local_worker.cancel_token.event.is_set():
+        if self._accept_worker_update():
             self.task_progress.update_progress(percent, message)
 
     @pyqtSlot()
@@ -4542,7 +4550,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     @pyqtSlot(int, str)
     def _on_agent_progress(self, percent: int, message: str) -> None:
-        if self._is_current_operation() and not self._local_worker.cancel_token.event.is_set():
+        if self._accept_worker_update():
             self.task_progress.update_progress(percent, message)
 
     @pyqtSlot(object)
@@ -5018,12 +5026,12 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
     @pyqtSlot(int, str)
     def _on_retranslate_progress(self, percent: int, message: str) -> None:
-        if self._is_current_operation() and not self._local_worker.cancel_token.event.is_set():
+        if self._accept_worker_update():
             self.task_progress.update_progress(percent, message)
 
     @pyqtSlot(str, str)
     def _on_retranslate_row_updated(self, key: str, translated: str) -> None:
-        if self._is_current_operation():
+        if self._accept_worker_update():
             if self.edit_service.apply_retranslate_result(self._local_worker, key, translated):
                 self._retranslate_applied_count += 1
             else:

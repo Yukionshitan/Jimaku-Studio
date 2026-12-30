@@ -83,8 +83,14 @@ class GlossaryTableTests(IsolatedQtTestCase):
         editors = [e for e in page.glossary_table.viewport().findChildren(QLineEdit) if not e.isHidden()]
         self.assertEqual(len(editors), 1)
         editors[0].setText("桐谷和人")
-        with patch("app.components.glossary_workbench.InfoBar"):
+        with (
+            patch("app.components.glossary_workbench.InfoBar"),
+            patch("app.components.glossary_workbench.save_default_context") as persist,
+        ):
             self.assertTrue(page.save_changes(prompt_retranslate=False))
+        persist.assert_called_once()
+        saved = persist.call_args.args[0].glossary_for_language(page._current_language)
+        self.assertEqual([e.source for e in saved], ["桐谷和人"])
         self.assertEqual([e.source for e in page._glossary_entries], ["桐谷和人"])
 
         # Editing target inline then clicking a filter pill must also preserve the edit

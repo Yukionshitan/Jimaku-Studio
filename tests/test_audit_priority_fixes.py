@@ -519,7 +519,7 @@ class DefaultsAndJianyingErrorSafetyTests(unittest.TestCase):
         self.assertFalse(res.used_llm)
         self.assertEqual(gloss, {})
 
-        with patch("app.core.subtitle_processor.translate.CacheManager"):
+        with patch("app.core.subtitle_processor.translation.base.CacheManager"):
             gt = GoogleTranslator(thread_num=1, batch_num=1, target_language="简体中文", retry_times=1)
         self.assertTrue(gt.endpoint.startswith("https://"))
 

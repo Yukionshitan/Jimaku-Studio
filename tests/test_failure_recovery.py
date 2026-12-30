@@ -143,7 +143,7 @@ class TranslatorFailureRecoveryTests(unittest.TestCase):
                 return {k: ("ERROR" if k == "2" else f"译{k}") for k in chunk}
 
         source = ASRData([ASRDataSeg(f"line {i}", i * 1000, i * 1000 + 500) for i in range(1, 4)])
-        with patch("app.core.subtitle_processor.translate.CacheManager"):
+        with patch("app.core.subtitle_processor.translation.base.CacheManager"):
             tr_strict = PartialTranslator(thread_num=1, batch_num=3)
             self.addCleanup(tr_strict.stop)
             with self.assertRaises(SubtitleProcessError) as ctx:

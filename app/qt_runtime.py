@@ -3,6 +3,7 @@ from datetime import datetime
 import faulthandler
 import os
 from pathlib import Path
+import sys
 
 
 def configure_windows_taskbar():
@@ -61,10 +62,20 @@ def enable_gui_fault_log():
         return
 
 
+def _qt_platform_candidates():
+    rel = Path("Lib") / "site-packages" / "PyQt5" / "Qt5" / "plugins" / "platforms"
+    yield Path(__file__).resolve().parents[1] / "runtime" / rel
+    if sys.executable:
+        yield Path(sys.executable).resolve().parent / rel
+    if sys.prefix:
+        yield Path(sys.prefix).resolve() / rel
+
+
 def configure_qt_platform():
-    platforms = (Path(__file__).resolve().parents[1] / "runtime" / "Lib" /
-                 "site-packages" / "PyQt5" / "Qt5" / "plugins" / "platforms")
-    if os.name != "nt" or not (platforms / "qwindows.dll").is_file():
+    if os.name != "nt":
+        return
+    platforms = next((path for path in _qt_platform_candidates() if (path / "qwindows.dll").is_file()), None)
+    if platforms is None:
         return
     os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(platforms)
     available = {dll.stem[1:].lower() for dll in platforms.glob("q*.dll")}

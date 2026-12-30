@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
+import isolated_app_data  # noqa: F401
+import qt_test_support  # noqa: F401
+
 from PyQt5.QtWidgets import QApplication, QLineEdit, QMessageBox
 from qfluentwidgets.common.config import QConfig
-
-import qt_test_support  # noqa: F401
 from app.common.config import cfg
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg

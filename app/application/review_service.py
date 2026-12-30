@@ -100,11 +100,7 @@ class ReviewService:
             error_revision=self.model.row_error_revision,
         )
         if scope == "source":
-            return [
-                it
-                for it in items
-                if it.category in SOURCE_REVIEW_CATEGORIES or it.source in ("gap", "verifier")
-            ]
+            return self.items_for_scope(items, scope)
         if self.workspace.review_audit:
             from app.core.subtitle_processor.review_detection import audit_alerts
             items.extend(audit_alerts(self.model._data, self.workspace.review_audit,
@@ -117,6 +113,16 @@ class ReviewService:
                 context=self.workspace.active_project_context,
             ))
             items.sort(key=review_sort_key)
+        return self.items_for_scope(items, scope)
+
+    @staticmethod
+    def items_for_scope(items, scope):
+        if scope == "source":
+            return [
+                it
+                for it in items
+                if it.category in SOURCE_REVIEW_CATEGORIES or it.source in ("gap", "verifier")
+            ]
         if scope == "translation":
             return [
                 it

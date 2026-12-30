@@ -61,7 +61,7 @@ _SHORT_PANTING_RE = re.compile(r"^[あぁいぃうぅえぇおぉはふっんー
 
 # Only immutable text checks are shared between refreshes. Timing, dismissals,
 # confidence, translation, and row ownership are always evaluated on the live data.
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=65536)
 def _has_language_anomaly(text: str) -> bool:
     return bool(
         has_garbled_unicode(text)
@@ -71,7 +71,7 @@ def _has_language_anomaly(text: str) -> bool:
     )
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=65536)
 def _has_inline_loop(text: str) -> bool:
     return bool(_INLINE_REPEAT_RE.search(text)) or looks_looping(text)
 
@@ -547,6 +547,7 @@ def build_review_queue(
     dismissed_ids: Optional[set] = None,
     error_revision: str = "",
     deduplicate_asr: bool = True,
+    track_has_translations: Optional[bool] = None,
 ) -> List[ReviewQueueItem]:
     """Assemble and prioritize all review items across translation, Shadow verifier, and gap scan."""
     items: List[ReviewQueueItem] = []
@@ -561,7 +562,7 @@ def build_review_queue(
     accepted_gap_ids = set()
     proposal_notes = live_proposal_notes(model_data or {})
     # An ignored row is not proof that translation has begun.
-    has_translations = any(
+    has_translations = track_has_translations if track_has_translations is not None else any(
         seg.get("review_status") != "ignored" and (seg.get("translated_subtitle") or "").strip()
         for seg in (model_data or {}).values()
     )

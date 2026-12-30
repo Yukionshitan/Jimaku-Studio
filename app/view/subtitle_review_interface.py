@@ -6,6 +6,7 @@ Chinese-context candidate comparison for non-source-language speakers.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -59,6 +60,7 @@ from qfluentwidgets import (
 
 from app.application.project_service import ProjectSwitchCancelled
 from app.common.config import cfg
+from app.application.review_queue_index import ReviewQueueIndex
 from app.common.signal_bus import signalBus
 from app.components.audition_controller import AuditionController
 from app.core.bk_asr.audio_clips import resolve_project_audio
@@ -69,6 +71,7 @@ from app.components.subtitle_edit_controls import (
     bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
     SubtitleExportMixin, prompt_shift_subtitle_rows,
 )
+from app.components.review_queue_table import _fmt_ms_short, render_queue_rows
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -189,16 +192,6 @@ def _semantic_agent_ids(items, incomplete):
                                and (it.source == "semantic" or it.priority == PRIORITY_HIGH)))
 
 
-def _fmt_ms_short(ms: int) -> str:
-    ms = max(0, int(ms))
-    total_s = ms // 1000
-    m, s = divmod(total_s, 60)
-    h, m = divmod(m, 60)
-    if h:
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
-
-
 _PRIORITY_TONES = {
     PRIORITY_HIGH: "danger",
     PRIORITY_MEDIUM: "warning",
@@ -245,6 +238,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.edit_service = workspace.edit_service
         self.project_service = workspace.project_service
         self.review_service = workspace.review_service
+        self._queue_index = ReviewQueueIndex(self.review_service)
 
         self._queue_filter = "all"
         self._draft_time = ""
@@ -253,6 +247,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self._merged_repetition_dismissals = {}
         self._same_cause_repetition_dismissals: dict[str, str] = {}
         self._queue_refresh_pending = False
+        self._queue_batch_depth = 0
         self._syncing_selection = False
         self._all_items: List[ReviewQueueItem] = []
         self._auto_gap_cache = {}
@@ -1496,7 +1491,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             return
         if is_data_edit:
             self.workspace.dirty = True
-        self._refresh_queue()
+        changed = (top_left.row(), bottom_right.row()) if is_data_edit else None
+        self._refresh_queue(changed_rows=changed)
 
     def update_empty_state(self) -> None:
         self.empty_state.setVisible(self.model.rowCount() == 0)
@@ -1733,14 +1729,33 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self._selected_item = None
         self._populate_queue_table()
 
-    def _refresh_queue(self) -> None:
-        if self.workspace.replacing_project_rows or self._is_tab_sleeping():
+    @contextmanager
+    def _batch_queue_refresh(self):
+        """Coalesce synchronous signals, without delaying reads to the next event loop."""
+        self._queue_batch_depth += 1
+        try:
+            yield
+        finally:
+            self._queue_batch_depth -= 1
+            if not self._queue_batch_depth and not self._is_tab_sleeping():
+                self.flush_pending_refresh()
+
+    def flush_pending_refresh(self) -> None:
+        if self._queue_refresh_pending:
+            self._refresh_queue(force=True)
+
+    def _refresh_queue(self, *, changed_rows=None, force=False) -> None:
+        if self.workspace.replacing_project_rows or (
+            not force and (self._queue_batch_depth or self._is_tab_sleeping())
+        ):
             self._queue_refresh_pending = True
             return
+        if self._queue_refresh_pending:
+            changed_rows = None
         self._queue_refresh_pending = False
-        self._all_items = self.review_service.build_queue(scope=self._review_scope)
+        self._all_items, complete = self._queue_index.refresh(self._review_scope, changed_rows)
         self._attach_gap_readings(self._all_items)
-        self._include_agent_advisories()
+        self._include_agent_advisories(complete)
         counts = self.model.review_counts()
         self.adopt_all_corrected_btn.setEnabled(counts["corrected"] > 0)
         self.adopt_all_corrected_btn.setText(
@@ -1754,17 +1769,15 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             if counts["untranslated"] > 0
             else self.tr("补翻未译行")
         )
-        self._populate_queue_table(preserve_selection=True)
+        self._populate_queue_table(preserve_selection=True, counts=counts)
 
-    def _include_agent_advisories(self) -> None:
+    def _include_agent_advisories(self, complete=None) -> None:
         advisories = self.workspace.agent_advisories
         if not advisories:
             return
         # A partial semantic pack can contain source alerts even on the translation tab.
         # Check against the complete queue before discarding a shared advisory.
-        present = {item.item_id: item for item in self._all_items}
-        if self._review_scope != "all" and any(iid not in present for iid in advisories):
-            present.update((item.item_id, item) for item in self.review_service.build_queue(scope="all"))
+        present = {item.item_id: item for item in (complete if complete is not None else self._all_items)}
         current_keys = {iid: item.dismissal_key or iid for iid, item in present.items() if not item.is_dismissed}
         context_hash = review_context_hash(self.workspace.active_project_context)
         by_sid = agent_row_keys(self.model._data)
@@ -1819,7 +1832,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             fold_acoustic_gaps=self.fold_acoustic_gaps_action.isChecked(),
         )
 
-    def _populate_queue_table(self, *, preserve_selection=False) -> None:
+    def _populate_queue_table(self, *, preserve_selection=False, counts=None) -> None:
         selected = {it.item_id for it in self._selected_queue_items()} if preserve_selection else set()
         scroll = self.queue_table.verticalScrollBar().value()
         has_scan = self.workspace.semantic_report is not None
@@ -1858,7 +1871,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             unlockable_count=unlockable_count,
             incomplete=incomplete,
             pending_high=high_cnt,
-            untranslated_count=self.model.review_counts().get("untranslated", 0),
+            untranslated_count=(counts if counts is not None else self.model.review_counts()).get("untranslated", 0),
         )
         self.filter_semantic_btn.setText(self.tr(f"语义疑点 ({semantic_count})"))
         self.filter_semantic_btn.setVisible(has_scan)
@@ -1944,59 +1957,11 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.select_high_queue_btn.setText(self.tr(f"选高优先 ({vis_high_cnt})"))
         self.select_all_queue_btn.setVisible(len(items) >= 2 and self._queue_filter != "delivery_history")
         self.select_all_queue_btn.setText(self.tr("全选"))
-        m_font = mono_font(11)
-        # Compare rendered values only. The live items and inspector still refresh on every change.
-        previous_keys = self._queue_render_keys
-        render_keys = []
-        self._queue_render_keys = []
-        self.queue_table.blockSignals(True)
-        self.queue_table.setUpdatesEnabled(False)
-        try:
-            self.queue_table.clearSelection()
-            self.queue_table.setRowCount(len(items))
-            restore_row = -1
-            for r, item in enumerate(items):
-                if item.item_id == prev_id:
-                    restore_row = r
-                key = (item.priority, item.start_ms, item.end_ms, item.title, item.plain_reason,
-                       item.source, item.official_text, item.translated_text, item.candidate_a_text,
-                       item.candidate_b_text, item.candidate_b_label, item.candidate_b_is_correction)
-                render_keys.append(key)
-                if r < len(previous_keys) and previous_keys[r] == key:
-                    continue
-                prio_cell = QTableWidgetItem("记录" if item.source == "receipt" else PRIORITY_LABELS.get(item.priority, item.priority))
-                prio_cell.setTextAlignment(Qt.AlignCenter)
-                self._apply_priority_colors(prio_cell, item.priority)
-                self.queue_table.setItem(r, 0, prio_cell)
-
-                ts_cell = QTableWidgetItem("—" if item.source == "receipt" and not item.segment_id else _fmt_ms_short(item.start_ms))
-                ts_cell.setFont(m_font)
-                ts_cell.setToolTip(_fmt_ms_short(item.start_ms) + " – " + _fmt_ms_short(item.end_ms))
-                ts_cell.setTextAlignment(Qt.AlignCenter)
-                self.queue_table.setItem(r, 1, ts_cell)
-
-                title_cell = QTableWidgetItem(item.title)
-                title_cell.setToolTip(f"{review_method(item)} · {item.plain_reason}")
-                self.queue_table.setItem(r, 2, title_cell)
-
-                preview = item.preview_text() or "（无文本）"
-                prev_cell = QTableWidgetItem(preview)
-                prev_cell.setToolTip(preview)
-                self.queue_table.setItem(r, 3, prev_cell)
-            self._queue_render_keys = render_keys
-            if restore_row >= 0:
-                target = restore_row
-            elif 0 <= prev_visual_row < len(items):
-                target = prev_visual_row
-            elif items and prev_visual_row >= len(items):
-                target = len(items) - 1
-            else:
-                target = 0
-            if items and prev_manual_row < 0:
-                self.queue_table.setCurrentCell(target, self._queue_focus_column)
-        finally:
-            self.queue_table.setUpdatesEnabled(True)
-            self.queue_table.blockSignals(False)
+        target, self._queue_render_keys = render_queue_rows(
+            self.queue_table, items, self._queue_render_keys, prev_id=prev_id,
+            prev_visual_row=prev_visual_row, prev_manual_row=prev_manual_row,
+            focus_column=self._queue_focus_column, apply_colors=self._apply_priority_colors,
+        )
 
         if len(selected) > 1:
             remaining = [i for i, item in enumerate(items) if item.item_id in selected]
@@ -3193,7 +3158,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if self.is_processing:
             return 0
         self._commit_subtitle_editor()
-        changed = self.edit_service.mark_ignored(rows, dismissals=dismissals)
+        with self._batch_queue_refresh():
+            changed = self.edit_service.mark_ignored(rows, dismissals=dismissals)
         if changed:
             InfoBar.success(
                 self.tr("已标为免译/拟声"),
@@ -3956,19 +3922,20 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         items = [item for item in self._selected_queue_items() if item.source != "manual"]
         if not items:
             return 0
-        keys: List[str] = []
-        gaps = []
-        for item in items:
-            adv = self.review_service.dismiss_advisory(item.item_id)
-            batch_id = str(adv.get("batch_id") or "") if adv else ""
-            dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
-            keys.append(dismiss_key)
-            rep_key = self._same_cause_repetition_dismissals.get(item.item_id)
-            if rep_key and rep_key != dismiss_key and rep_key not in keys:
-                keys.append(rep_key)
-            if item.source == "gap" and item.gap_id:
-                gaps.append((item.gap_id, item.raw_ref))
-        added = self.review_service.dismiss_review_items(keys, gaps=gaps)
+        with self._batch_queue_refresh():
+            keys: List[str] = []
+            gaps = []
+            for item in items:
+                adv = self.review_service.dismiss_advisory(item.item_id)
+                batch_id = str(adv.get("batch_id") or "") if adv else ""
+                dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
+                keys.append(dismiss_key)
+                rep_key = self._same_cause_repetition_dismissals.get(item.item_id)
+                if rep_key and rep_key != dismiss_key and rep_key not in keys:
+                    keys.append(rep_key)
+                if item.source == "gap" and item.gap_id:
+                    gaps.append((item.gap_id, item.raw_ref))
+            added = self.review_service.dismiss_review_items(keys, gaps=gaps)
         if added:
             InfoBar.info(
                 self.tr("已批量忽略"),
@@ -4378,6 +4345,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         )
 
     def _agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]], *, semantic_only=False) -> dict:
+        self.flush_pending_refresh()
         # Legacy and newly inserted rows may not have received an ID through project loading yet.
         missing_ids = [row for row in self.model._data.values() if not row.get("segment_id")]
         for row in missing_ids:
@@ -4697,30 +4665,32 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             InfoBar.info(self.tr("Agent 裁判"), self.tr("裁决列表为空，未修改字幕"), duration=3000, parent=self)
             return 0
 
+        self.flush_pending_refresh()
         current_items = self._all_items
         if any(requires_review_audio(it) for it in manifest_items):
             current_items = self.review_service.build_queue(scope="all")
-        outcome = self.review_service.apply_agent_bundle(
-            manifest_items,
-            bundle,
-            pack_dir=pack_dir,
-            project_id=project_id,
-            target_language=target_language,
-            current_alert_keys={
-                item.item_id: item.dismissal_key or item.item_id
-                for item in current_items
-                if item.source != "agent" and not item.is_dismissed
-            },
-            auto_apply_confidences=auto_apply_confidences,
-            allow_destructive_on_user_edited=allow_destructive_on_user_edited,
-            allow_protected_semantic=allow_protected_semantic,
-            **({"protected_batch_ids": protected_batch_ids} if protected_batch_ids is not None else {}),
-        )
-        summary = outcome.summary
-        if not outcome.applied_changes:
-            if outcome.advisories_changed:
-                self._invalidate_agent_undo()
-            self._refresh_queue()
+        with self._batch_queue_refresh():
+            outcome = self.review_service.apply_agent_bundle(
+                manifest_items,
+                bundle,
+                pack_dir=pack_dir,
+                project_id=project_id,
+                target_language=target_language,
+                current_alert_keys={
+                    item.item_id: item.dismissal_key or item.item_id
+                    for item in current_items
+                    if item.source != "agent" and not item.is_dismissed
+                },
+                auto_apply_confidences=auto_apply_confidences,
+                allow_destructive_on_user_edited=allow_destructive_on_user_edited,
+                allow_protected_semantic=allow_protected_semantic,
+                **({"protected_batch_ids": protected_batch_ids} if protected_batch_ids is not None else {}),
+            )
+            summary = outcome.summary
+            if not outcome.applied_changes:
+                if outcome.advisories_changed:
+                    self._invalidate_agent_undo()
+                self._refresh_queue()
 
         self._sync_agent_undo_controls()
         brief = summary.format_brief()
@@ -4942,7 +4912,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         rows_list = list(rows)
         skip_high_risk = skip_high_risk or len(rows_list) > 1
         skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
-        updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
+        with self._batch_queue_refresh():
+            updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
         if updated and skipped:
             InfoBar.warning(
                 self.tr("已采用安全校正原文"),
@@ -5281,6 +5252,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
                 if not editor.isHidden():
                     self.subtitle_table.commitData(editor)
                     self.subtitle_table.closeEditor(editor, QAbstractItemDelegate.NoHint)
+        self.flush_pending_refresh()
 
     def on_file_select(self) -> None:
         if self.is_processing:

@@ -1132,9 +1132,7 @@ class GlossaryWorkbenchWidget(QWidget):
             return
         self._loading_ui = True
         try:
-            self.extract_now_btn.setEnabled(not self._using_global_scope and not (
-                self._extract_thread and self._extract_thread.isRunning()
-            ))
+            self.extract_now_btn.setEnabled(not self._using_global_scope and self._extract_thread is None)
             self.extract_now_btn.setToolTip(
                 self.tr("请先在主页加载字幕，并在上方切换到「当前项目」后再提取")
                 if self._using_global_scope
@@ -1416,7 +1414,9 @@ class GlossaryWorkbenchWidget(QWidget):
         )
 
     def _cancel_extraction(self):
-        if self._extract_thread is not None and self._extract_thread.isRunning():
+        # A finished worker can still have results queued for GUI delivery. Keep
+        # the operation cancellable until _on_extract_finished releases it.
+        if self._extract_thread is not None:
             self.cancel_extract_btn.setEnabled(False)
             self.extract_status_label.setText(self.tr("正在取消术语提取，请稍候…"))
             self._extract_thread.stop()
@@ -1506,7 +1506,7 @@ class GlossaryWorkbenchWidget(QWidget):
                 parent=self,
             )
             return
-        if self._extract_thread is not None and self._extract_thread.isRunning():
+        if self._extract_thread is not None:
             return
 
         rejected = [e.source for e in self._glossary_entries if e.normalized_status() == "rejected"]
@@ -1771,8 +1771,9 @@ class GlossaryWorkbenchWidget(QWidget):
         return True
 
     def stop_background_tasks(self):
-        if self._extract_thread is not None and self._extract_thread.isRunning():
+        if self._extract_thread is not None:
             self._extract_thread.stop()
-            self._extract_thread.wait(1500)
+            if self._extract_thread.isRunning():
+                self._extract_thread.wait(1500)
         self.glossary_guide_label.show()
         self.extract_progress_card.hide()

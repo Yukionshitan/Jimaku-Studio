@@ -35,7 +35,7 @@ class GlossaryResultOrderTests(IsolatedQtTestCase):
         page._glossary_entries = [GlossaryEntry("横浜", "OLD", status="user_verified")]
         page.refresh_stats_only()
 
-    def run_case(self, *, cancel=False, commit_first=False):
+    def run_case(self, *, cancel=False, finish_before_cancel=False, commit_first=False):
         page = self.page
         release = threading.Event()
         emitted = threading.Event()
@@ -65,7 +65,12 @@ class GlossaryResultOrderTests(IsolatedQtTestCase):
                 self.assertTrue(emitted.wait(5))
                 if cancel:
                     # The worker has emitted. The GUI event loop has not processed the result yet.
-                    self.assertTrue(worker.isRunning())
+                    if finish_before_cancel:
+                        finish.set()
+                        self.assertTrue(worker.wait(5000))
+                        self.assertFalse(worker.isRunning())
+                    else:
+                        self.assertTrue(worker.isRunning())
                     page._cancel_extraction()
                     self.assertTrue(worker.cancel_token.event.is_set())
                 self.app.processEvents()
@@ -92,6 +97,9 @@ class GlossaryResultOrderTests(IsolatedQtTestCase):
 
     def test_cancel_after_emit_before_gui_delivery_drops_result(self):
         self.assertEqual(self.run_case(cancel=True), {"横浜": "OLD"})
+
+    def test_cancel_after_thread_exit_still_drops_undelivered_result(self):
+        self.assertEqual(self.run_case(cancel=True, finish_before_cancel=True), {"横浜": "OLD"})
 
 
 if __name__ == "__main__":

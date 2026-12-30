@@ -94,7 +94,7 @@ def _setup_header_actions(page: SubtitleReviewInterface) -> None:
     export_all_action.triggered.connect(page.on_export_all_layouts_clicked)
     save_menu.addAction(export_all_action)
     page.burn_in_action = Action(FIF.VIDEO, page.tr("确认并压制视频…"))
-    page.burn_in_action.triggered.connect(lambda: page.confirm_and_proceed_to_synthesis(burn_in=True))
+    page.burn_in_action.triggered.connect(lambda: page.row_actions.confirm_and_proceed_to_synthesis(burn_in=True))
     save_menu.addAction(page.burn_in_action)
     save_template = Action(text=page.tr("另存为系列术语表…"))
     save_template.triggered.connect(page._export_series_template)
@@ -108,7 +108,7 @@ def _setup_header_actions(page: SubtitleReviewInterface) -> None:
 
     page.burn_in_btn = TransparentPushButton(FIF.VIDEO, page.tr("确认并压制"), page)
     page.burn_in_btn.setToolTip(page.tr("保存当前 OCR 字幕并压制到新视频，不更改默认合成设置"))
-    page.burn_in_btn.clicked.connect(lambda: page.confirm_and_proceed_to_synthesis(burn_in=True))
+    page.burn_in_btn.clicked.connect(lambda: page.row_actions.confirm_and_proceed_to_synthesis(burn_in=True))
     page.burn_in_btn.hide()
     page.page_header.actions.addWidget(page.burn_in_btn)
 
@@ -118,7 +118,7 @@ def _setup_header_actions(page: SubtitleReviewInterface) -> None:
     )
     page.confirm_synthesis_btn.setFixedHeight(CONTROL_HEIGHT)
     page.confirm_synthesis_btn.setToolTip(page.tr("同步保存当前字幕修改并进入视频合成"))
-    page.confirm_synthesis_btn.clicked.connect(page.confirm_and_proceed_to_synthesis)
+    page.confirm_synthesis_btn.clicked.connect(page.row_actions.confirm_and_proceed_to_synthesis)
     page.page_header.actions.addWidget(page.confirm_synthesis_btn)
 
 
@@ -137,7 +137,7 @@ def _setup_workflow_guide_bar(page: SubtitleReviewInterface) -> None:
     page.delivery_filter.setToolTip(page.tr("按交付问题筛选下方清单，点「全部」返回"))
     page.delivery_menu = RoundMenu(parent=page.delivery_filter)
     page.delivery_filter.setMenu(page.delivery_menu)
-    page.delivery_filter.clicked.connect(page._prepare_delivery_menu)
+    page.delivery_filter.clicked.connect(page.inspector.prepare_delivery_menu)
     page.guide_step2_label.setWordWrap(True)
     page.guide_step2_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     for lbl in (page.guide_step1_label, page.guide_step2_label):
@@ -149,14 +149,14 @@ def _setup_workflow_guide_bar(page: SubtitleReviewInterface) -> None:
     page.guide_ignore_vocals_btn.setFixedHeight(24)
     setFont(page.guide_ignore_vocals_btn, 11)
     page.guide_ignore_vocals_btn.setToolTip(page.tr("将纯拟声/重复叹词行标为免译，跳过后续翻译与复核"))
-    page.guide_ignore_vocals_btn.clicked.connect(page.ignore_vocal_loops)
+    page.guide_ignore_vocals_btn.clicked.connect(page.row_actions.ignore_vocal_loops)
     page.guide_ignore_vocals_btn.hide()
 
     page.guide_jump_overlong_btn = TransparentPushButton(FIF.CUT, page.tr("定位超长段"), page.workflow_guide_bar)
     page.guide_jump_overlong_btn.setFixedHeight(24)
     setFont(page.guide_jump_overlong_btn, 11)
     page.guide_jump_overlong_btn.setToolTip(page.tr("依次跳转到 ≥7 秒的超长字幕行，可在右侧直接点「智能拆句」"))
-    page.guide_jump_overlong_btn.clicked.connect(page._jump_to_next_overlong_row)
+    page.guide_jump_overlong_btn.clicked.connect(page.relisten.jump_to_next_overlong_row)
     page.guide_jump_overlong_btn.hide()
 
     guide_layout.addWidget(page.guide_step1_label)
@@ -180,27 +180,27 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.open_file_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.open_file_button, 12)
     page.open_file_button.setToolTip(page.tr("打开字幕文件直接审校 (SRT / ASS / VTT)"))
-    page.open_file_button.clicked.connect(page.on_file_select)
+    page.open_file_button.clicked.connect(page.row_actions.on_file_select)
     bar_layout.addWidget(page.open_file_button)
 
     page.open_folder_button = TransparentToolButton(FIF.FOLDER, page.command_bar)
     page.open_folder_button.setFixedSize(COMPACT_CONTROL_HEIGHT, COMPACT_CONTROL_HEIGHT)
     page.open_folder_button.setToolTip(page.tr("打开字幕所在文件夹"))
-    page.open_folder_button.clicked.connect(page.on_open_folder_clicked)
+    page.open_folder_button.clicked.connect(page.row_actions.on_open_folder_clicked)
     bar_layout.addWidget(page.open_folder_button)
 
     page.gap_scan_button = SoftToggleButton(
         FIF.HEADPHONE, page.tr("漏句复查"), page.command_bar, tone="success", compact=True, checkable=False
     )
     page.gap_scan_button.setToolTip(page.tr("扫描字幕空档中的人声并双模型复听补漏，结果直接汇入下方核查清单"))
-    page.gap_scan_button.clicked.connect(page.start_gap_scan)
+    page.gap_scan_button.clicked.connect(page.relisten.start_gap_scan)
     bar_layout.addWidget(page.gap_scan_button)
 
     page.shadow_audit_button = SoftToggleButton(
         FIF.SEARCH, page.tr("异常核查"), page.command_bar, tone="info", compact=True, checkable=False
     )
     page.shadow_audit_button.setToolTip(page.tr("加载/刷新 ASR Shadow 异常诊断（识别错误、幻觉、超长对齐）"))
-    page.shadow_audit_button.clicked.connect(page.refresh_shadow_diagnostics)
+    page.shadow_audit_button.clicked.connect(page.relisten.refresh_shadow_diagnostics)
     bar_layout.addWidget(page.shadow_audit_button)
     page.semantic_scan_btn = SoftToggleButton(
         FIF.SEARCH, page.tr("AI 语义体检"), page.command_bar, tone="accent", compact=True, checkable=False
@@ -226,7 +226,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.unlock_protected_advisories_btn.setToolTip(
         page.tr("一键解锁并应用本批高把握且已听原声的受保护行建议（支持一键撤销）")
     )
-    page.unlock_protected_advisories_btn.clicked.connect(page._confirm_unlockable_agent_advisories)
+    page.unlock_protected_advisories_btn.clicked.connect(page.agent.confirm_unlockable_agent_advisories)
     page.unlock_protected_advisories_btn.hide()
     bar_layout.addWidget(page.unlock_protected_advisories_btn)
 
@@ -236,14 +236,14 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.batch_relisten_button.setToolTip(
         page.tr("默认只用千问 Qwen3-ASR 重听有原声疑点的行。可在列表中调整范围")
     )
-    page.batch_relisten_button.clicked.connect(page.open_batch_relisten_picker)
+    page.batch_relisten_button.clicked.connect(page.relisten.open_batch_relisten_picker)
     bar_layout.addWidget(page.batch_relisten_button)
 
     page.adopt_all_corrected_btn = TransparentPushButton(FIF.ACCEPT, page.tr("采纳全部校正原文"), page.command_bar)
     page.adopt_all_corrected_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.adopt_all_corrected_btn, 12)
     page.adopt_all_corrected_btn.setEnabled(False)
-    page.adopt_all_corrected_btn.clicked.connect(page.adopt_all_corrected_rows)
+    page.adopt_all_corrected_btn.clicked.connect(page.row_actions.adopt_all_corrected_rows)
     bar_layout.addWidget(page.adopt_all_corrected_btn)
 
     page.translate_untranslated_btn = TransparentPushButton(
@@ -251,7 +251,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     )
     page.translate_untranslated_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.translate_untranslated_btn, 12)
-    page.translate_untranslated_btn.clicked.connect(page.retranslate_untranslated_rows)
+    page.translate_untranslated_btn.clicked.connect(page.row_actions.retranslate_untranslated_rows)
     page.translate_untranslated_btn.hide()
     bar_layout.addWidget(page.translate_untranslated_btn)
 
@@ -277,7 +277,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     find_action.triggered.connect(lambda: page.find_subtitle_shortcut.activated.emit())
     bulk_menu.addAction(find_action)
     page.shadow_report_action = Action(FIF.DOCUMENT, page.tr("查看完整异常报告"), page)
-    page.shadow_report_action.triggered.connect(page.open_shadow_verifier_dialog)
+    page.shadow_report_action.triggered.connect(page.relisten.open_shadow_verifier_dialog)
     bulk_menu.addAction(page.shadow_report_action)
     sample = Action(FIF.SEARCH, page.tr("漏检抽查（未标记字幕）"), page)
     sample.triggered.connect(lambda: page._set_queue_filter("delivery_sample"))
@@ -290,7 +290,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     bulk_menu.addSeparator()
 
     ignore_vocals = Action(FIF.MUTE, page.tr("标记重复拟声为免译"), page)
-    ignore_vocals.triggered.connect(page.ignore_vocal_loops)
+    ignore_vocals.triggered.connect(page.row_actions.ignore_vocal_loops)
     bulk_menu.addAction(ignore_vocals)
 
     page.fold_secondary_asr_action = Action(page.tr("暂藏轻声和长跨度提示"), page)
@@ -319,11 +319,11 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     import_review.triggered.connect(lambda: page.import_agent_decisions(choose_file=True))
     page.agent_menu.addAction(import_review)
     page.resume_local_action = Action(FIF.MICROPHONE, page.tr("停止等待裁决，改为本地核查"), page)
-    page.resume_local_action.triggered.connect(page._resume_local_review)
+    page.resume_local_action.triggered.connect(page.agent.resume_local_review)
     page.agent_menu.addAction(page.resume_local_action)
     page.agent_undo_action = Action(FIF.HISTORY, page.tr("撤销上次外部核查修改"), page)
     page.agent_undo_action.setEnabled(False)
-    page.agent_undo_action.triggered.connect(page.undo_last_agent_review)
+    page.agent_undo_action.triggered.connect(page.agent.undo_last_agent_review)
     page.agent_menu.addAction(page.agent_undo_action)
     page.agent_menu.addSeparator()
     run_review = Action(FIF.PLAY, page.tr("运行 CLI 核查（自动应用高置信裁决）"), page)
@@ -334,7 +334,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.semantic_cli_action.setEnabled(False)
     page.agent_menu.addAction(page.semantic_cli_action)
     configure_review = Action(FIF.SETTING, page.tr("配置外部核查工具"), page)
-    configure_review.triggered.connect(page.open_agent_review_config)
+    configure_review.triggered.connect(page.agent.open_agent_review_config)
     page.agent_menu.addAction(configure_review)
     bulk_menu.addMenu(page.agent_menu)
 
@@ -342,7 +342,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.glossary_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.glossary_btn, 12)
     page.glossary_btn.setToolTip(page.tr("打开当前项目的术语表与禁翻表管理页"))
-    page.glossary_btn.clicked.connect(page._open_glossary_workbench)
+    page.glossary_btn.clicked.connect(page.row_actions.open_glossary_workbench)
     bar_layout.addWidget(page.glossary_btn)
 
     page.bulk_review_btn = TransparentDropDownPushButton(page.tr("更多工具"), page.command_bar, FIF.MORE)
@@ -434,7 +434,7 @@ def _setup_compact_review_actions(page: SubtitleReviewInterface) -> None:
     row.setContentsMargins(0, 0, 0, 0)
     actions = (
         (FIF.VOLUME, page.tr("试听"), page._audition_selected_item),
-        (FIF.SYNC, page.tr("重译"), page._retranslate_selected_item_row),
+        (FIF.SYNC, page.tr("重译"), page.row_actions.retranslate_selected_item_row),
         (FIF.UP, page.tr("上一条"), lambda: page._next_review_item(-1)),
         (FIF.DOWN, page.tr("下一条待审"), lambda: page._next_review_item()),
     )
@@ -494,7 +494,7 @@ def _setup_subtitle_table(page: SubtitleReviewInterface) -> None:
         QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
     )
     page.subtitle_table.setContextMenuPolicy(Qt.CustomContextMenu)
-    page.subtitle_table.customContextMenuRequested.connect(page.show_context_menu)
+    page.subtitle_table.customContextMenuRequested.connect(page.row_actions.show_context_menu)
     page.subtitle_table.installEventFilter(page)
     page.subtitle_table.setMinimumHeight(140)
 
@@ -538,7 +538,7 @@ def _setup_queue_card(page: SubtitleReviewInterface) -> None:
     page.select_high_queue_btn.setFixedHeight(24)
     setFont(page.select_high_queue_btn, 11)
     page.select_high_queue_btn.setToolTip(page.tr("一键选中当前筛选清单中的所有高优先项，便于直接批量重听或批量处理"))
-    page.select_high_queue_btn.clicked.connect(page._select_high_priority_queue_items)
+    page.select_high_queue_btn.clicked.connect(page.inspector.select_high_priority_queue_items)
     page.select_high_queue_btn.hide()
     q_header.addWidget(page.select_high_queue_btn)
 
@@ -546,7 +546,7 @@ def _setup_queue_card(page: SubtitleReviewInterface) -> None:
     page.select_all_queue_btn.setFixedHeight(24)
     setFont(page.select_all_queue_btn, 11)
     page.select_all_queue_btn.setToolTip(page.tr("全选当前筛选出的核查项以批量处理（也支持 Ctrl / Shift 多选）"))
-    page.select_all_queue_btn.clicked.connect(page._toggle_select_all_queue)
+    page.select_all_queue_btn.clicked.connect(page.inspector.toggle_select_all_queue)
     page.select_all_queue_btn.hide()
     q_header.addWidget(page.select_all_queue_btn)
     queue_layout.addLayout(q_header)
@@ -566,7 +566,7 @@ def _setup_queue_card(page: SubtitleReviewInterface) -> None:
     page.queue_table.setAlternatingRowColors(True)
     page.queue_table.setWordWrap(True)
     page.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
-    page.queue_table.customContextMenuRequested.connect(page.show_queue_context_menu)
+    page.queue_table.customContextMenuRequested.connect(page.inspector.show_queue_context_menu)
     page.queue_table.installEventFilter(page)
     page.queue_table.verticalHeader().hide()
     page.queue_table.verticalHeader().setDefaultSectionSize(44)
@@ -579,8 +579,8 @@ def _setup_queue_card(page: SubtitleReviewInterface) -> None:
     page.queue_table.setColumnWidth(1, 98)
     page.queue_table.setColumnWidth(2, 140)
     apply_table_polish(page.queue_table, radius=RADIUS_MD)
-    page.queue_table.itemSelectionChanged.connect(page._on_queue_selection_changed)
-    page.queue_table.currentCellChanged.connect(page._on_queue_current_cell_changed)
+    page.queue_table.itemSelectionChanged.connect(page.inspector.on_queue_selection_changed)
+    page.queue_table.currentCellChanged.connect(page.inspector.on_queue_current_cell_changed)
     queue_layout.addWidget(page.queue_table, 1)
     page.bottom_splitter.addWidget(page.queue_card)
 
@@ -668,15 +668,15 @@ def _setup_batch_actions(page: SubtitleReviewInterface, root_ins_layout: QVBoxLa
         setFont(btn, 12)
         batch_btn_layout.addWidget(btn)
 
-    page.batch_adopt_btn.clicked.connect(page.adopt_selected_queue_corrections)
-    page.batch_reject_btn.clicked.connect(page.reject_selected_queue_corrections)
-    page.batch_clear_note_btn.clicked.connect(page.clear_selected_queue_notes)
-    page.batch_retranslate_btn.clicked.connect(page.retranslate_selected_queue_items)
-    page.batch_relisten_queue_btn.clicked.connect(page.retranscribe_selected_queue_items)
-    page.batch_ignore_btn.clicked.connect(page.ignore_selected_queue_items)
-    page.batch_dismiss_btn.clicked.connect(page.dismiss_selected_queue_items)
-    page.batch_delete_btn.clicked.connect(page.delete_selected_queue_items)
-    page.batch_clear_sel_btn.clicked.connect(page._clear_queue_multi_selection)
+    page.batch_adopt_btn.clicked.connect(page.row_actions.adopt_selected_queue_corrections)
+    page.batch_reject_btn.clicked.connect(page.row_actions.reject_selected_queue_corrections)
+    page.batch_clear_note_btn.clicked.connect(page.row_actions.clear_selected_queue_notes)
+    page.batch_retranslate_btn.clicked.connect(page.row_actions.retranslate_selected_queue_items)
+    page.batch_relisten_queue_btn.clicked.connect(page.row_actions.retranscribe_selected_queue_items)
+    page.batch_ignore_btn.clicked.connect(page.row_actions.ignore_selected_queue_items)
+    page.batch_dismiss_btn.clicked.connect(page.row_actions.dismiss_selected_queue_items)
+    page.batch_delete_btn.clicked.connect(page.row_actions.delete_selected_queue_items)
+    page.batch_clear_sel_btn.clicked.connect(page.inspector.clear_queue_multi_selection)
 
     batch_layout.addWidget(page.batch_actions_widget)
     batch_layout.addWidget(HorizontalSeparator(page.batch_selection_panel))
@@ -734,12 +734,12 @@ def _setup_item_details(page: SubtitleReviewInterface, root_ins_layout: QVBoxLay
     page.gap_adopt_whisper_btn = TransparentPushButton(page.tr("用 Whisper"), page.gap_editor_row)
     page.gap_adopt_whisper_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.gap_adopt_whisper_btn, 11)
-    page.gap_adopt_whisper_btn.clicked.connect(lambda: page._fill_gap_candidate("whisper"))
+    page.gap_adopt_whisper_btn.clicked.connect(lambda: page.relisten.fill_gap_candidate("whisper"))
     gap_ed_layout.addWidget(page.gap_adopt_whisper_btn)
     page.gap_adopt_qwen_btn = TransparentPushButton(page.tr("用 Qwen"), page.gap_editor_row)
     page.gap_adopt_qwen_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
     setFont(page.gap_adopt_qwen_btn, 11)
-    page.gap_adopt_qwen_btn.clicked.connect(lambda: page._fill_gap_candidate("qwen"))
+    page.gap_adopt_qwen_btn.clicked.connect(lambda: page.relisten.fill_gap_candidate("qwen"))
     gap_ed_layout.addWidget(page.gap_adopt_qwen_btn)
     page.gap_editor_row.hide()
     ins_layout.addWidget(page.gap_editor_row)
@@ -837,16 +837,16 @@ def _setup_item_details(page: SubtitleReviewInterface, root_ins_layout: QVBoxLay
         act_layout.addWidget(btn)
 
     page.detail_audition_btn.clicked.connect(page._audition_selected_item)
-    page.detail_multipass_btn.clicked.connect(lambda _checked=False: page.start_inline_multipass_relisten(deep_whisper=False))
-    page.detail_split_cue_btn.clicked.connect(page.start_auto_split_selected_cue)
-    page.compare_chinese_btn.clicked.connect(page.compare_selected_item_in_chinese)
-    page.gap_add_translate_btn.clicked.connect(lambda: page._accept_selected_gap(translate_after=True))
-    page.gap_add_only_btn.clicked.connect(lambda: page._accept_selected_gap(translate_after=False))
-    page.detail_adopt_btn.clicked.connect(page._adopt_selected_item_correction)
-    page.detail_reject_btn.clicked.connect(page._reject_selected_item_correction)
-    page.detail_clear_note_btn.clicked.connect(page._clear_selected_item_note)
-    page.detail_retranslate_btn.clicked.connect(page._retranslate_selected_item_row)
-    page.detail_dismiss_btn.clicked.connect(page._dismiss_selected_item)
+    page.detail_multipass_btn.clicked.connect(lambda _checked=False: page.relisten.start_inline_multipass_relisten(deep_whisper=False))
+    page.detail_split_cue_btn.clicked.connect(page.relisten.start_auto_split_selected_cue)
+    page.compare_chinese_btn.clicked.connect(page.relisten.compare_selected_item_in_chinese)
+    page.gap_add_translate_btn.clicked.connect(lambda: page.relisten.accept_selected_gap(translate_after=True))
+    page.gap_add_only_btn.clicked.connect(lambda: page.relisten.accept_selected_gap(translate_after=False))
+    page.detail_adopt_btn.clicked.connect(page.row_actions.adopt_selected_item_correction)
+    page.detail_reject_btn.clicked.connect(page.row_actions.reject_selected_item_correction)
+    page.detail_clear_note_btn.clicked.connect(page.row_actions.clear_selected_item_note)
+    page.detail_retranslate_btn.clicked.connect(page.row_actions.retranslate_selected_item_row)
+    page.detail_dismiss_btn.clicked.connect(page.row_actions.dismiss_selected_item)
 
     ins_layout.addWidget(page.detail_actions_widget)
     root_ins_layout.addWidget(page.single_inspector_widget)

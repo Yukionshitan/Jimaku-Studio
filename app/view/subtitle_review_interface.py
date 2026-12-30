@@ -7,175 +7,66 @@ Chinese-context candidate comparison for non-source-language speakers.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from copy import deepcopy
-from dataclasses import replace
-import hashlib
-import json
 import os
-from pathlib import Path
-import subprocess
-import sys
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import QTime, QEvent, QItemSelectionModel, QModelIndex, QSignalBlocker, Qt, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QBrush, QKeySequence
+from PyQt5.QtCore import QEvent, QSignalBlocker, QTime, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemDelegate,
     QAbstractItemView,
     QApplication,
     QFileDialog,
-    QFrame,
-    QHBoxLayout,
     QHeaderView,
     QLineEdit,
     QMessageBox,
     QShortcut,
     QTableWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
-    Action,
-    BodyLabel,
-    CaptionLabel,
-    FluentIcon as FIF,
-    InfoBar,
-    InfoBarPosition,
-    PushButton,
-    RoundMenu,
-    TransparentPushButton,
-    setFont,
-)
+from qfluentwidgets import FluentIcon as FIF, InfoBar, InfoBarPosition
 
-from app.application.project_service import ProjectSwitchCancelled
-from app.common.config import cfg
 from app.application.review_queue_index import ReviewQueueIndex
+from app.common.config import cfg
 from app.common.signal_bus import signalBus
 from app.components.audition_controller import AuditionController
-from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.components.gap_review_dialog import GapReviewThread
-from app.components.review_dialog_coordinator import ReviewDialogCoordinator
-from app.components.review_delivery_filters import DELIVERY_FILTERS, delivery_groups
-from app.components.subtitle_edit_controls import (
-    bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
-    SubtitleExportMixin, prompt_shift_subtitle_rows,
-)
-from app.view.subtitle_review_actions import SubtitleReviewActionsMixin
-from app.view.subtitle_review_agent import SubtitleReviewAgentMixin, _semantic_agent_ids
-from app.view.subtitle_review_inspector import SubtitleReviewInspectorMixin, _PRIORITY_TONES
-from app.view.subtitle_review_relisten import SubtitleReviewRelistenMixin, _CURRENT_AUDIO
-from app.view.subtitle_review_ui import build_review_layout
-from app.components.review_queue_table import _fmt_ms_short, render_queue_rows
 from app.components.page_style import (
-    COMPACT_CONTROL_HEIGHT,
     DesignTokens,
     RADIUS_MD,
     _connect_theme_listener,
     apply_page_font,
     rgba_css,
 )
-from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
-from app.core.bk_asr.asr_verifier import deduplicate_against_gap_review
-from app.core.bk_asr.gap_review import (
-    gap_store_path,
-    load_gap_store,
-    replace_gap_scan_records,
-    save_gap_store,
-    sync_gap_records,
-)
-from app.core.bk_asr.relisten_groups import group_relisten_rows
-from app.core.bk_asr.row_retranscriber import RELISTEN_DISPLAY_MODES, QWEN_FAST_MODE
-from app.core.bk_asr.row_retranscriber import (
-    MultiPassCandidate,
-    MultiPassRowResult,
-    RowRetranscribeResult,
-    relisten_span_key,
-    with_verification_spans,
-)
-from app.core.bk_asr.gap_verifier import GapReviewCue
+from app.components.review_delivery_filters import DELIVERY_FILTERS
+from app.components.review_dialog_coordinator import ReviewDialogCoordinator
+from app.components.subtitle_edit_controls import SubtitleExportMixin, bind_subtitle_edit_shortcuts
+from app.components.subtitle_table_model import SubtitleTableModel
+from app.core.bk_asr.audio_clips import resolve_project_audio
+from app.core.bk_asr.row_retranscriber import MultiPassRowResult
 from app.core.entities import SupportedSubtitleFormats
-from app.core.subtitle_media import MEDIA_SUFFIXES, find_media, remember_media
-from app.core.subtitle_processor.agent_reviewer import (
-    AGENT_BACKEND_LABELS,
-    AGENT_CLI_CHUNK_SIZE,
-    AGENT_PACK_SCHEMA_VERSION,
-    AgentDecision,
-    AgentDecisionBundle,
-    AgentReviewPackInfo,
-    agent_alerts_match,
-    agent_dismissal_key,
-    agent_gap_matches,
-    agent_live_row_key,
-    agent_project_id,
-    agent_row_keys,
-    apply_agent_decisions_to_model_data,
-    default_agent_pack_dir,
-    is_row_protected_from_agent,
-    load_agent_decisions,
-    select_agent_review_items,
-    validate_agent_manifest_items,
-)
-from app.core.subtitle_processor.agent_review.models import requires_review_audio
-from app.core.storage.review_cleanup import managed_agent_roots
-from app.core.subtitle_processor.review_policy import (
-    deduplicate_row_alerts,
-    filter_review_items,
-    merge_repetition_alerts,
-    review_sort_key,
-)
-from app.core.subtitle_processor.review_detection import audio_observation, timing_evidence, validated_audio_checks
-from app.core.subtitle_processor.review_policy import review_method
-from app.core.subtitle_processor.semantic_review import semantic_readings, semantic_coverage
-from app.core.subtitle_processor.review_assistant import (
-    comparison_context,
-    CATEGORY_ALIGNMENT,
-    CATEGORY_MISSING,
-    CATEGORY_RECOGNITION,
-    CATEGORY_TRANSLATION,
-    is_chinese_target_language,
-    PRIORITY_HIGH,
-    PRIORITY_LABELS,
-    PRIORITY_LOW,
-    PRIORITY_MEDIUM,
-    PRIORITY_ORDER,
-    ReviewQueueItem,
-    effective_char_count,
-)
+from app.core.subtitle_processor.agent_reviewer import AgentReviewPackInfo
+from app.core.subtitle_processor.review_assistant import ReviewQueueItem
+from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.task_factory import TaskFactory, is_ocr_source
+from app.core.utils.video_utils import is_audio_only_media
+from app.thread.retranslate_rows_thread import RetranslateRowsThread
 from app.thread.review_threads import (
     AgentCliReviewThread,
     AgentPackExportThread,
     AutoSplitCueThread,
-    CompareCandidatesThread,
     MultiPassRetranscribeThread,
     SemanticScanThread,
     ShadowVerifierJobs,
 )
-from app.core.subtitle_processor.segment_identity import new_segment_id
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext, review_context_hash
-from app.core.subtitle_processor.translation_state import (
-    ProjectTranslationState,
-    StateConflictError,
-    load_review_subtitle,
-    remember_translation_project,
-)
-from app.components.subtitle_table_model import (
-    SubtitleTableModel,
-)
-from app.core.subtitle_workspace import SubtitleWorkspace
-from app.core.task_factory import TaskFactory, is_ocr_source
-from app.core.utils.get_subtitle_style import get_subtitle_style
-from app.core.utils.video_utils import is_audio_only_media
-from app.thread.retranslate_rows_thread import RetranslateRowsThread
+from app.view.subtitle_review_actions import SubtitleRowActions
+from app.view.subtitle_review_agent import AgentReviewController, _semantic_agent_ids
+from app.view.subtitle_review_inspector import ReviewInspector
+from app.view.subtitle_review_relisten import RelistenController, _CURRENT_AUDIO
+from app.view.subtitle_review_ui import build_review_layout
 
 
-class SubtitleReviewInterface(
-    QWidget,
-    SubtitleExportMixin,
-    SubtitleReviewAgentMixin,
-    SubtitleReviewRelistenMixin,
-    SubtitleReviewInspectorMixin,
-    SubtitleReviewActionsMixin,
-):
+class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
     """Dedicated `4 字幕核查` workbench uniting ASR anomaly/gap checks and translation QA."""
 
     finished = pyqtSignal(str, str)
@@ -220,22 +111,11 @@ class SubtitleReviewInterface(
         self._draft_time = ""
         self._compact_review = False
         self._table_visible_before_compact = True
-        self._merged_repetition_dismissals = {}
-        self._same_cause_repetition_dismissals: dict[str, str] = {}
         self._queue_refresh_pending = False
         self._queue_batch_depth = 0
-        self._syncing_selection = False
         self._all_items: List[ReviewQueueItem] = []
-        self._auto_gap_cache = {}
-        self._queue_render_keys = []
         self._visible_items: List[ReviewQueueItem] = []
         self._selected_item: Optional[ReviewQueueItem] = None
-        self._compare_cache: dict[str, tuple[tuple, str]] = {}
-        self._persisted_compare_cache: dict[str, str] = {}
-        self._compare_request: Optional[tuple[str, tuple, str, str]] = None
-        self._multipass_cache: dict[int, tuple[tuple, MultiPassRowResult]] = {}
-        self._persisted_relisten_cache: dict[str, MultiPassRowResult | RowRetranscribeResult] = {}
-        self._multipass_target: Optional[tuple[int, tuple]] = None
         self._audition_row = -1
         self._local_worker: Optional[
             GapReviewThread
@@ -246,18 +126,14 @@ class SubtitleReviewInterface(
             | AgentPackExportThread
             | SemanticScanThread
         ] = None
-        self._split_write_guards = None
-        self._split_target_item_id: str = ""
+        self.inspector = ReviewInspector(self)
+        self.relisten = RelistenController(self)
+        self.agent = AgentReviewController(self)
+        self.row_actions = SubtitleRowActions(self)
         self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
-        self._shadow_jobs.completed.connect(self._on_shadow_result)
-        self._pending_auto_review = None
-        self._notify_shadow = False
+        self._shadow_jobs.completed.connect(self.relisten.on_shadow_result)
         self._operation_generation = -1
-        self._retranslate_applied_count = 0
-        self._retranslate_rejected_count = 0
-        self._compare_worker: Optional[CompareCandidatesThread] = None
         self._last_bottom_error: str = ""
-        self._multipass_audio_signature = None
         self._owns_audition_controller = audition_controller is None
         self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-review-audition-"
@@ -273,7 +149,7 @@ class SubtitleReviewInterface(
         self._sync_original_audio_checkbox()
         self._refresh_confirm_action_text()
         self._refresh_save_state_label()
-        self._reload_persisted_relisten_cache(refresh_inspector=False)
+        self.relisten.reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
         apply_page_font(self)
 
@@ -421,7 +297,7 @@ class SubtitleReviewInterface(
         for r, item in enumerate(self._visible_items):
             cell = self.queue_table.item(r, 0)
             if cell is not None:
-                self._apply_priority_colors(cell, item.priority)
+                self.inspector.apply_priority_colors(cell, item.priority)
         self.subtitle_table.viewport().update()
 
     def _setup_signals(self) -> None:
@@ -430,22 +306,22 @@ class SubtitleReviewInterface(
         self.model.dataChanged.connect(self._on_model_data_changed)
         sel_model = self.subtitle_table.selectionModel()
         if sel_model is not None:
-            sel_model.currentRowChanged.connect(self._on_subtitle_row_changed)
-        self.subtitle_table.clicked.connect(lambda idx: self._on_subtitle_row_changed(idx))
+            sel_model.currentRowChanged.connect(self.inspector.on_subtitle_row_changed)
+        self.subtitle_table.clicked.connect(lambda idx: self.inspector.on_subtitle_row_changed(idx))
         self.workspace.project_about_to_change.connect(self._commit_subtitle_editor)
         self.workspace.project_loaded.connect(self._on_workspace_project_loaded)
         self.workspace.project_context_loaded.connect(self._sync_original_audio_checkbox)
         self.workspace.shadow_report_changed.connect(self._refresh_queue)
-        self.workspace.gap_scan_changed.connect(self._on_gap_review_changed)
+        self.workspace.gap_scan_changed.connect(self.relisten.on_gap_review_changed)
         self.workspace.review_state_changed.connect(self._refresh_queue)
-        self.workspace.relisten_cache_changed.connect(self._reload_persisted_relisten_cache)
-        self.workspace.gap_scan_changed.connect(self._invalidate_agent_undo)
-        self.workspace.review_state_changed.connect(self._invalidate_agent_undo)
-        self.workspace.shadow_report_changed.connect(self._invalidate_agent_undo)
+        self.workspace.relisten_cache_changed.connect(self.relisten.reload_persisted_relisten_cache)
+        self.workspace.gap_scan_changed.connect(self.agent.invalidate_agent_undo)
+        self.workspace.review_state_changed.connect(self.agent.invalidate_agent_undo)
+        self.workspace.shadow_report_changed.connect(self.agent.invalidate_agent_undo)
         self.workspace.processing_changed.connect(self._sync_processing_controls)
         self.workspace.dirty_changed.connect(lambda _: self._refresh_confirm_action_text())
         self.workspace.dirty_changed.connect(lambda _: self._refresh_save_state_label())
-        self.workspace.dirty_changed.connect(self._sync_agent_undo_controls)
+        self.workspace.dirty_changed.connect(self.agent.sync_agent_undo_controls)
 
         cfg.soft_subtitle.valueChanged.connect(self._refresh_confirm_action_text)
         cfg.need_video.valueChanged.connect(self._refresh_confirm_action_text)
@@ -470,7 +346,7 @@ class SubtitleReviewInterface(
 
         for key, callback in (("Alt+Up", lambda: self._next_review_item(-1)),
                               ("Alt+Down", self._next_review_item),
-                              ("Alt+Return", self._adopt_selected_item_correction)):
+                              ("Alt+Return", self.row_actions.adopt_selected_item_correction)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(callback)
@@ -507,48 +383,39 @@ class SubtitleReviewInterface(
         self._sync_original_audio_checkbox()
         self._refresh_confirm_action_text()
         sub_path = self.workspace.subtitle_path
-        self._reload_persisted_relisten_cache(refresh_inspector=False)
+        self.relisten.reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
         if sub_path:
             self._shadow_jobs.request()
 
     def _on_workspace_project_loaded(self, path: str) -> None:
-        if self._pending_auto_review is not None:
-            self.cancel_active_operation()
+        self.agent.cancel_pending_auto_review()
         if self._queue_filter in DELIVERY_FILTERS:
             self._queue_filter = "all"
             self.filter_all_btn.setChecked(True)
         self._draft_time = ""
         self._visible_items = []
         self._selected_item = None
-        self._queue_render_keys = []
+        self.inspector.queue_render_keys = []
         self.queue_table.clearSelection()
-        self._notify_shadow = False
         self._clear_persistent_error()
-        self._stop_comparison()
-        self._compare_cache.clear()
-        self._persisted_compare_cache = {}
-        self._multipass_cache.clear()
-        self._persisted_relisten_cache = {}
-        self._auto_gap_cache.clear()
+        self.relisten.reset_for_project()
         self.semantic_scan_btn.setToolTip(self._scan_tooltip)
-        self._multipass_target = None
-        self._multipass_audio_signature = None
         self.audition_controller.set_use_original_audio(False)
         self.stop_audition()
         self.update_empty_state()
         self._refresh_save_state_label()
-        self._sync_agent_undo_controls()
+        self.agent.sync_agent_undo_controls()
         if self._is_tab_sleeping():
             self._queue_refresh_pending = True
             return
         self._sync_original_audio_checkbox()
         self._refresh_confirm_action_text()
-        self._reload_persisted_relisten_cache(refresh_inspector=False)
+        self.relisten.reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
 
     def _on_model_changed(self, *_) -> None:
-        self._invalidate_agent_undo()
+        self.agent.invalidate_agent_undo()
         self.update_empty_state()
         self.stop_audition()
         self._refresh_queue()
@@ -556,7 +423,7 @@ class SubtitleReviewInterface(
     def _on_model_data_changed(self, top_left, bottom_right, roles) -> None:
         is_data_edit = (not roles) or (Qt.EditRole in roles)
         if is_data_edit:
-            self._invalidate_agent_undo()
+            self.agent.invalidate_agent_undo()
         timing_changed = top_left.column() == 0 and bottom_right.column() == 1
         if timing_changed and top_left.row() <= self._audition_row <= bottom_right.row():
             self.stop_audition()
@@ -830,8 +697,8 @@ class SubtitleReviewInterface(
         self._all_items, complete = self._queue_index.refresh(
             self._review_scope, changed_rows, complete=complete,
         )
-        self._attach_gap_readings(self._all_items)
-        self._include_agent_advisories(complete)
+        self.agent.attach_gap_readings(self._all_items)
+        self.agent.include_agent_advisories(complete)
         counts = self.model.review_counts()
         self.adopt_all_corrected_btn.setEnabled(counts["corrected"] > 0)
         self.adopt_all_corrected_btn.setText(
@@ -890,7 +757,7 @@ class SubtitleReviewInterface(
         if self.subtitle_table.currentIndex().column() in (0, 1):
             self._commit_subtitle_editor()
         if row is None:
-            row = self._current_row()
+            row = self.row_actions.current_row()
         pad_ms = 1500 if self.context_preview_checkbox.isChecked() else 300
         boost = self.boost_audio_checkbox.isChecked()
         started = self.audition_controller.play_row(
@@ -965,10 +832,10 @@ class SubtitleReviewInterface(
         if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_M:
             rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
             if len(rows) > 1:
-                self.merge_selected_rows(rows)
+                self.row_actions.merge_selected_rows(rows)
             event.accept()
         elif event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_R:
-            queue_rows = self._editable_rows_from_items(self._selected_queue_items())
+            queue_rows = self.inspector.editable_rows_from_items(self._selected_queue_items())
             if self.queue_table.hasFocus():
                 if queue_rows:
                     self.retranslate_selected_rows(queue_rows)
@@ -992,10 +859,7 @@ class SubtitleReviewInterface(
             self.flush_pending_refresh()
 
     def cancel_active_operation(self) -> None:
-        if self._pending_auto_review is not None:
-            self._pending_auto_review = None
-            self.workspace.set_processing(self, False)
-            self.task_progress.cancel(self.tr("已取消自动体检和快听"))
+        if self.agent.cancel_pending_auto_review():
             return
         if self._local_worker is not None and self.workspace.is_processing_for(self):
             self._local_worker.stop()
@@ -1013,7 +877,7 @@ class SubtitleReviewInterface(
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if os.path.isfile(path) and os.path.splitext(path)[1][1:].lower() in supported:
-                if self.load_subtitle_file(path):
+                if self.row_actions.load_subtitle_file(path):
                     InfoBar.success(
                         self.tr("导入成功"),
                         self.tr("已加载待核查字幕：") + os.path.basename(path),
@@ -1035,9 +899,9 @@ class SubtitleReviewInterface(
                 cfg_item.valueChanged.disconnect(slot)
             except TypeError:
                 pass
-        self._pending_auto_review = None
+        self.agent.cancel_pending_auto_review()
         self._shadow_jobs.stop()
-        self._stop_comparison()
+        self.relisten.stop_comparison()
         if self._local_worker is not None:
             self._local_worker.stop()
             self._local_worker = None
@@ -1045,3 +909,476 @@ class SubtitleReviewInterface(
         if self._owns_audition_controller:
             self._audio_player.cleanup()
         super().closeEvent(event)
+
+    def _agent_queue_selection(self, *, queue_only: bool = False, semantic_only: bool = False) -> Optional[Tuple[str, ...]]:
+        if semantic_only:
+            incomplete = self._semantic_incomplete()
+            items = self.review_service.build_queue(scope="all")
+            return _semantic_agent_ids(items, incomplete)
+        items = self._selected_queue_items()
+        if queue_only or len(items) >= 2:
+            return tuple(item.item_id for item in self.agent.agent_eligible_queue_items(items))
+        return None
+
+    @property
+    def notifications(self):
+        return InfoBar
+
+    @staticmethod
+    def resolve_project_audio(subtitle_path, media_path):
+        return resolve_project_audio(subtitle_path, media_path)
+
+    @staticmethod
+    def is_audio_only_media(path):
+        return is_audio_only_media(path)
+
+    def confirm_review_action(self, title, message, *, detail=None, explanation=None):
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(title)
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText(message)
+        if detail is not None:
+            prompt.setDetailedText(detail)
+        if explanation:
+            prompt.setInformativeText(explanation)
+        prompt.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        prompt.setDefaultButton(QMessageBox.No)
+        return prompt.exec_() == QMessageBox.Yes
+
+    # Keep the page API and Qt slot ownership stable. The worker identity checks
+    # use this widget's sender() even when a controller handles the result.
+    # ReviewInspector
+    @property
+    def _merged_repetition_dismissals(self):
+        return self.inspector.merged_repetition_dismissals
+
+    @_merged_repetition_dismissals.setter
+    def _merged_repetition_dismissals(self, value):
+        self.inspector.merged_repetition_dismissals = value
+
+    @property
+    def _same_cause_repetition_dismissals(self):
+        return self.inspector.same_cause_repetition_dismissals
+
+    def _populate_queue_table(self, *, preserve_selection=False, counts=None) -> None:
+        self.inspector.populate_queue_table(preserve_selection=preserve_selection, counts=counts)
+
+    @staticmethod
+    def _apply_priority_colors(cell: QTableWidgetItem, priority: str) -> None:
+        ReviewInspector.apply_priority_colors(cell, priority)
+
+    def _selected_queue_items(self) -> List[ReviewQueueItem]:
+        return self.inspector.selected_queue_items()
+
+    def _editable_rows_from_items(self, items: Sequence[ReviewQueueItem]) -> List[int]:
+        return self.inspector.editable_rows_from_items(items)
+
+    def _on_queue_selection_changed(self) -> None:
+        self.inspector.on_queue_selection_changed()
+
+    def _on_queue_row_selected(self, row: int) -> None:
+        self.inspector.on_queue_row_selected(row)
+
+    def _update_inspector(self, item: Optional[ReviewQueueItem], *, keep_gap_text: bool = False) -> None:
+        self.inspector.update_inspector(item, keep_gap_text=keep_gap_text)
+
+    def show_queue_context_menu(self, pos) -> None:
+        self.inspector.show_queue_context_menu(pos)
+
+    # RelistenController
+    @property
+    def _auto_gap_cache(self):
+        return self.relisten.auto_gap_cache
+
+    @property
+    def _compare_worker(self):
+        return self.relisten.compare_worker
+
+    @property
+    def _multipass_cache(self):
+        return self.relisten.multipass_cache
+
+    @property
+    def _persisted_relisten_cache(self):
+        return self.relisten.persisted_relisten_cache
+
+    @_persisted_relisten_cache.setter
+    def _persisted_relisten_cache(self, value):
+        self.relisten.persisted_relisten_cache = value
+
+    @property
+    def _multipass_target(self):
+        return self.relisten.multipass_target
+
+    @_multipass_target.setter
+    def _multipass_target(self, value):
+        self.relisten.multipass_target = value
+
+    @property
+    def _multipass_audio_signature(self):
+        return self.relisten.multipass_audio_signature
+
+    @_multipass_audio_signature.setter
+    def _multipass_audio_signature(self, value):
+        self.relisten.multipass_audio_signature = value
+
+    @property
+    def _persisted_relisten_audio(self):
+        return self.relisten.persisted_relisten_audio
+
+    @_persisted_relisten_audio.setter
+    def _persisted_relisten_audio(self, value):
+        self.relisten.persisted_relisten_audio = value
+
+    def _multipass_key(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Optional[tuple]:
+        return self.relisten.multipass_key(row_index, audio_signature)
+
+    def _reload_persisted_relisten_cache(self, *_args, refresh_inspector: bool = True) -> None:
+        self.relisten.reload_persisted_relisten_cache(*_args, refresh_inspector=refresh_inspector)
+
+    def _resolve_multipass_for_row(
+        self, row_index: int, audio_signature=_CURRENT_AUDIO,
+    ) -> Optional[tuple[tuple, MultiPassRowResult]]:
+        return self.relisten.resolve_multipass_for_row(row_index, audio_signature)
+
+    def compare_selected_item_in_chinese(self) -> None:
+        self.relisten.compare_selected_item_in_chinese()
+
+    def _take_comparison_request(self) -> Optional[tuple[str, tuple, str, str]]:
+        return self.relisten.take_comparison_request()
+
+    @pyqtSlot(object)
+    def _on_compare_ready(self, result) -> None:
+        self.relisten.on_compare_ready(result)
+
+    @pyqtSlot(str)
+    def _on_compare_error(self, message: str) -> None:
+        self.relisten.on_compare_error(message)
+
+    def start_gap_scan(self) -> None:
+        self.relisten.start_gap_scan()
+
+    @pyqtSlot(str)
+    def _on_gap_scan_status(self, message: str) -> None:
+        self.relisten.on_gap_scan_status(message)
+
+    @pyqtSlot(list)
+    def _on_gap_scan_ready(self, rows: list) -> None:
+        self.relisten.on_gap_scan_ready(rows)
+
+    @pyqtSlot(str)
+    def _on_gap_scan_error(self, message: str) -> None:
+        self.relisten.on_gap_scan_error(message)
+
+    def _fill_gap_candidate(self, which: str) -> None:
+        self.relisten.fill_gap_candidate(which)
+
+    def _accept_selected_gap(self, *, translate_after: bool) -> None:
+        self.relisten.accept_selected_gap(translate_after=translate_after)
+
+    def refresh_shadow_diagnostics(self, *, notify_if_missing: bool = True) -> None:
+        self.relisten.refresh_shadow_diagnostics(notify_if_missing=notify_if_missing)
+
+    def _on_shadow_result(self, shadow, error):
+        return self.relisten.on_shadow_result(shadow, error)
+
+    def open_shadow_verifier_dialog(self) -> None:
+        self.relisten.open_shadow_verifier_dialog()
+
+    def start_inline_multipass_relisten(self, *, deep_whisper: bool = False) -> None:
+        self.relisten.start_inline_multipass_relisten(deep_whisper=deep_whisper)
+
+    @pyqtSlot(int, str)
+    def _on_multipass_progress(self, percent: int, message: str) -> None:
+        self.relisten.on_multipass_progress(percent, message)
+
+    @pyqtSlot()
+    def _on_multipass_cancelled(self) -> None:
+        self.relisten.on_multipass_cancelled()
+
+    @pyqtSlot(list)
+    def _on_multipass_finished(self, results: list) -> None:
+        self.relisten.on_multipass_finished(results)
+
+    def start_auto_split_selected_cue(self) -> None:
+        self.relisten.start_auto_split_selected_cue()
+
+    @pyqtSlot()
+    def _on_auto_split_cancelled(self) -> None:
+        self.relisten.on_auto_split_cancelled()
+
+    @pyqtSlot(int, list)
+    def _on_auto_split_finished(self, row_index: int, split_cues: list) -> None:
+        self.relisten.on_auto_split_finished(row_index, split_cues)
+
+    @pyqtSlot(str)
+    def _on_auto_split_error(self, message: str) -> None:
+        self.relisten.on_auto_split_error(message)
+
+    @pyqtSlot(str)
+    def _on_multipass_error(self, message: str) -> None:
+        self.relisten.on_multipass_error(message)
+
+    def _jump_to_next_overlong_row(self) -> None:
+        self.relisten.jump_to_next_overlong_row()
+
+    def _cache_status_for_row(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Tuple[bool, bool]:
+        return self.relisten.cache_status_for_row(row_index, audio_signature)
+
+    def _has_multipass_cache(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> bool:
+        return self.relisten.has_multipass_cache(row_index, audio_signature)
+
+    def _build_batch_relisten_candidates(self):
+        return self.relisten.build_batch_relisten_candidates()
+
+    def open_batch_relisten_picker(self) -> None:
+        self.relisten.open_batch_relisten_picker()
+
+    def batch_retranscribe_rows(self, *, max_rows: Optional[int]=None) -> None:
+        self.relisten.batch_retranscribe_rows(max_rows=max_rows)
+
+    # AgentReviewController
+    def _preview_timed_advice(self, iid):
+        return self.agent.preview_timed_advice(iid)
+
+    def _has_agent_undo(self) -> bool:
+        return self.agent.has_agent_undo()
+
+    def _semantic_incomplete(self):
+        return self.agent.semantic_incomplete()
+
+    def start_post_translation_review(self, task) -> None:
+        self.agent.start_post_translation_review(task)
+
+    def start_semantic_scan(self, *, auto_listen=False, config=None) -> None:
+        self.agent.start_semantic_scan(auto_listen=auto_listen, config=config)
+
+    @pyqtSlot(str)
+    def _on_semantic_error(self, message: str) -> None:
+        self.agent.on_semantic_error(message)
+
+    @pyqtSlot(object)
+    def _on_semantic_finished(self, report) -> None:
+        self.agent.on_semantic_finished(report)
+
+    def _attach_gap_readings(self, items):
+        return self.agent.attach_gap_readings(items)
+
+    def _start_detection_listen(self, brief, *, partial):
+        return self.agent.start_detection_listen(brief, partial=partial)
+
+    @pyqtSlot(str)
+    def _on_detection_listen_error(self, message):
+        return self.agent.on_detection_listen_error(message)
+
+    @pyqtSlot(list)
+    def _on_detection_listened(self, results):
+        return self.agent.on_detection_listened(results)
+
+    def _accept_detection_results(self, worker, results):
+        return self.agent.accept_detection_results(worker, results)
+
+    def _agent_target_language(self) -> str:
+        return self.agent.agent_target_language()
+
+    def _build_agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]]=None) -> dict:
+        return self.agent.build_agent_export_kwargs(selected_item_ids)
+
+    def open_agent_review_config(self) -> None:
+        self.agent.open_agent_review_config()
+
+    def _prepare_agent_export(self, *, queue_only=False, semantic_only=False):
+        return self.agent.prepare_agent_export(queue_only=queue_only, semantic_only=semantic_only)
+
+    def start_agent_cli_review(self, *, queue_only: bool = False, semantic_only: bool = False) -> None:
+        self.agent.start_agent_cli_review(queue_only=queue_only, semantic_only=semantic_only)
+
+    def export_agent_review_pack(self, *, semantic_only: bool = False) -> None:
+        self.agent.export_agent_review_pack(semantic_only=semantic_only)
+
+    @pyqtSlot(int, str)
+    def _on_agent_progress(self, percent: int, message: str) -> None:
+        self.agent.on_agent_progress(percent, message)
+
+    @pyqtSlot(object)
+    def _on_agent_pack_exported(self, pack_info: AgentReviewPackInfo) -> None:
+        self.agent.on_agent_pack_exported(pack_info)
+
+    @pyqtSlot(object)
+    def _on_agent_cli_finished(self, payload: tuple) -> None:
+        self.agent.on_agent_cli_finished(payload)
+
+    @pyqtSlot(str)
+    def _on_agent_error(self, message: str) -> None:
+        self.agent.on_agent_error(message)
+
+    def _current_agent_project_id(self) -> str:
+        return self.agent.current_agent_project_id()
+
+    def import_agent_decisions(self, decisions_path: Optional[str] = None, *, choose_file: bool = False) -> bool:
+        return self.agent.import_agent_decisions(decisions_path, choose_file=choose_file)
+
+    def _build_unlock_confirmation_summary(self, ids: Sequence[str]) -> Tuple[str, str]:
+        return self.agent.build_unlock_confirmation_summary(ids)
+
+    def _unlockable_agent_advisory_ids(self) -> List[str]:
+        return self.agent.unlockable_agent_advisory_ids()
+
+    def adopt_unlockable_agent_advisories(self) -> int:
+        return self.agent.adopt_unlockable_agent_advisories()
+
+    def _adopt_selected_agent_advisory(self, *, allow_protected: bool = False) -> None:
+        self.agent.adopt_selected_agent_advisory(allow_protected=allow_protected)
+
+    def undo_last_agent_review(self) -> bool:
+        return self.agent.undo_last_agent_review()
+
+    # SubtitleRowActions
+    def _current_row(self) -> int:
+        return self.row_actions.current_row()
+
+    def locate_subtitle_at(self, start_ms: int, segment_id: str = '', *, row_hint: int=-1) -> int:
+        return self.row_actions.locate_subtitle_at(start_ms, segment_id, row_hint=row_hint)
+
+    def _ignore_selected_item_row(self) -> None:
+        self.row_actions.ignore_selected_item_row()
+
+    def _flag_selected_item_row(self) -> None:
+        self.row_actions.flag_selected_item_row()
+
+    def mark_rows_ignored(self, rows, *, dismissals=()) -> int:
+        return self.row_actions.mark_rows_ignored(rows, dismissals=dismissals)
+
+    def _vocal_loop_rows(self) -> List[int]:
+        return self.row_actions.vocal_loop_rows()
+
+    def ignore_vocal_loops(self) -> None:
+        self.row_actions.ignore_vocal_loops()
+
+    def flag_rows_uncertain(self, rows) -> int:
+        return self.row_actions.flag_rows_uncertain(rows)
+
+    def adopt_selected_queue_corrections(self) -> int:
+        return self.row_actions.adopt_selected_queue_corrections()
+
+    def reject_selected_queue_corrections(self) -> int:
+        return self.row_actions.reject_selected_queue_corrections()
+
+    def clear_selected_queue_notes(self) -> int:
+        return self.row_actions.clear_selected_queue_notes()
+
+    def retranslate_selected_queue_items(self) -> None:
+        self.row_actions.retranslate_selected_queue_items()
+
+    def retranscribe_selected_queue_items(self, *, max_rows: Optional[int]=None) -> None:
+        self.row_actions.retranscribe_selected_queue_items(max_rows=max_rows)
+
+    def ignore_selected_queue_items(self) -> int:
+        return self.row_actions.ignore_selected_queue_items()
+
+    def dismiss_selected_queue_items(self) -> int:
+        return self.row_actions.dismiss_selected_queue_items()
+
+    def delete_selected_queue_items(self) -> int:
+        return self.row_actions.delete_selected_queue_items()
+
+    def _dismiss_selected_item(self) -> None:
+        self.row_actions.dismiss_selected_item()
+
+    def adopt_corrected_rows(self, rows, *, skip_high_risk: bool = False) -> int:
+        return self.row_actions.adopt_corrected_rows(rows, skip_high_risk=skip_high_risk)
+
+    def adopt_all_corrected_rows(self) -> None:
+        self.row_actions.adopt_all_corrected_rows()
+
+    def reject_corrected_rows(self, rows) -> None:
+        self.row_actions.reject_corrected_rows(rows)
+
+    def clear_review_notes_rows(self, rows) -> None:
+        self.row_actions.clear_review_notes_rows(rows)
+
+    def retranslate_untranslated_rows(self) -> None:
+        self.row_actions.retranslate_untranslated_rows()
+
+    def retranslate_selected_rows(self, rows, *, resume_keys=()) -> None:
+        self.row_actions.retranslate_selected_rows(rows, resume_keys=resume_keys)
+
+    @pyqtSlot(int, str)
+    def _on_retranslate_progress(self, percent: int, message: str) -> None:
+        self.row_actions.on_retranslate_progress(percent, message)
+
+    @pyqtSlot(str, str)
+    def _on_retranslate_row_updated(self, key: str, translated: str) -> None:
+        self.row_actions.on_retranslate_row_updated(key, translated)
+
+    @pyqtSlot(int)
+    def _on_retranslate_finished(self, count: int) -> None:
+        self.row_actions.on_retranslate_finished(count)
+
+    @pyqtSlot(str)
+    def _on_retranslate_error(self, error: str) -> None:
+        self.row_actions.on_retranslate_error(error)
+
+    def retranscribe_selected_rows(
+        self, rows=None, *, multipass_mode: bool = True, auto_chinese_gloss: bool = False, deep_whisper:
+        bool = False,
+    ) -> None:
+        self.row_actions.retranscribe_selected_rows(
+            rows, multipass_mode=multipass_mode, auto_chinese_gloss=auto_chinese_gloss,
+            deep_whisper=deep_whisper,
+        )
+
+    def _apply_retranscribed_rows(self, replacements: List[dict], *, write_guards=None) -> List[int]:
+        return self.row_actions.apply_retranscribed_rows(replacements, write_guards=write_guards)
+
+    def insert_row_below(self, row: int) -> None:
+        self.row_actions.insert_row_below(row)
+
+    def delete_selected_rows(self, rows) -> int:
+        return self.row_actions.delete_selected_rows(rows)
+
+    def merge_selected_rows(self, rows) -> None:
+        self.row_actions.merge_selected_rows(rows)
+
+    def on_file_select(self) -> None:
+        self.row_actions.on_file_select()
+
+    def _host_busy_reason(self, media_path=None):
+        return self.row_actions.host_busy_reason(media_path)
+
+    def load_subtitle_file(
+        self, file_path: str, layout=None, *, task=None, video_path: Optional[str] = None,
+        target_language: Optional[str] = None, work_output_path: Optional[str] = None,
+        publish_output_path: Optional[str] = None,
+    ) -> bool:
+        return self.row_actions.load_subtitle_file(
+            file_path, layout, task=task, video_path=video_path, target_language=target_language,
+            work_output_path=work_output_path, publish_output_path=publish_output_path,
+        )
+
+    def save_current_subtitle(self, *, notify: bool = True, freeze_all: bool = False, publish: bool = False) -> Optional[str]:
+        return self.row_actions.save_current_subtitle(notify=notify, freeze_all=freeze_all, publish=publish)
+
+    def _refresh_after_export(self):
+        return self.row_actions.refresh_after_export()
+
+    def on_open_folder_clicked(self) -> None:
+        self.row_actions.on_open_folder_clicked()
+
+    def _open_subtitle_folder(self, path: str) -> None:
+        self.row_actions.open_subtitle_folder(path)
+
+    def _confirm_untranslated_rows(self) -> bool:
+        return self.row_actions.confirm_untranslated_rows()
+
+    def confirm_and_proceed_to_synthesis(self, *, burn_in=False) -> None:
+        self.row_actions.confirm_and_proceed_to_synthesis(burn_in=burn_in)
+
+    def show_context_menu(self, pos) -> None:
+        self.row_actions.show_context_menu(pos)
+
+    def _quick_add_term_from_row(self, row_index: int, *, mode: str = 'glossary') -> None:
+        self.row_actions.quick_add_term_from_row(row_index, mode=mode)
+
+    def focus_subtitle_row(self, row_index: int, *, term_label: str = '') -> None:
+        self.row_actions.focus_subtitle_row(row_index, term_label=term_label)

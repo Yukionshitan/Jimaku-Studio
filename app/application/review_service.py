@@ -38,6 +38,7 @@ from app.core.subtitle_processor.review_policy import (
 from app.core.subtitle_processor.review_queue import build_review_queue
 from app.core.subtitle_processor.semantic_review import reconcile_audio_review, semantic_items
 from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_processor.subtitle_cleaner import is_untranslated_vocal_loop, looks_like_vocal_loop
 from app.core.subtitle_processor.translation_context import review_context_hash
 from app.core.subtitle_workspace import SubtitleWorkspace
 
@@ -131,6 +132,21 @@ class ReviewService:
                 or it.source in ("translation", "error", "agent")
             ]
         return items
+
+    def vocal_loop_rows(self) -> List[int]:
+        """Only materialize potential hits. Preserve ASRData timing order and user locks."""
+        candidates = {
+            key: row for key, row in self.model._data.items()
+            if not (row.get("translated_subtitle") or "").strip()
+            and looks_like_vocal_loop(row.get("original_subtitle"))
+        }
+        if not candidates:
+            return []
+        return [
+            row for seg in ASRData.from_json(candidates).segments
+            if is_untranslated_vocal_loop(seg)
+            and (row := self.workspace.row_index_for_segment(seg.segment_id)) >= 0
+        ]
 
     def review_snapshot(self):
         ws = self.workspace

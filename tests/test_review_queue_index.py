@@ -70,6 +70,21 @@ class ReviewQueueIndexTests(IsolatedQtTestCase):
             self.assertEqual(refresh.call_count, 2)
             self.assertFalse(page._queue_refresh_pending)
 
+    def test_workflow_guide_materializes_only_possible_vocal_loops(self):
+        page = self.page
+        rows = page.model._data
+        with patch.object(ASRData, "from_json", wraps=ASRData.from_json) as build:
+            self.assertEqual(page.review_service.vocal_loop_rows(), [])
+            build.assert_not_called()
+            for key in ("1", "2", "3", "5", "7", "9"):
+                rows[key]["original_subtitle"] = "あああああああ"
+            rows["3"]["edit_origin"] = "user_edited"
+            rows["5"]["review_status"] = "frozen"
+            rows["7"]["corrected_text"] = "こんにちは"
+            rows["9"]["start_time"] = -100
+            self.assertEqual(page.review_service.vocal_loop_rows(), [8, 0])
+            self.assertEqual(set(build.call_args.args[0]), {"1", "3", "5", "7", "9"})
+
     def test_sequential_text_scan_does_not_thrash_at_4097(self):
         for check in (review_queue._has_language_anomaly, review_queue._has_inline_loop):
             check.cache_clear()

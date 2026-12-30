@@ -71,7 +71,6 @@ from app.components.page_style import (
     rgba_css,
 )
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
-from app.core.subtitle_processor.subtitle_cleaner import is_untranslated_vocal_loop
 from app.core.bk_asr.asr_verifier import deduplicate_against_gap_review
 from app.core.bk_asr.gap_review import (
     gap_store_path,
@@ -2351,11 +2350,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         return changed
 
     def _vocal_loop_rows(self) -> List[int]:
-        return [
-            row for seg in ASRData.from_json(self.model._data).segments
-            if is_untranslated_vocal_loop(seg)
-            and (row := self.workspace.row_index_for_segment(seg.segment_id)) >= 0
-        ]
+        # Shared with the untranslated-row confirmation dialog.
+        return self.review_service.vocal_loop_rows()
 
     def ignore_vocal_loops(self) -> None:
         if self.is_processing:

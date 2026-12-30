@@ -45,12 +45,17 @@ def _nonverbal_cue(seg):
     return is_nonverbal(seg.text) and (not seg.corrected_text or is_nonverbal(seg.corrected_text))
 
 
+def looks_like_vocal_loop(text):
+    """Cheap text prefilter only. Actual removal still needs the row's protection state."""
+    return bool(text and _KANA_LOOP.fullmatch(normalize(text).translate(_KATAKANA)))
+
+
 def is_untranslated_vocal_loop(seg):
     return (
         seg.review_status != "ignored"
         and not (seg.translated_text or "").strip()
         and not _protected(seg)
-        and bool(_KANA_LOOP.fullmatch(normalize(seg.text).translate(_KATAKANA)))
+        and looks_like_vocal_loop(seg.text)
         and _nonverbal_cue(seg)
     )
 

@@ -1,11 +1,13 @@
 """Run with runtime/python.exe -B -X utf8 scripts/benchmark_desktop.py [--profile]."""
 import argparse
 import cProfile
+import hashlib
 from functools import wraps
 from pathlib import Path
 import statistics
 import sys
 from time import perf_counter
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -65,7 +67,7 @@ def trace(obj, name, times):
     setattr(obj, name, timed)
 
 
-def review(n, profile):
+def make_review_page(n):
     page = SubtitleReviewInterface()
     page.set_tab_active(True)
     show(page)
@@ -74,6 +76,45 @@ def review(n, profile):
                    f"这是第{i}行字幕" if i % 20 else "", segment_id=f"test{i}") for i in range(n)
     ]).to_json())
     drain()
+    return page
+
+
+def agent_export(n):
+    """Measure snapshot preparation only, without audio slicing or an external Agent."""
+    page = make_review_page(n)
+    try:
+        for row in range(1, n + 1, 50):
+            page.model._data[str(row)]["translation_note"] = "已拦截高风险校正"
+        with patch("app.view.subtitle_review_interface.resolve_project_audio", return_value=object()):
+            for scope in ("translation", "source", "all"):
+                page._review_scope = scope
+                samples = []
+                builds = []
+                selections = set()
+                for _ in range(7):
+                    page._queue_refresh_pending = True
+                    service = page.review_service
+                    with patch.object(service, "build_queue", wraps=service.build_queue) as build:
+                        start = perf_counter()
+                        options = page._prepare_agent_export(semantic_only=True)
+                        samples.append((perf_counter() - start) * 1000)
+                        builds.append(build.call_count)
+                    selected = tuple(options["selected_item_ids"] or ())
+                    selections.add(hashlib.sha256(repr(selected).encode()).hexdigest()[:16])
+                    drain()
+                print(
+                    f"agent rows={n} scope={scope} median={statistics.median(samples[1:]):.2f} ms "
+                    f"builds={sorted(set(builds))} selected={len(selected)} ordered_ids_sha256_prefix={sorted(selections)}",
+                    flush=True,
+                )
+    finally:
+        page.close()
+        page.deleteLater()
+        drain()
+
+
+def review(n, profile):
+    page = make_review_page(n)
     times = {}
     for obj, method in ((page.review_service, "build_queue"), (page.model, "review_counts"),
                         (page, "_populate_queue_table"), (page, "_refresh_queue")):
@@ -107,8 +148,12 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--terms", type=int, nargs="*", default=[300, 1000])
     parser.add_argument("--rows", type=int, nargs="*", default=[4096, 4097, 5000])
+    parser.add_argument("--agent-rows", type=int, nargs="*", default=[],
+                        help="Measure semantic Agent export with a pending review refresh, e.g. --agent-rows 5000")
     args = parser.parse_args()
     for count in args.terms:
         glossary(count)
     for count in args.rows:
         review(count, args.profile)
+    for count in args.agent_rows:
+        agent_export(count)

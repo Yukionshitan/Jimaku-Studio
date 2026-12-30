@@ -3,6 +3,7 @@ from unittest.mock import patch
 import isolated_app_data  # noqa: F401
 from qt_test_support import IsolatedQtTestCase, application
 from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QLineEdit
 from qfluentwidgets import CheckBox
 
 from app.components.glossary_workbench import DoNotTranslateEntry, GlossaryEntry, GlossaryWorkbenchWidget
@@ -72,3 +73,36 @@ class GlossaryTableTests(IsolatedQtTestCase):
         page._dnt_entries.reverse()
         table.item(0, 1).setText("edited")
         self.assertEqual([rule.pattern for rule in page._dnt_entries], ["ABC", "edited"])
+
+    def test_inline_editor_commits_before_save_filter_switch_and_dnt_search(self):
+        page = self.page
+        page._glossary_entries = []
+        page.refresh_stats_only()
+        page._add_empty_glossary_row()
+        application.processEvents()
+        editors = [e for e in page.glossary_table.viewport().findChildren(QLineEdit) if not e.isHidden()]
+        self.assertEqual(len(editors), 1)
+        editors[0].setText("桐谷和人")
+        with patch("app.components.glossary_workbench.InfoBar"):
+            self.assertTrue(page.save_changes(prompt_retranslate=False))
+        self.assertEqual([e.source for e in page._glossary_entries], ["桐谷和人"])
+
+        # Editing target inline then clicking a filter pill must also preserve the edit
+        page.glossary_table.editItem(page.glossary_table.item(0, 2))
+        application.processEvents()
+        editors = [e for e in page.glossary_table.viewport().findChildren(QLineEdit) if not e.isHidden()]
+        self.assertEqual(len(editors), 1)
+        editors[0].setText("桐人")
+        page._set_glossary_filter("verified")
+        self.assertEqual(page._glossary_entries[0].target, "桐人")
+
+        # DNT table search role filters pattern and note cleanly
+        page._dnt_entries = [
+            DoNotTranslateEntry(pattern="Project SEKAI", note="音游"),
+            DoNotTranslateEntry(pattern="U.S.A.", note="缩写"),
+        ]
+        page._render_dnt_table()
+        page.dnt_table.queue_search("音游")
+        page.dnt_table.flush_search()
+        self.assertEqual(page.dnt_table.rowCount(), 1)
+        self.assertEqual(page.dnt_table.item(0, 1).text(), "Project SEKAI")

@@ -170,6 +170,7 @@ class GlossaryRuleActionsMixin:
             self._stats_timer.start()
 
     def _confirm_glossary_entry(self, idx: int):
+        self.commit_rule_editor()
         if 0 <= idx < len(self._glossary_entries):
             self._glossary_entries[idx].status = "user_verified"
             self._glossary_entries[idx].enabled = True
@@ -178,6 +179,7 @@ class GlossaryRuleActionsMixin:
             self.refresh_stats_only()
 
     def _move_glossary_to_dnt(self, idx: int):
+        self.commit_rule_editor()
         if not (0 <= idx < len(self._glossary_entries)):
             return
         host = _host()
@@ -211,6 +213,7 @@ class GlossaryRuleActionsMixin:
             )
 
     def _delete_glossary_entry(self, idx: int):
+        self.commit_rule_editor()
         if not (0 <= idx < len(self._glossary_entries)):
             return
         entry = self._glossary_entries[idx]
@@ -232,6 +235,7 @@ class GlossaryRuleActionsMixin:
         self.refresh_stats_only()
 
     def _clear_rejected_entries(self):
+        self.commit_rule_editor()
         before = len(self._glossary_entries)
         self._glossary_entries = [
             e for e in self._glossary_entries if e.normalized_status() != "rejected"
@@ -247,6 +251,7 @@ class GlossaryRuleActionsMixin:
             )
 
     def _add_empty_glossary_row(self):
+        self.commit_rule_editor()
         self.glossary_search.clear()
         if self._glossary_filter != "all":
             self._set_glossary_filter("all")
@@ -263,6 +268,7 @@ class GlossaryRuleActionsMixin:
                 self.glossary_table.editItem(item)
 
     def _batch_paste_glossary(self):
+        self.commit_rule_editor()
         host = _host()
         dlg = host.BatchPasteRulesDialog(mode="glossary", parent=self.window())
         if dlg.exec_():
@@ -384,12 +390,14 @@ class GlossaryRuleActionsMixin:
             self._stats_timer.start()
 
     def _delete_dnt_entry(self, idx: int):
+        self.commit_rule_editor()
         if 0 <= idx < len(self._dnt_entries):
             self._dnt_entries.pop(idx)
             self._jump_cursor_by_dnt.clear()
             self.refresh_stats_only()
 
     def _add_empty_dnt_row(self):
+        self.commit_rule_editor()
         self._dnt_entries.append(DoNotTranslateEntry(pattern="", note="", match_mode="literal", case_sensitive=True, enabled=True))
         self._render_dnt_table()
         self._update_summary_caption()
@@ -401,6 +409,7 @@ class GlossaryRuleActionsMixin:
                 self.dnt_table.editItem(item)
 
     def _batch_paste_dnt(self):
+        self.commit_rule_editor()
         host = _host()
         dlg = host.BatchPasteRulesDialog(mode="dnt", parent=self.window())
         if dlg.exec_():

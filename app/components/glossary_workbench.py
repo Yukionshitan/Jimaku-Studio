@@ -895,6 +895,8 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self.workspace.model.modelReset.connect(self._schedule_workspace_stats)
 
     def commit_rule_editor(self):
+        for table in (self.glossary_table, self.dnt_table):
+            table.commit_active_editor()
         if self._editing_rule() and self.focusWidget():
             self.focusWidget().clearFocus()
 
@@ -1212,6 +1214,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         dlg.exec_()
 
     def open_prompt_preview(self):
+        self.commit_rule_editor()
         if self._ctx is None:
             return
         temp = deepcopy(self._ctx)
@@ -1254,6 +1257,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
     def _on_scope_changed(self, _index: int):
         if self._loading_ui:
             return
+        self.commit_rule_editor()
         data = self.scope_combo.currentData()
         if self.has_unsaved_changes():
             answer = QMessageBox.question(
@@ -1271,6 +1275,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
     def _on_language_changed(self, _index: int):
         if self._loading_ui or self._ctx is None:
             return
+        self.commit_rule_editor()
         # Save in-memory edits for previous language bucket before switching
         self._ctx.set_glossary_for_language(
             self._current_language, deepcopy([e for e in self._glossary_entries if e.source.strip()]),
@@ -1287,6 +1292,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.refresh_stats_only()
 
     def _on_tab_changed(self, route_key: str):
+        self.commit_rule_editor()
         mapping = {"glossary": 0, "dnt": 1, "context": 2}
         self.stack.setCurrentIndex(mapping.get(route_key, 0))
         self._update_summary_caption()
@@ -1316,12 +1322,14 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self._update_summary_caption()
 
     def _on_show_rejected_changed(self):
+        self.commit_rule_editor()
         if self.show_rejected_check.isChecked() and self._glossary_filter != "all":
             self._set_glossary_filter("all")
             return
         self._render_glossary_table()
 
     def _set_glossary_filter(self, filter_key: str):
+        self.commit_rule_editor()
         self._glossary_filter = filter_key if filter_key in self._filter_buttons else "all"
         for key, btn in self._filter_buttons.items():
             # clicked (not toggled) drives _set_glossary_filter; letting toggled emit updates SoftToggleButton style
@@ -1329,6 +1337,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._render_glossary_table()
 
     def _confirm_all_suggested(self):
+        self.commit_rule_editor()
         count = 0
         for entry in self._glossary_entries:
             if entry.enabled and entry.normalized_status() == "model_suggested":
@@ -1383,6 +1392,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
 
     def investigate_web(self, keyword=""):
         from app.components.web_research_dialog import QueryDialog, ResearchThread
+        self.commit_rule_editor()
         if self._using_global_scope or not self._ctx or self._extract_thread is not None:
             InfoBar.warning("暂时无法核查", "请切换到当前项目，并等待正在执行的提取结束。", parent=self)
             return
@@ -1443,6 +1453,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             InfoBar.info("没有新增术语", "现有确认、忽略和禁翻规则已保留。", parent=self)
 
     def extract_terms_now(self):
+        self.commit_rule_editor()
         rows = self._workspace_rows()
         texts = [
             str(r.get("original_subtitle") or "").strip()
@@ -1539,6 +1550,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
     # ------------------------------------------------------------------ Import / Export
 
     def _import_from_other_project(self):
+        self.commit_rule_editor()
         projects = list_saved_project_contexts()
         cur_id = self._ctx.project_id if self._ctx else ""
         dlg = ProjectImportPickerDialog(projects, exclude_project_id=cur_id, parent=self.window())
@@ -1554,6 +1566,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             InfoBar.error(self.tr("导入失败"), str(exc), duration=5000, parent=self)
 
     def _import_json_file(self):
+        self.commit_rule_editor()
         path, _ = QFileDialog.getOpenFileName(
             self, self.tr("导入术语与禁翻表 JSON"), "", "JSON Files (*.json)"
         )
@@ -1586,6 +1599,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         )
 
     def _export_json_file(self):
+        self.commit_rule_editor()
         if self._ctx is None or not self._validate_all_regexes(all_languages=True)[0]:
             return
         self._sync_widgets_into_ctx()
@@ -1630,6 +1644,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._ctx.do_not_translate = cleaned_d
 
     def save_changes(self, *, prompt_retranslate: bool = True) -> bool:
+        self.commit_rule_editor()
         ok, err = self._validate_all_regexes(all_languages=True)
         if not ok:
             InfoBar.error(self.tr("无法保存"), err, duration=6000, parent=self)

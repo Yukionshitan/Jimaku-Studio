@@ -5,7 +5,9 @@ from qt_test_support import IsolatedQtTestCase
 from PyQt5.QtCore import Qt
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.bk_asr.row_retranscriber import MultiPassCandidate, MultiPassRowResult, QWEN_FAST_MODE, relisten_span_key
 from app.core.subtitle_processor import review_queue
+from app.core.subtitle_processor.review_assistant import CATEGORY_MISSING, PRIORITY_HIGH, PRIORITY_LOW, ReviewQueueItem
 from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
@@ -93,3 +95,59 @@ class ReviewQueueIndexTests(IsolatedQtTestCase):
                 for i in range(4097):
                     check(f"テストの字幕第{i}行です")
             self.assertEqual(check.cache_info().hits, 4097)
+
+    def test_gap_reading_upgrade_resorts_items_and_vocal_loop_assigns_missing_segment_id(self):
+        page = self.page
+        page.model._data["1"].pop("segment_id", None)
+        page.model._data["1"]["original_subtitle"] = "あああああああ"
+        page.model._data["1"]["translated_subtitle"] = ""
+        self.assertEqual(page.review_service.vocal_loop_rows(), [0])
+        self.assertTrue(page.model._data["1"].get("segment_id"))
+
+        low_other = ReviewQueueItem(
+            item_id="verifier:ev-1", source="verifier", category=CATEGORY_MISSING,
+            priority=PRIORITY_LOW, title="前段低优空档", plain_reason="低风险", start_ms=100, end_ms=500,
+        )
+        upgradable = ReviewQueueItem(
+            item_id="verifier:ev-2", source="verifier", category=CATEGORY_MISSING,
+            priority=PRIORITY_LOW, title="后段空档", plain_reason="待核", start_ms=1000, end_ms=1800,
+        )
+        span_key = f"{QWEN_FAST_MODE}|{relisten_span_key(1000, 1800, '')}"
+        mp = MultiPassRowResult(
+            row_index=-1, row_key="", start_ms=1000, end_ms=1800, current_text="",
+            candidates=[MultiPassCandidate(text="聞こえる", sources=["Qwen"])],
+            decode_succeeded=True,
+        )
+        with patch.object(page.project_service, "relisten_audio_signature", return_value="sig1"):
+            page._auto_gap_cache[span_key] = ("sig1", mp)
+            items = [low_other, upgradable]
+            page._attach_gap_readings(items)
+        self.assertEqual([it.item_id for it in items], ["verifier:ev-2", "verifier:ev-1"])
+        self.assertEqual(items[0].priority, PRIORITY_HIGH)
+
+        # Queue table diff key refreshes tooltip when review_method changes on the same visual row
+        first = ReviewQueueItem(
+            item_id="semantic:1", source="semantic", category=CATEGORY_MISSING,
+            priority=PRIORITY_HIGH, title="同标题", plain_reason="同原因",
+            start_ms=0, end_ms=500, row_index=0, segment_id="id0", text_only_issue=True,
+        )
+        second = ReviewQueueItem(
+            item_id="semantic:1", source="semantic", category=CATEGORY_MISSING,
+            priority=PRIORITY_HIGH, title="同标题", plain_reason="同原因",
+            start_ms=0, end_ms=500, row_index=0, segment_id="id0", text_only_issue=False,
+        )
+        page._visible_items = [first]
+        _, keys1 = review_queue_render(page, [first], [])
+        tip1 = page.queue_table.item(0, 2).toolTip()
+        _, keys2 = review_queue_render(page, [second], keys1)
+        tip2 = page.queue_table.item(0, 2).toolTip()
+        self.assertNotEqual(keys1, keys2)
+        self.assertNotEqual(tip1, tip2)
+
+
+def review_queue_render(page, items, prev_keys):
+    from app.components.review_queue_table import render_queue_rows
+    return render_queue_rows(
+        page.queue_table, items, prev_keys, prev_id="", prev_visual_row=0,
+        prev_manual_row=-1, focus_column=0, apply_colors=page._apply_priority_colors,
+    )

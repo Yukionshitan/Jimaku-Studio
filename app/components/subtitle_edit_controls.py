@@ -306,9 +306,10 @@ def reveal_review_item(page, item_id):
     for i, item in enumerate(items):
         if item.item_id == item_id:
             table = page.queue_table
-            table.setCurrentCell(i, 0)
+            col = getattr(page, "_queue_focus_column", 0)
+            table.setCurrentCell(i, col)
             table.selectRow(i)
-            table.scrollTo(table.model().index(i, 0))
+            table.scrollTo(table.model().index(i, col))
             return True
     return False
 

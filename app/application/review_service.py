@@ -142,6 +142,8 @@ class ReviewService:
         }
         if not candidates:
             return []
+        for row in candidates.values():
+            self.workspace.ensure_row_segment_id(row)
         return [
             row for seg in ASRData.from_json(candidates).segments
             if is_untranslated_vocal_loop(seg)

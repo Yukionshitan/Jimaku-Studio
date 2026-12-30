@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PyQt5.QtCore import QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QStandardItem, QStandardItemModel
-from PyQt5.QtWidgets import QHBoxLayout, QWidget
+from PyQt5.QtWidgets import QAbstractItemDelegate, QAbstractItemView, QHBoxLayout, QLineEdit, QWidget
 from qfluentwidgets import (
     CaptionLabel, CheckBox, ComboBox, FluentIcon as FIF, TableView,
     TransparentPushButton, TransparentToolButton,
@@ -140,6 +140,13 @@ class RuleTable(TableView):
     def editItem(self, item):
         self.edit(self.proxy.mapFromSource(item.index()))
 
+    def commit_active_editor(self):
+        if self.state() == QAbstractItemView.EditingState:
+            for editor in self.viewport().findChildren(QLineEdit, options=Qt.FindDirectChildrenOnly):
+                if not editor.isHidden():
+                    self.commitData(editor)
+                    self.closeEditor(editor, QAbstractItemDelegate.NoHint)
+
 
 def glossary_items(entry, invalid_msg, tr):
     status = entry.normalized_status()
@@ -168,7 +175,10 @@ def glossary_items(entry, invalid_msg, tr):
     aliases.setToolTip(aliases.text())
     if not entry.enabled:
         aliases.setForeground(DesignTokens.text_muted())
-    src_item.setData(f"{entry.source} {entry.target} {entry.effective_note()} {entry.aliases}".lower(), SEARCH_ROLE)
+    src_item.setData(
+        f"{entry.source} {entry.target} {entry.effective_note()} {aliases.text()}".lower(),
+        SEARCH_ROLE,
+    )
     return [None, src_item, tgt_item, note_item, None, None, None, None, aliases]
 
 
@@ -187,6 +197,7 @@ def dnt_items(entry, invalid_msg, tr):
         note_item.setForeground(muted_fg)
     else:
         pat_item.setToolTip(tr(f"{entry.pattern}（双击编辑）") if entry.pattern else tr("双击输入原样保留内容"))
+    pat_item.setData(f"{entry.pattern} {entry.note or ''}".lower(), SEARCH_ROLE)
     return [None, pat_item, note_item]
 
 

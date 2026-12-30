@@ -297,6 +297,7 @@ class SubtitleReviewAgentMixin:
         if not gaps:
             return
         signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+        upgraded = False
         for it in gaps:
             result = self._gap_reading(it.start_ms, it.end_ms, signature)
             if not result or not result.decode_succeeded:
@@ -304,11 +305,15 @@ class SubtitleReviewAgentMixin:
             text = next((c.text for c in getattr(result, "candidates", ()) if c.text and not c.risky), "")
             if text and not it.candidate_b_text:
                 it.candidate_b_label, it.candidate_b_text = "千问空档候选（待试听）", text
-                it.priority = PRIORITY_HIGH
+                if it.priority != PRIORITY_HIGH:
+                    it.priority = PRIORITY_HIGH
+                    upgraded = True
             if text:
                 it.plain_reason += f" 千问听到「{text}」，请确认是否属于邻句。"
             else:
                 it.plain_reason += " 千问未提取到可靠对白，请按需试听。"
+        if upgraded:
+            items.sort(key=review_sort_key)
 
     def _finish_detection(self, note, partial):
         if partial:

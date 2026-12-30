@@ -30,6 +30,7 @@ class GlossaryStatsPreviewMixin:
         if self._editing_rule():
             self._stats_timer.start()
             return
+        self._stats_timer.stop()
         self._stats_pending = False
         ws_rows = self._workspace_rows()
         has_rows = bool(ws_rows)

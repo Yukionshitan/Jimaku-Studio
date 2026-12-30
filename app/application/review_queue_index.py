@@ -37,10 +37,9 @@ class ReviewQueueIndex:
             return self.service.items_for_scope(complete, scope), complete
 
         signature = self._signature(scope)
-        if (signature is not None and signature == self._baseline and changed_rows is not None
-                and 0 <= changed_rows[0] <= changed_rows[1] < len(self.service.model._data)
-                and changed_rows[1] - changed_rows[0] < 32):
-            items = self._patch(scope, *changed_rows, translated=signature[-1])
+        bounds = self._patch_bounds(changed_rows)
+        if signature is not None and signature == self._baseline and bounds is not None:
+            items = self._patch(scope, *bounds, translated=signature[-1])
             if self.shadow:
                 expected = self.service.build_queue(scope=scope)
                 # Full equality also checks order, priority, category and evidence keys.
@@ -52,10 +51,22 @@ class ReviewQueueIndex:
         self._items = tuple(items) if signature is not None else ()
         return items, None
 
-    def _patch(self, scope, first, last, *, translated):
+    def _patch_bounds(self, changed_rows):
+        if changed_rows is None:
+            return None
+        first, last = changed_rows
+        data = self.service.model._data
+        if not 0 <= first <= last < len(data) or last - first >= 32:
+            return None
+        start, stop = max(0, first - 1), min(len(data), last + 2)
+        # A full-track replace should pass through the service exactly once.
+        if stop - start == len(data) or any(str(i + 1) not in data for i in range(start, stop)):
+            return None
+        return start, stop
+
+    def _patch(self, scope, start, stop, *, translated):
         model = self.service.model
         data = model._data
-        start, stop = max(0, first - 1), min(len(data), last + 2)
         rows = {str(i + 1): data[str(i + 1)] for i in range(start, stop)}
         updated = build_review_queue(
             rows, row_errors=model._row_errors, error_revision=model.row_error_revision,

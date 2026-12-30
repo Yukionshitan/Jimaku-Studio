@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 
 from app.core.subtitle_processor.daily_quota import is_daily_quota
-from app.core.utils.cancellation import current_batch_quota
+from app.core.utils.cancellation import current_batch_quota, current_cancel_event
 
 
 OVERLOAD_STATUSES = (429, 503)
@@ -718,6 +718,7 @@ class LLMRequestRunner:
     ):
         self.bucket = bucket
         self.batch_quota = current_batch_quota()
+        self._batch_cancel = current_cancel_event() if self.batch_quota is not None else None
         self.stop_event = stop_event
         self._abort_event = threading.Event()
         self.logger = logger
@@ -789,7 +790,7 @@ class LLMRequestRunner:
     def check_running(self) -> None:
         if self.fatal_error is not None:
             raise self.fatal_error
-        if self.stop_event.is_set():
+        if self.stop_event.is_set() or (self._batch_cancel is not None and self._batch_cancel.is_set()):
             raise RuntimeError(self.cancel_message)
 
     def _check_admission(self) -> None:
@@ -829,6 +830,10 @@ class LLMRequestRunner:
                     self.stop_event.wait(min(remaining, 0.25))
                 retry_status = "正在重试 Gemini 请求，检查日额度是否已重置"
             self._check_admission()
+            if self.batch_quota is not None and self.batch_quota.probe_in_flight:
+                self.stop_event.wait(0.1)
+                continue
+            quota_probe = succeeded = False
             try:
                 with self.bucket.acquire(
                     self.stop_event,
@@ -838,8 +843,10 @@ class LLMRequestRunner:
                     abort_event=self._abort_event,
                 ) as permit:
                     self._check_admission()
-                    if self.batch_quota is not None and self.batch_quota.remaining():
-                        continue  # A sibling reached the day limit while we waited for a permit.
+                    if self.batch_quota is not None:
+                        quota_probe = self.batch_quota.try_admit()
+                        if quota_probe is None:
+                            continue  # A sibling paused the queue or started its reset probe.
                     if retry_status:
                         self._report_retry(retry_status)
                     elif self._replay:
@@ -941,6 +948,7 @@ class LLMRequestRunner:
                             ) from None
                     else:
                         self.check_running()
+                        succeeded = True
                         self.bucket.on_success(permit=permit)
                         if metrics is not None:
                             metrics.record_usage(response)
@@ -948,6 +956,9 @@ class LLMRequestRunner:
             except RuntimeError:
                 self.check_running()
                 raise
+            finally:
+                if quota_probe:
+                    self.batch_quota.finish_probe(succeeded)
 
             if rate_limited:
                 rate_retries += 1

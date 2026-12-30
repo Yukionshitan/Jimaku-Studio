@@ -40,22 +40,41 @@ class BatchDailyQuota:
         self.resume_at = 0
         self._first_probe = 0
         self._probes = 0
+        self.probe_in_flight = False
 
     def remaining(self):
         return max(0, self.resume_at - time.time())
+
+    def try_admit(self):
+        """Return None to wait, True for the single reset probe, False for normal traffic."""
+        with self._lock:
+            if self.probe_in_flight or self.remaining():
+                return None
+            self.probe_in_flight = bool(self.resume_at)
+            return self.probe_in_flight
+
+    def finish_probe(self, success):
+        with self._lock:
+            if success and not self.remaining():
+                self.resume_at = 0
+            self.probe_in_flight = False
 
     def pause(self):
         with self._lock:
             now = time.time()
             if now < self.resume_at:
                 return
-            if (self._first_probe and 0 <= now - self._first_probe < RESET_GRACE
-                    and self._probes < len(PROBE_DELAYS)):
+            # Derive the window from Pacific time even when a new queue starts
+            # just after 00:05 or a pre-reset request returns late.
+            first = next_pacific_midnight(now - RESET_BUFFER - RESET_GRACE) + RESET_BUFFER
+            if self._first_probe != first:
+                self._first_probe = first
+                self._probes = 0
+            if now < first:
+                self.resume_at = first
+            elif self._probes < len(PROBE_DELAYS):
                 self.resume_at = now + PROBE_DELAYS[self._probes]
                 self._probes += 1
             else:
-                # From 00:00 through 00:04 PT use today's buffered deadline.
-                self._first_probe = next_pacific_midnight(now - RESET_BUFFER) + RESET_BUFFER
-                self._probes = 0
-                self.resume_at = self._first_probe
+                self.resume_at = next_pacific_midnight(now) + RESET_BUFFER
         self._on_pause()

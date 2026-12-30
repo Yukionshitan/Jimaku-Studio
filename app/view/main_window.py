@@ -26,6 +26,7 @@ from app.view.home_interface import HomeInterface
 from app.view.log_interface import LogInterface
 from app.view.setting_interface import SettingInterface
 from app.view.subtitle_style_interface import SubtitleStyleInterface
+from app.view.video_join_interface import VideoJoinInterface
 
 
 class MainWindow(FluentWindow):
@@ -49,6 +50,8 @@ class MainWindow(FluentWindow):
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
         self.logInterface = LogInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
+        self.videoJoinInterface = VideoJoinInterface(self)
+        self.videoJoinInterface.transcription_requested.connect(self._load_joined_video)
         self.homeInterface.set_batch_conflict_checker(self._batch_conflict_reason)
         self.batchProcessInterface.set_home_conflict_checker(self._home_conflict_reason)
         self.batchProcessInterface.open_review_requested.connect(self._open_batch_item_in_review)
@@ -98,8 +101,9 @@ class MainWindow(FluentWindow):
         self.task_return = TransparentPushButton(self.tr("查看任务"), self.task_strip)
         self.task_cancel = TransparentPushButton(self.tr("取消当前任务"), self.task_strip)
         self.batch_return = TransparentPushButton(self.tr("批量队列"), self.task_strip)
+        self.join_return = TransparentPushButton(self.task_strip)
         row.addWidget(self.task_summary, 1)
-        for button in (self.task_return, self.task_cancel, self.batch_return):
+        for button in (self.task_return, self.task_cancel, self.join_return, self.batch_return):
             row.addWidget(button)
         column.addWidget(self.task_strip)
         self.task_strip.hide()
@@ -107,6 +111,9 @@ class MainWindow(FluentWindow):
         self.task_return.clicked.connect(self._return_to_task)
         self.task_cancel.clicked.connect(self._cancel_visible_task)
         self.batch_return.clicked.connect(lambda: self.switchTo(self.batchProcessInterface))
+        self.join_return.clicked.connect(lambda: self.switchTo(self.videoJoinInterface))
+        self.videoJoinInterface.processing_changed.connect(self._refresh_task_strip)
+        self.stackedWidget.currentChanged.connect(self._refresh_task_strip)
         self._task_timer = QTimer(self)
         self._task_timer.timeout.connect(self._refresh_task_strip)
         self._task_timer.start(400)
@@ -129,6 +136,13 @@ class MainWindow(FluentWindow):
         page = self._running_page()
         if self.stackedWidget.currentWidget() is home and home.stackedWidget.currentWidget() is page:
             page = None
+        join = self.videoJoinInterface
+        show_join = self.stackedWidget.currentWidget() is not join and join.is_processing
+        self.join_return.setVisible(show_join and page is not None)
+        if show_join:
+            self.join_return.setText(self.tr("视频拼接 ") + join.task_progress.percent_label.text())
+            if page is None:
+                page = join
         self._task_target = page
         batch = self.batchProcessInterface
         show_batch = self.stackedWidget.currentWidget() is not batch and batch.is_processing
@@ -151,7 +165,10 @@ class MainWindow(FluentWindow):
                 self.task_summary.setToolTip(label)
             return
         panel = getattr(page, "video_info_card", page)
-        if page is home.transcription_interface:
+        if page is join:
+            status = join.task_progress.status_label.text()
+            percent = join.task_progress.percent_label.text()
+        elif page is home.transcription_interface:
             status = panel.progress_status.text()
             percent = panel.progress_label.text()
         elif page is home.task_creation_interface:
@@ -160,7 +177,8 @@ class MainWindow(FluentWindow):
         else:
             status = page.status_label.text()
             percent = page.task_progress.percent_label.text()
-        text = f"{home.pivot.items[page.objectName()].text()}  ·  {percent}  {status}"
+        title = page.windowTitle() if page is join else home.pivot.items[page.objectName()].text()
+        text = f"{title}  ·  {percent}  {status}"
         self.task_summary.setText(text)
         self.task_summary.setToolTip(text)
         self.task_cancel.setEnabled(self._cancel_control(page).isEnabled())
@@ -172,19 +190,26 @@ class MainWindow(FluentWindow):
 
     def _cancel_visible_task(self):
         page = self._task_target
-        if page is not None and page is self._running_page():
+        if page is self.videoJoinInterface:
+            page.cancel_join()
+        elif page is not None and page is self._running_page():
             self._cancel_control(page).click()
 
     def _return_to_task(self):
-        if self._task_target is not None:
+        target = self._task_target
+        if target is self.videoJoinInterface:
+            self.switchTo(self.videoJoinInterface)
+        elif target is not None:
             self.switchTo(self.homeInterface)
-            self.homeInterface.stackedWidget.setCurrentWidget(self._task_target)
+            self.homeInterface.stackedWidget.setCurrentWidget(target)
 
     def initNavigation(self):
         """初始化导航栏"""
         # 添加导航项
         self.addSubInterface(self.homeInterface, FIF.HOME, self.tr("主页"))
         self.addSubInterface(self.batchProcessInterface, FIF.VIDEO, self.tr("批量处理"))
+        if hasattr(self, "videoJoinInterface"):
+            self.addSubInterface(self.videoJoinInterface, FIF.MOVIE, self.tr("视频拼接"))
         self.addSubInterface(self.glossaryInterface, FIF.DICTIONARY, self.tr("术语表"))
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
         if hasattr(self, "logInterface"):
@@ -209,6 +234,23 @@ class MainWindow(FluentWindow):
         else:
             self.setWindowTitle(APP_NAME)
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
+
+    def _load_joined_video(self, path):
+        """Prepare the speech page without starting a recognition or consuming a pending OCR selection."""
+        from app.core.task_factory import TaskFactory
+
+        home = self.homeInterface
+        busy = home.busy_reason(media_path=path)
+        if busy:
+            self.videoJoinInterface.task_error.show_error(busy)
+            return
+        try:
+            task = TaskFactory.create_transcribe_task(path, need_next_task=True)
+            if home.transcription_interface.set_task(task):
+                self.switchTo(home)
+                home.stackedWidget.setCurrentWidget(home.transcription_interface)
+        except Exception as exc:
+            self.videoJoinInterface.task_error.show_error(str(exc))
 
     def open_glossary_page(self):
         """Switch the left sidebar directly to the Glossary & Do-Not-Translate workbench."""
@@ -364,6 +406,7 @@ class MainWindow(FluentWindow):
         self.setEnabled(False)
         self._shutdown_timeout.start()
         self.batchProcessInterface.begin_shutdown()
+        self.videoJoinInterface.begin_shutdown()
         self.settingInterface.stop_background_tasks()
         self.subtitleStyleInterface.stop_background_tasks()
         self.homeInterface.begin_shutdown()
@@ -424,7 +467,7 @@ class MainWindow(FluentWindow):
         self._shutdown_timeout.stop()
         if self._shutdown_prompt is not None:
             self._shutdown_prompt.reject()
-        for page in (self.homeInterface, self.glossaryInterface, self.logInterface,
+        for page in (self.homeInterface, self.glossaryInterface, self.logInterface, self.videoJoinInterface,
                      self.batchProcessInterface, self.subtitleStyleInterface, self.settingInterface):
             page.close()
 
@@ -505,7 +548,10 @@ class MainWindow(FluentWindow):
         review._commit_subtitle_editor()
         home.subtitle_optimization_interface._commit_subtitle_editor()
         workspace = home.subtitle_workspace
-        busy = home.is_processing or bool(getattr(getattr(self, "batchProcessInterface", None), "is_processing", False))
+        busy = home.is_processing or any(
+            getattr(getattr(self, name, None), "is_processing", False)
+            for name in ("batchProcessInterface", "videoJoinInterface")
+        )
         if not workspace.has_unsaved_changes and not busy:
             return True
 

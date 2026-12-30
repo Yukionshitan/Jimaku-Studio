@@ -155,11 +155,11 @@ def check_cuda_available() -> bool:
 
 
 def available_video_output(path: Path) -> Path:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return path
     for version in count(2):
         candidate = path.with_name(f"{path.stem} ({version}){path.suffix}")
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.is_symlink():
             return candidate
 
 
@@ -182,10 +182,10 @@ def _publish_video(staged: Path, requested: Path, overwrite: bool) -> Path:
         return path
 
 
-def _nvenc_available(encoder: str, width: int, height: int) -> bool:
+def _nvenc_available(encoder: str, width: int, height: int, *, ffmpeg: str = "ffmpeg") -> bool:
     try:
         result = run_process(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
              "-f", "lavfi", "-i", f"color=s={width}x{height}:r=10", "-frames:v", "1",
              "-c:v", encoder, "-f", "null", "-"],
             timeout=8, capture_output=True,

@@ -479,7 +479,7 @@ class SettingInterface(ScrollArea):
             cfg.deeplx_endpoint,
             FIF.LINK,
             self.tr("DeepLx 后端"),
-            self.tr("输入自建 DeepLx 的后端地址(开启 DeepLx 翻译时必填)"),
+            self.tr("使用 DeepLx 翻译时必填"),
             "http://127.0.0.1:1188/translate",
             self.translateAdvancedCard,
         )
@@ -496,9 +496,7 @@ class SettingInterface(ScrollArea):
             cfg.thread_num,
             FIF.SPEED_HIGH,
             self.tr("线程数"),
-            self.tr(
-                "请求并行处理的数量，模型服务商允许的情况下建议尽可能大，数值越大速度越快"
-            ),
+            self.tr("同时发送的请求数，请留意服务限流"),
             parent=self.translateAdvancedCard,
         )
 

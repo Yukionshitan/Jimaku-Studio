@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,16 +10,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from qt_test_support import application as qt_application
 
-from PyQt5.QtCore import QEventLoop, QPoint, QRect, QTimer, Qt
+from PyQt5.QtCore import QEventLoop, QMimeData, QPoint, QRect, QTimer, QUrl, Qt
+from PyQt5.QtGui import QDragEnterEvent, QDropEvent, QImage
 from PyQt5.QtWidgets import QApplication, QStyle, QStyleOptionButton
 from PyQt5 import sip
 from qfluentwidgets import FluentIcon as FIF, FluentWindow, Theme, setTheme
 from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
-from app.core.entities import TranscribeModelEnum
+from app.core.entities import TranscribeModelEnum, TranslatorServiceEnum
 from app.view.batch_process_interface import BatchProcessInterface
+from app.view.glossary_interface import GlossaryInterface
 from app.view.home_interface import HomeInterface
+from app.view.main_window import MainWindow
 from app.view.setting_interface import SettingInterface
 from app.view.subtitle_style_interface import SubtitleStyleInterface
 
@@ -55,10 +59,14 @@ class WindowResizeTests(unittest.TestCase):
         cls.window.setAttribute(Qt.WA_DontShowOnScreen, True)
         cls.window.setMinimumWidth(700)
         cls.home = HomeInterface(cls.window)
+        cls.window.homeInterface = cls.home
+        cls.settings = SettingInterface(cls.window)
+        cls.glossary = GlossaryInterface(workspace=cls.home.subtitle_workspace, parent=cls.window)
         cls.styles = SubtitleStyleInterface(cls.window)
         pages = [
             (cls.home, FIF.HOME, "Home"),
-            (SettingInterface(cls.window), FIF.SETTING, "Settings"),
+            (cls.settings, FIF.SETTING, "Settings"),
+            (cls.glossary, FIF.DICTIONARY, "Glossary"),
             (cls.styles, FIF.FONT, "Styles"),
             (BatchProcessInterface(cls.window), FIF.VIDEO, "Batch"),
         ]
@@ -71,6 +79,7 @@ class WindowResizeTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.window.hide()
+        cls.glossary.close()
         cls.home.close()
         sip.delete(cls.window)
         cls.recent.stop()
@@ -88,6 +97,134 @@ class WindowResizeTests(unittest.TestCase):
     def assert_visible_in_viewport(self, control, area):
         rectangle = QRect(control.mapTo(area.viewport(), QPoint(0, 0)), control.size())
         self.assertTrue(area.viewport().rect().contains(rectangle), (rectangle, area.viewport().rect()))
+
+    def test_rapid_sidebar_switches_do_not_accumulate_offsets_or_continue_audition(self):
+        with patch.object(self.home.audition_controller, "stop") as stop:
+            for page in (self.styles, self.settings) * 4:
+                MainWindow.switchTo(self.window, page)
+                self.assertIs(self.window.stackedWidget.currentWidget(), page)
+                self.assertLessEqual(abs(page.y()), 16)
+            stop.assert_called_once()
+        settle(240)
+        self.assertEqual(self.settings.y(), 0)
+        bar = self.settings.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        MainWindow.switchTo(self.window, self.settings)
+        self.assertGreater(bar.value(), 0)
+
+    def test_long_download_status_keeps_cancel_reachable_and_blocks_replacement_drops(self):
+        page = self.home.task_creation_interface
+        self.window.resize(700, 450)
+        previous = page.search_input.text()
+        source = "https://example.invalid/test"
+        page.search_input.setText(source)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "new.mp4"
+        path.touch()
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(str(path))])
+
+        def drop(actions):
+            for cls, handler in ((QDragEnterEvent, page.dragEnterEvent), (QDropEvent, page.dropEvent)):
+                event = cls(QPoint(3, 4), actions, data, Qt.LeftButton, Qt.ShiftModifier)
+                handler(event)
+                self.assertFalse(event.isAccepted())
+                self.assertEqual(page.search_input.text(), source)
+
+        thread = object()
+        try:
+            drop(Qt.MoveAction)
+            page._download_threads.add(thread)
+            page._update_download_ui()
+            status = "正在下载 · " + "测试文件名" * 32 + ".mp4"
+            page.on_create_task_progress(68, status)
+            settle()
+            self.assertEqual(page.status_label.toolTip(), status)
+            self.assertIn("…", page.status_label.text())
+            self.assert_visible_in_viewport(page.cancel_download_button, self.home.page_scroll)
+            drop(Qt.MoveAction | Qt.CopyAction)
+        finally:
+            page._complete_download(thread)
+            page.search_input.setText(previous)
+
+    def test_workflow_tab_animation_survives_clicks_and_mode_changes_realign_it(self):
+        pivot = self.home.pivot
+        previous = cfg.asr_review_mode.value
+        try:
+            cfg.set(cfg.asr_review_mode, "smart", save=False)
+            for key in ("VideoSynthesisInterface", "TaskCreationInterface", "SubtitleInterface"):
+                pivot.items[key].click()
+                self.assertEqual(pivot.slideAni.state(), pivot.slideAni.Running)
+                pivot.slideAni.setCurrentTime(pivot.slideAni.duration() // 2)
+            for mode in ("pro", "smart"):
+                cfg.set(cfg.asr_review_mode, mode, save=False)
+                settle()
+                self.assertEqual(pivot.slideAni.value(), pivot.currentItem().x())
+        finally:
+            cfg.set(cfg.asr_review_mode, previous, save=False)
+
+    def test_compact_glossary_can_scroll_to_test_input_without_overlapping_table(self):
+        MainWindow.switchTo(self.window, self.glossary)
+        self.window.resize(700, 450)
+        settle(220)
+        self.assertEqual(self.window.height(), 450)
+        area = self.glossary.workbench_scroll
+        workbench = self.glossary.workbench
+        self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+        self.assertLess(workbench.glossary_table.geometry().bottom(),
+                        workbench.glossary_test_input.parentWidget().y())
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+        self.assert_visible_in_viewport(workbench.glossary_test_input, area)
+
+    def test_compact_style_preview_fits_viewport_and_recovers_two_columns(self):
+        page = self.styles
+        MainWindow.switchTo(self.window, page)
+        image = QImage(1280, 720, QImage.Format_RGB32)
+        image.fill(Qt.black)
+        page.previewImage.setImage(image)
+        page.updatePreviewImage()
+        self.window.resize(700, 450)
+        settle(220)
+        self.assertTrue(page.pane_tabs.isVisible())
+        self.assertTrue(page.settingsScrollArea.isVisible())
+        page.pane_tabs.items["preview"].click()
+        settle()
+        self.assertTrue(page.previewScrollArea.isVisible())
+        self.assertFalse(page.settingsScrollArea.isVisible())
+        for width, compact in ((700, True), (1400, False), (960, False), (700, True)):
+            self.window.resize(width, 600)
+            settle()
+            self.assertEqual(page.pane_tabs.isVisible(), compact)
+            self.assertEqual(page.settingsScrollArea.isVisible(), not compact)
+            self.assertEqual(page.previewScrollArea.horizontalScrollBar().maximum(), 0)
+            self.assertGreater(page.previewImage.width(), 300)
+            self.assert_visible_in_viewport(page.previewImage, page.previewScrollArea)
+        page.pane_tabs.setCurrentItem("settings")
+
+    def test_narrow_settings_keep_controls_in_view_when_reversing_collapse(self):
+        MainWindow.switchTo(self.window, self.settings)
+        self.window.resize(700, 780)
+        card = self.settings.translateAdvancedCard
+        previous = cfg.translator_service.value
+        try:
+            for service in (TranslatorServiceEnum.DEEPLX, TranslatorServiceEnum.OPENAI):
+                cfg.set(cfg.translator_service, service, save=False)
+                settle()
+                self.assertEqual(card.horizontalScrollBar().maximum(), 0)
+            card.setExpand(True)
+            card.expandAni.setCurrentTime(card.expandAni.duration())
+            card.setExpand(False)
+            card.expandAni.setCurrentTime(card.expandAni.duration() // 2)
+            middle = card.height()
+            self.assertGreater(middle, card.card.height())
+            card.setExpand(True)
+            self.assertEqual(card.height(), middle)
+            card.expandAni.setCurrentTime(card.expandAni.duration())
+            self.assertEqual(card.height(), card.card.height() + card._content_height())
+        finally:
+            card.setExpand(False)
+            card.expandAni.setCurrentTime(card.expandAni.duration())
+            cfg.set(cfg.translator_service, previous, save=False)
 
     def test_transcription_and_export_shrink_and_expand_after_switching(self):
         for page in (1, 3, 4, 1, 4):
@@ -216,6 +353,15 @@ class WindowResizeTests(unittest.TestCase):
         faster.scrollArea.verticalScrollBar().setValue(faster.scrollArea.verticalScrollBar().maximum())
         settle()
         self.assert_visible_in_viewport(faster.prompt_card.lineEdit, faster.scrollArea)
+
+        self.window.resize(700, 650)
+        settle()
+        for card in (faster.program_card, faster.vocal_separation_card, faster.prompt_card):
+            with self.subTest(card=card.titleLabel.text()):
+                self.assertLessEqual(card.minimumSizeHint().width(), card.width())
+                faster.scrollArea.ensureWidgetVisible(card, 0, 0)
+                settle()
+                self.assert_visible_in_viewport(card, faster.scrollArea)
 
     def test_switching_back_clears_scroll_and_has_no_hidden_page_blank_space(self):
         self.home.stackedWidget.setCurrentIndex(1)

@@ -2,17 +2,18 @@ import logging
 import os
 import threading
 
-from PyQt5.QtCore import QEventLoop, QSize, QTimer, Qt
-from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy
+from PyQt5.QtCore import QEasingCurve, QEventLoop, QSize, QTimer, Qt
+from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget, QHBoxLayout, QVBoxLayout
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
-    CaptionLabel, TransparentPushButton,
+    TransparentPushButton,
     FluentWindow,
     NavigationItemPosition,
     SplashScreen,
 )
 
 from app.common.config import cfg
+from app.components.page_style import ElidedStatusLabel
 from app.config import APP_NAME, APPDATA_PATH, CACHE_PATH, LOG_PATH
 from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_root
 from app.core.subtitle_media import prune_stale_links
@@ -95,9 +96,7 @@ class MainWindow(FluentWindow):
         self.task_strip = QWidget(self)
         row = QHBoxLayout(self.task_strip)
         row.setContentsMargins(12, 3, 12, 3)
-        self.task_summary = CaptionLabel("", self.task_strip)
-        self.task_summary.setTextFormat(Qt.PlainText)
-        self.task_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.task_summary = ElidedStatusLabel(self.task_strip, mode=Qt.ElideRight)
         self.task_return = TransparentPushButton(self.tr("查看任务"), self.task_strip)
         self.task_cancel = TransparentPushButton(self.tr("取消当前任务"), self.task_strip)
         self.batch_return = TransparentPushButton(self.tr("批量队列"), self.task_strip)
@@ -114,6 +113,7 @@ class MainWindow(FluentWindow):
         self.join_return.clicked.connect(lambda: self.switchTo(self.videoJoinInterface))
         self.videoJoinInterface.processing_changed.connect(self._refresh_task_strip)
         self.stackedWidget.currentChanged.connect(self._refresh_task_strip)
+        self.homeInterface.stackedWidget.currentChanged.connect(self._refresh_task_strip)
         self._task_timer = QTimer(self)
         self._task_timer.timeout.connect(self._refresh_task_strip)
         self._task_timer.start(400)
@@ -162,7 +162,6 @@ class MainWindow(FluentWindow):
                     if index >= 0:
                         label += f"　{batch.task_table.cellWidget(index, 2).percent.text()}　{os.path.basename(running.file_path)}"
                 self.task_summary.setText(label)
-                self.task_summary.setToolTip(label)
             return
         panel = getattr(page, "video_info_card", page)
         if page is join:
@@ -172,15 +171,15 @@ class MainWindow(FluentWindow):
             status = panel.progress_status.text()
             percent = panel.progress_label.text()
         elif page is home.task_creation_interface:
-            status = panel.status_label.text()
-            percent = ""
+            status = panel.status_label.full_text
+            value = panel.progress_bar.value()
+            percent = f"{value}%" if value > 0 else ""
         else:
             status = page.status_label.text()
             percent = page.task_progress.percent_label.text()
         title = page.windowTitle() if page is join else home.pivot.items[page.objectName()].text()
-        text = f"{title}  ·  {percent}  {status}"
+        text = f"{title}  ·  {percent}  {status}" if percent else f"{title}  ·  {status}"
         self.task_summary.setText(text)
-        self.task_summary.setToolTip(text)
         self.task_cancel.setEnabled(self._cancel_control(page).isEnabled())
 
     def _cancel_control(self, page):
@@ -194,6 +193,7 @@ class MainWindow(FluentWindow):
             page.cancel_join()
         elif page is not None and page is self._running_page():
             self._cancel_control(page).click()
+        self._refresh_task_strip()
 
     def _return_to_task(self):
         target = self._task_target
@@ -233,7 +233,19 @@ class MainWindow(FluentWindow):
             self.setWindowTitle(f"{interface.windowTitle()} - {APP_NAME}")
         else:
             self.setWindowTitle(APP_NAME)
-        self.stackedWidget.setCurrentWidget(interface, popOut=False)
+        view = self.stackedWidget.view
+        previous = view.currentWidget()
+        index = view.indexOf(interface)
+        if previous is interface or index < 0:
+            return
+        if previous is self.homeInterface:
+            self.homeInterface.audition_controller.stop()
+
+        # Fluent starts from the page's last position, even after an interrupted slide.
+        interface.move(0, 0)
+        animate = self.isVisible() and QApplication.isEffectEnabled(Qt.UI_General)
+        view.aniInfos[index].deltaY = 12 if animate else 0
+        view.setCurrentWidget(interface, duration=160 if animate else 0, easingCurve=QEasingCurve.OutCubic)
 
     def _load_joined_video(self, path):
         """Prepare the speech page without starting a recognition or consuming a pending OCR selection."""

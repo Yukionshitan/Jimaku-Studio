@@ -7,7 +7,7 @@ from typing import Optional
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import FluentIcon as FIF, TransparentPushButton
+from qfluentwidgets import FluentIcon as FIF, SingleDirectionScrollArea, TransparentPushButton
 
 from app.components.glossary_workbench import GlossaryWorkbenchWidget
 from app.components.page_style import (
@@ -64,7 +64,14 @@ class GlossaryInterface(QWidget):
         self.help_btn.clicked.connect(self.workbench.open_help_dialog)
         self.workbench.locate_row_requested.connect(self.locate_row_requested.emit)
         self.workbench.retranslate_rows_requested.connect(self.retranslate_rows_requested.emit)
-        layout.addWidget(self.workbench, 1)
+        self.workbench_scroll = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self)
+        self.workbench_scroll.setWidgetResizable(True)
+        self.workbench_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.workbench_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.workbench_scroll.setWidget(self.workbench)
+        self.workbench_scroll.viewport().setAutoFillBackground(False)
+        self.workbench.setAutoFillBackground(False)
+        layout.addWidget(self.workbench_scroll, 1)
 
         apply_page_font(self)
 

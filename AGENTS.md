@@ -5,10 +5,11 @@ Project-specific rules, runtime conventions, and architectural invariants learne
 ## 1. Python Runtime & Test Execution (Windows)
 
 - **Always use the bundled runtime**, not system `python`:
-  - Full test suite: `./runtime/python.exe -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v`
+  - Full test suite: `./runtime/python.exe -B -X utf8 -m unittest discover -s tests -t . -p "test_*.py" -q`
   - Single test file (when the file has `unittest.main()`): `./runtime/python.exe -B -X utf8 tests/test_<name>.py -v`
   - Single test file via discovery: pass `-t .` (`./runtime/python.exe -B -X utf8 -m unittest discover -s tests -t . -p "test_<name>.py" -v`) because the embedded Python `._pth` omits `.` from `sys.path` unless `-t .` is supplied.
-- **Japanese reading dependency (`pykakasi`)**: Bundled under `AppData/gap-review-runtime` rather than standard site-packages. Both `app/core/bk_asr/asr_verifier.py` and `app/core/subtitle_processor/translation_alignment.py` lazy-load from `Path(APPDATA_PATH) / "gap-review-runtime"` and the repo's `AppData/gap-review-runtime`.
+  - Real GPU OCR test is skipped by default; enable only in a dedicated process with `$env:JIMAKU_STUDIO_TEST_OCR_GPU = "1"` and `test_ocr_gpu.py`.
+- **Isolated runtimes & data root**: Desktop deps live in `runtime/` (`requirements.txt`); GPU ASR/vocal separation in `runtime-gpu/`; GPU MangaOCR subprocess in `runtime-ocr/` (`requirements-ocr.txt`, falling back to `runtime-gpu/`); CPU Qwen3-ASR & `pykakasi` in `AppData/gap-review-runtime/` (lazy-loaded by `asr_verifier.py` and `translation_alignment.py`). Data root honors `JIMAKU_STUDIO_DATA_ROOT` before legacy `VIDEOCAPTIONER_DATA_ROOT`.
 - **Test isolation**:
   - Import `isolated_app_data` before app modules so `APPDATA_PATH` / `CACHE_PATH` point to a temporary directory and never pollute `AppData/`.
   - Import `qt_test_support` for Qt widgets/models (`SubtitleTableModel`, `RowRetranscribeDialog`, etc.).
@@ -18,14 +19,17 @@ Project-specific rules, runtime conventions, and architectural invariants learne
 
 Whenever derived logic changes in any of these pipelines, bump the corresponding version constant so stale caches/reports do not silently bypass the fix:
 
-| Subsystem | Constant | File |
-|---|---|---|
-| Shadow gap/anomaly detector | `DETECTOR_POLICY_VERSION` | `app/core/bk_asr/asr_verifier.py` |
-| Hallucination filter | `FILTER_VERSION` | `app/core/bk_asr/hallucination_filter.py` |
-| Japanese boundary refiner | `REFINER_VERSION` | `app/core/bk_asr/japanese_segment_refiner.py` |
-| Relisten context scoring | `RELISTEN_SCORING_VERSION` | `app/core/bk_asr/row_retranscriber.py` |
-| Auto-glossary LLM cache | `AUTO_GLOSSARY_CACHE_VERSION` | `app/core/subtitle_processor/auto_glossary.py` |
-| Semantic review checkpoints | `SEMANTIC_REVIEW_VERSION` | `app/core/subtitle_processor/semantic_review.py` |
+| Subsystem | Constant | Current | File |
+|---|---|---|---|
+| Shadow gap/anomaly detector | `DETECTOR_POLICY_VERSION` | `"v8"` | `app/core/bk_asr/asr_verifier.py` |
+| Hallucination filter | `FILTER_VERSION` | `"whisper-evidence-v16"` | `app/core/bk_asr/hallucination_filter.py` |
+| Japanese boundary refiner | `REFINER_VERSION` | `"ja-refiner-v9"` | `app/core/bk_asr/japanese_segment_refiner.py` |
+| Relisten context scoring | `RELISTEN_SCORING_VERSION` | `"relisten-scoring-v6"` | `app/core/bk_asr/row_retranscriber.py` |
+| Auto-glossary LLM cache | `AUTO_GLOSSARY_CACHE_VERSION` | `"auto-glossary-v10"` | `app/core/subtitle_processor/auto_glossary.py` |
+| Pre-translation web research | `WEB_RESEARCH_VERSION` | `"web-research-v3"` | `app/core/subtitle_processor/web_research.py` |
+| Semantic review checkpoints | `SEMANTIC_REVIEW_VERSION` | `"semantic-v19"` | `app/core/subtitle_processor/semantic_review.py` |
+| Segment translation prompt | `SEGMENT_CACHE_PROMPT_VERSION` | `"v2.3-ordered-window"` | `app/core/subtitle_processor/segment_cache.py` |
+| State / Context schema | `STATE_SCHEMA_VERSION` / `CONTEXT_SCHEMA_VERSION` | `1` / `2` | `translation_state.py` / `translation_context.py` |
 
 - `FasterWhisperASR._read_cache_entry` explicitly validates `derived_verification.hallucination_filter_version` and `refiner_version` (in addition to cache keys) so fallback key reads reject outdated entries.
 - `ASRVerifierReport.preserve_unchanged_ids(previous)` preserves user dismissal IDs across `DETECTOR_POLICY_VERSION` upgrades for byte-equivalent evidence records.
@@ -78,3 +82,22 @@ Whenever derived logic changes in any of these pipelines, bump the corresponding
   - `ASRData.to_srt` writes `<file>.srt.layout.json` beside multiline `.srt` exports (with content-hashed local cache fallback) and removes stale sidecars when re-saving single-line `.srt` files.
   - `ASRData.from_subtitle_file` checks `<file>.srt.layout.json` before the local cache so identical SRT bytes with different line-split boundaries stay distinct; `load_review_subtitle` honors `data.file_layout`.
   - `ASRData.output_files(path)` yields the subtitle, ignored-rows cache, and `.srt.layout.json` so transactional rollback in `ProjectService`, `SubtitlePipelineRunner`, and `BatchProcessThread` restores them together.
+
+## 8. Semantic Review, Web Research & Pre-Export Hallucination Gate
+
+- **Semantic review attribution (`app/core/subtitle_processor/semantic_review.py`)**: Every reported issue must quote text visible in the target row. If a quote is missing from the row, blames a neighbor's text, or swaps source/translation, strip neighbors and run one isolated single-row recheck. If two valid responses still cannot confirm attribution, record low-priority `unconfirmed_attribution` (counts as covered, must NOT trigger Qwen quick listen or enter external agent packs).
+- **Web glossary research (`app/core/subtitle_processor/web_research.py`, `web_search_providers.py`)**: Opt-in bounded pre-translation lookup (public HTTP(S) static pages ≤ 1 MiB, 24h local cache when translation cache is enabled). `excluded_sources` must never enter trusted LLM context; `web_verified` entries stay distinct from `user_verified` and never overwrite user decisions.
+- **Pre-export hallucination review (`app/core/subtitle_processor/export_hallucinations.py`)**: Unconfirmed high-risk ASR hallucinations block direct publication and surface a consolidated confirmation dialog (in batch queues, the task pauses as needs-review while other tasks continue; Ctrl+S saves a review draft instead of publishing).
+
+## 9. Overnight Batch Recovery, Project Tools, OCR & Video Joining
+
+- **Gemini daily quota (`app/core/subtitle_processor/daily_quota.py`, `rate_limit.py`)**: Only explicit non-zero `PerDay` quota errors pause batch network traffic (local GPU ASR/vocal separation keeps running). Recovery uses a single serialized probe at Pacific `00:05` (`America/Los_Angeles` via Qt `QTimeZone`), retrying at `+3m` / `+5m` within the 15-minute grace window before waiting for the next day. Regular 429/503 and zero-limit models never trigger day-long waits; stopping/clearing the queue clears the pause.
+- **Project tools (`app/application/project_tools.py`, `app/components/dialogue_cleanup.py`)**:
+  - Series templates (`series-glossary-v1`) export only `user_verified` + `enabled` entries for the active target language; `transcription_interface.py` must preserve `series_template` across same-file transcription retries and manual OCR launches, clearing it when switching files.
+  - `dialogue_16k.wav` recycle-bin cleanup revalidates project identity, `state_revision`, source/output SHA-256, and separator stamp inside `project_file_lock`. Bulk scan (`scan_delivered_tracks`) supports legacy pre-`status` records (only when `output_path` is outside `work-dir`/project) and moved exports (`delivery_present=False`, unchecked by default in UI); single-media right-click cleanup (`delivered_track`) still requires the published output on disk.
+- **GPU MangaOCR (`scripts/ocr_app.py`, `ocr_worker.py`, `ocr_layout.py`, `ocr_export.py`)**: Runs in an isolated subprocess with NVDEC + CUDA FP16 and intentionally never falls back to CPU; OCR mode applies only to the current video.
+- **Video joining (`app/core/utils/video_join.py`, `app/view/video_join_interface.py`)**: Stream-copy verifies matching layout/codecs/timebases/fps (ignoring `attached_pic` covers) and tolerates bounded AAC/HE-AAC priming DTS overlaps; transcode mode pads video tails (`tpad=stop_duration`) to keep A/V sync across cuts; `_verify` probes a decodable frame after every cut before non-overwriting publication.
+
+## 10. Low-Token Context Hygiene (for Agents)
+
+- Avoid loading mega-files whole (`subtitle_review_interface.py` ~5.3k, `glossary_workbench.py` ~3.3k, `translate.py` ~2.6k, `subtitle_interface.py` ~2.4k, `architecture_audit.md`) unless strictly needed. Search for target symbols first, then read bounded line ranges alongside the corresponding `tests/test_*.py` module.

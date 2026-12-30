@@ -672,7 +672,7 @@ class FasterWhisperSettingWidget(QWidget):
 
         self.program_card = LineEditSettingCard(
             cfg.faster_whisper_program, FIF.FOLDER, self.tr("程序路径"),
-            self.tr("选择完整的 XXL 安装目录中的程序，可切换备份版和候选版"),
+            self.tr("指定完整 XXL 安装目录中的程序"),
             "faster-whisper-xxl.exe", self.setting_group,
         )
         self.preset_card = MyComboBoxSettingCard(
@@ -735,11 +735,11 @@ class FasterWhisperSettingWidget(QWidget):
         self._syncing_vocal_mode = False
         self._vocal_modes = [
             ("off", self.tr("不分离（推荐轻声/耳语）"),
-             self.tr("直接识别原音轨，避免人声分离器把轻声或耳语对白当底噪抹掉")),
+             self.tr("直接识别原音轨，保留轻声和耳语")),
             ("source_mdx", self.tr("原声轨分离人声（推荐有BGM）"),
-             self.tr("优先用 BS-RoFormer 从立体声分离并保存人声，供转录和复听使用")),
+             self.tr("优先用 BS-RoFormer 分离人声，供转录和复听")),
             ("mono_mdx", self.tr("单声道降采样分离（兼容）"),
-             self.tr("先转为 16kHz 单声道再做 MDX 分离，临时音频较小但可能损失轻声")),
+             self.tr("先转 16 kHz 单声道再分离，可能损失轻声")),
         ]
         self.vocal_separation_card = MyComboBoxSettingCard(
             FIF.MUSIC,
@@ -797,7 +797,7 @@ class FasterWhisperSettingWidget(QWidget):
             cfg.faster_whisper_prompt,
             FIF.CHAT,
             self.tr("提示词"),
-            self.tr("可选的提示词（日语专名建议放在字幕编辑器的“文稿提示”中校对，默认留空）"),
+            self.tr("默认留空，日语专名建议在「文稿提示」中校对"),
             "",
             self.other_group,
         )

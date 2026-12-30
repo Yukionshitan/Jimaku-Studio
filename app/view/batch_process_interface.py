@@ -24,7 +24,6 @@ from qfluentwidgets import (
     CaptionLabel,
     PushButton,
     TableWidget,
-    ProgressBar,
     PrimaryPushButton,
     InfoBar,
     InfoBarPosition,
@@ -61,6 +60,7 @@ from app.components.page_style import (
     PAGE_SPACING,
     PageHeader,
     RADIUS_MD,
+    TaskProgressBar,
     apply_page_font,
     apply_table_polish,
     mono_font,
@@ -76,7 +76,7 @@ class TaskProgressCell(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(8)
-        self.bar = ProgressBar(self)
+        self.bar = TaskProgressBar(self)
         self.percent = CaptionLabel("0%", self)
         self.percent.setFont(mono_font(12))
         self.percent.setFixedWidth(44)

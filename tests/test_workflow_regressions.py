@@ -24,7 +24,7 @@ from app.core.entities import (BatchTaskStatus, BatchTaskType, SubtitleConfig, S
                                SynthesisConfig, SynthesisTask, TranscribeTask, TranslatorServiceEnum, VideoInfo)
 from app.thread.batch_process_thread import BatchProcessThread, BatchTask
 from app.thread.subtitle_thread import SubtitleThread
-from app.view.batch_process_interface import BatchProcessInterface
+from app.view.batch_process_interface import BatchProcessInterface, TaskProgressCell
 from app.view.subtitle_interface import SubtitleInterface
 from app.view.subtitle_style_interface import PreviewThread, SubtitleStyleInterface
 from app.view.transcription_interface import TranscriptionInterface
@@ -248,6 +248,40 @@ class WorkflowRegressions(unittest.TestCase):
         widget.finish("complete")
         self.assertEqual(widget.percent_label.text(), "100%")
         self.assertFalse(widget.timer.isActive())
+
+    def test_progress_animation_stops_offscreen_and_does_not_rewind_on_retry(self):
+        widget = self.widget(TaskProgressWidget)
+        widget.show()
+        widget.begin("preparing")
+        self.assertTrue(widget.busy_bar.isStarted())
+        widget.hide()
+        self.assertFalse(widget.busy_bar.isStarted())
+        widget.show()
+        self.assertTrue(widget.busy_bar.isStarted())
+        widget.update_progress(35, "encoding")
+        widget.finish("complete")
+        self.assertEqual(widget.progress_bar.val, 100)
+        widget.begin("next task")
+        self.assertEqual(widget.progress_bar.val, 0)
+        widget.update_progress(3, "encoding")
+        widget.cancel("cancelled")
+        self.assertEqual(widget.progress_bar.val, 3)
+        self.assertEqual(widget.progress_bar.ani.state(), widget.progress_bar.ani.Stopped)
+
+    def test_batch_progress_does_not_rewind_or_animate_offscreen(self):
+        cell = self.widget(TaskProgressCell)
+        cell.show()
+        cell.setValue(88)
+        cell.bar.ani.setCurrentTime(cell.bar.ani.duration())
+        self.assertEqual(cell.bar.val, 88)
+        cell.setValue(0)
+        self.assertEqual(cell.bar.val, 0)
+        cell.setValue(50)
+        cell.hide()
+        cell.setValue(72)
+        self.assertEqual(cell.bar.val, 72)
+        self.assertEqual(cell.percent.text(), "72%")
+        self.assertEqual(cell.bar.ani.state(), cell.bar.ani.Stopped)
 
     def test_batch_file_dialog_filters_match_each_task_type(self):
         widget = self.widget(BatchProcessInterface)

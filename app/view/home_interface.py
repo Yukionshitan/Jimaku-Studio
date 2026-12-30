@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from PyQt5.QtCore import QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QTimer, Qt, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar, SegmentedWidget, SingleDirectionScrollArea
 
@@ -40,6 +40,8 @@ class HomeInterface(QWidget):
 
         # 创建分段控件和堆叠控件
         self.pivot = SegmentedWidget(self)
+        self.pivot.slideAni.setDuration(160)
+        self.pivot.slideAni.setEasingCurve(QEasingCurve.OutCubic)
         self.pivot.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         self.pivot.setFixedHeight(36)
 
@@ -192,6 +194,10 @@ class HomeInterface(QWidget):
             str(cfg.asr_review_mode.value or "smart").strip().lower() == "pro"
             or self.stackedWidget.currentWidget() is self.asr_review_interface
         )
+        # Recomputing indicator geometry cancels an in-flight tab animation.
+        if getattr(self, "_asr_tab_visible", None) == show_asr:
+            return
+        self._asr_tab_visible = show_asr
         asr_item = self.pivot.items.get("ASRReviewInterface")
         if asr_item is not None:
             asr_item.setVisible(show_asr)
@@ -215,6 +221,7 @@ class HomeInterface(QWidget):
         for route_key, text in labels:
             if route_key in self.pivot.items:
                 self.pivot.setItemText(route_key, text)
+        self.pivot.layout().activate()
         self.pivot._adjustIndicatorPos()
         self.pivot.update()
 

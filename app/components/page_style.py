@@ -12,7 +12,9 @@ from qfluentwidgets import (
     CaptionLabel,
     ExpandGroupSettingCard,
     IndeterminateProgressBar,
+    IndeterminateProgressRing,
     ProgressBar,
+    ProgressRing,
     PushButton,
     ThemeColor,
     TitleLabel,
@@ -546,75 +548,70 @@ class CollapsibleGroupCard(ExpandGroupSettingCard):
 
     def _sync_separators(self):
         seen_visible = False
+        pending = None
         for idx in range(self.viewLayout.count()):
             item = self.viewLayout.itemAt(idx)
             w = item.widget() if item else None
             if w is None:
                 continue
             if isinstance(w, GroupSeparator):
-                next_visible = False
-                for nxt in range(idx + 1, self.viewLayout.count()):
-                    nw = self.viewLayout.itemAt(nxt).widget()
-                    if nw is not None and not isinstance(nw, GroupSeparator):
-                        if not nw.isHidden():
-                            next_visible = True
-                            break
-                w.setVisible(seen_visible and next_visible)
+                if pending is not None:
+                    pending.hide()
+                pending = w
             elif not w.isHidden():
+                if pending is not None:
+                    pending.setVisible(seen_visible)
+                    pending = None
                 seen_visible = True
+        if pending is not None:
+            pending.hide()
 
     def set_group_widget_visible(self, widget: QWidget, visible: bool):
         widget.setVisible(visible)
-        self._sync_separators()
         self._adjustViewSize()
 
-    def _adjustViewSize(self):
-        self._sync_separators()
-        h = self._content_height()
-        self.view.setFixedHeight(h)
-        self.spaceWidget.setFixedHeight(h)
-        self.scrollWidget.setFixedHeight(h * 2)
-        if self.isExpand:
-            self.setFixedHeight(self.card.height() + h)
-            self.verticalScrollBar().setValue(0)
-        else:
-            self.setFixedHeight(self.card.height())
-            self.verticalScrollBar().setValue(h)
-
-    def setExpand(self, isExpand: bool):
-        if self.isExpand == isExpand:
-            return
-        self.expandAni.stop()
+    def _size_group_content(self):
         self._sync_separators()
         h = self._content_height()
         self.view.setFixedHeight(h)
         self.spaceWidget.setFixedHeight(h)
         self.scrollWidget.setFixedHeight(h * 2)
         self.verticalScrollBar().setRange(0, h)
+        return h
+
+    def _adjustViewSize(self):
+        self.expandAni.stop()
+        self._size_group_content()
+        self._on_expand_finished()
+
+    def setExpand(self, isExpand: bool):
+        if self.isExpand == isExpand:
+            return
+        self.expandAni.stop()
+        # Reverse from the exposed height, even if the last slide never finished.
+        exposed = self.height() - self.card.height()
+        h = self._size_group_content()
+        start = max(0, min(h, h - exposed))
+        end = 0 if isExpand else h
 
         self.isExpand = isExpand
         self.setProperty("isExpand", isExpand)
         self.setStyle(self.style())
 
-        if isExpand:
-            self.verticalScrollBar().setValue(h)
-            self.expandAni.setStartValue(h)
-            self.expandAni.setEndValue(0)
-        else:
-            start_val = min(h, self.verticalScrollBar().value())
-            self.expandAni.setStartValue(start_val)
-            self.expandAni.setEndValue(h)
-
+        self.verticalScrollBar().setValue(start)
+        self.expandAni.setStartValue(start)
+        self.expandAni.setEndValue(end)
+        self.expandAni.setDuration(max(65, round(170 * abs(end - start) / max(h, 1))))
         self.expandAni.start()
         self.card.expandButton.setExpand(isExpand)
 
     def _onExpandValueChanged(self):
-        vh = self._content_height()
+        vh = self.view.height()
         base = self.card.height()
         self.setFixedHeight(max(base + vh - self.verticalScrollBar().value(), base))
 
     def _on_expand_finished(self):
-        h = self._content_height()
+        h = self.view.height()
         if self.isExpand:
             self.verticalScrollBar().setValue(0)
             self.setFixedHeight(self.card.height() + h)
@@ -650,6 +647,32 @@ class PageHeader(QWidget):
         )
 
 
+class ElidedStatusLabel(CaptionLabel):
+    """Keep the full task description accessible without widening the window."""
+
+    def __init__(self, parent=None, *, mode=Qt.ElideMiddle):
+        super().__init__(parent)
+        self._mode = mode
+        self.full_text = ""
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def setText(self, text):
+        if self.full_text != text:
+            self.full_text = text
+            self.setToolTip(text)
+            self.setAccessibleName(text)
+            self._fit_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
+
+    def _fit_text(self):
+        line = " ".join(self.full_text.splitlines())
+        super().setText(self.fontMetrics().elidedText(line, self._mode, self.contentsRect().width()))
+
+
 class TaskErrorBar(QWidget):
     """Keep the summary and full copyable error with the failed task."""
 
@@ -683,6 +706,62 @@ class TaskErrorBar(QWidget):
             QApplication.clipboard().setText(self._error)
 
 
+class _TaskProgressMotion:
+    """Animate forward progress only while the user can see it."""
+
+    def setValue(self, value):
+        animate = (self.isVisible() and self.minimum() < value < self.maximum()
+                   and value >= self.value() and QApplication.isEffectEnabled(Qt.UI_General))
+        if not animate:
+            self.ani.stop()
+        self.setUseAni(animate)
+        super().setValue(value)
+
+    def _settle(self):
+        self.ani.stop()
+        self.setVal(self.value())
+
+    def hideEvent(self, event):
+        self._settle()
+        super().hideEvent(event)
+
+    def error(self):
+        self._settle()
+        super().error()
+
+    def pause(self):
+        self._settle()
+        super().pause()
+
+
+class TaskProgressBar(_TaskProgressMotion, ProgressBar):
+    pass
+
+
+class TaskProgressRing(_TaskProgressMotion, ProgressRing):
+    pass
+
+
+class _VisibleBusyMotion:
+    """Tie the infinite animation to actual visibility, including parent page changes."""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.start()
+
+    def hideEvent(self, event):
+        self.stop()
+        super().hideEvent(event)
+
+
+class TaskBusyBar(_VisibleBusyMotion, IndeterminateProgressBar):
+    pass
+
+
+class TaskBusyRing(_VisibleBusyMotion, IndeterminateProgressRing):
+    pass
+
+
 class TaskProgressWidget(QWidget):
     """Show measured progress separately from preparation and elapsed time."""
 
@@ -695,8 +774,8 @@ class TaskProgressWidget(QWidget):
         self.status_label.setMinimumWidth(100)
         self.status_label.setMaximumWidth(300)
         self.status_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        self.progress_bar = ProgressBar(self)
-        self.busy_bar = IndeterminateProgressBar(self, start=False)
+        self.progress_bar = TaskProgressBar(self)
+        self.busy_bar = TaskBusyBar(self, start=False)
         self.percent_label = CaptionLabel("", self)
         self.percent_label.setFixedWidth(48)
         self.percent_label.setFont(mono_font(12, QFont.Medium))
@@ -725,7 +804,6 @@ class TaskProgressWidget(QWidget):
 
     def begin(self, status):
         self.progress_bar.resume()
-        self.progress_bar.setValue(0)
         self._started_at = time.monotonic()
         self._update_elapsed()
         self.timer.start()
@@ -741,13 +819,7 @@ class TaskProgressWidget(QWidget):
         self.percent_label.setText(f"{value}%" if value else "—")
         self.progress_bar.setValue(value)
         self.progress_bar.setVisible(value > 0)
-        if value == 0:
-            if self.busy_bar.isHidden():
-                self.busy_bar.start()
-            self.busy_bar.show()
-        else:
-            self.busy_bar.stop()
-            self.busy_bar.hide()
+        self.busy_bar.setVisible(value == 0)
 
     def finish(self, status):
         self.update_progress(100, status)
@@ -755,7 +827,6 @@ class TaskProgressWidget(QWidget):
 
     def fail(self, status):
         self._stop_clock()
-        self.busy_bar.stop()
         self.busy_bar.hide()
         self.progress_bar.show()
         self.progress_bar.error()
@@ -764,7 +835,6 @@ class TaskProgressWidget(QWidget):
 
     def cancel(self, status):
         self._stop_clock()
-        self.busy_bar.stop()
         self.busy_bar.hide()
         self.progress_bar.show()
         self.progress_bar.pause()
@@ -773,7 +843,6 @@ class TaskProgressWidget(QWidget):
 
     def reset(self, status=None):
         self._stop_clock()
-        self.busy_bar.stop()
         for widget in (self.progress_bar, self.busy_bar, self.percent_label, self.elapsed_label):
             widget.hide()
         self.status_label.setText(status or self.tr("准备就绪"))

@@ -63,6 +63,23 @@ class CardProgressTests(unittest.TestCase):
         self.assertFalse(self.card.progress_timer.isActive())
         self.assertIn("00:01:40", self.card.progress_elapsed.text())
 
+    def test_waiting_ring_follows_page_visibility_and_reset_never_rewinds(self):
+        motion = self.card.busy_ring.aniGroup
+        self.assertEqual(motion.state(), motion.Stopped)
+        self.parent.show()
+        self.assertEqual(motion.state(), motion.Running)
+        self.parent.hide()
+        self.assertEqual(motion.state(), motion.Stopped)
+        self.assertTrue(self.card.progress_timer.isActive())
+        self.parent.show()
+        self.assertEqual(motion.state(), motion.Running)
+        self.card.on_transcript_progress(32, "识别中")
+        self.card.on_transcript_finished(self.card.task)
+        self.assertEqual(motion.state(), motion.Stopped)
+        self.assertEqual(self.card.progress_ring.val, 100)
+        self.card.reset_ui()
+        self.assertEqual(self.card.progress_ring.val, 0)
+
     def test_failure_and_reset_stop_elapsed_updates(self):
         with patch("app.view.transcription_interface.InfoBar.error"), patch(
             "app.view.transcription_interface.time.monotonic", return_value=1063

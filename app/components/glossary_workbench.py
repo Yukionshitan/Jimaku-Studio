@@ -36,7 +36,6 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QSizePolicy,
-    QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -52,7 +51,6 @@ from qfluentwidgets import (
     CheckBox,
     ComboBox,
     FluentIcon as FIF,
-    IndeterminateProgressBar,
     InfoBar,
     InfoBarPosition,
     LineEdit,
@@ -70,6 +68,7 @@ from qfluentwidgets import (
 )
 
 from app.common.config import cfg
+from app.components.current_page_stack import CurrentPageStack
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -81,6 +80,7 @@ from app.components.page_style import (
     SemanticBadge,
     SoftToggleButton,
     SurfaceCard,
+    TaskBusyBar,
     rgba_css,
     _connect_theme_listener,
 )
@@ -285,7 +285,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         tab_bar_row.addWidget(self.summary_caption, 1)
         root.addLayout(tab_bar_row)
 
-        self.stack = QStackedWidget(self)
+        self.stack = CurrentPageStack(self)
         self.glossary_page = self._build_glossary_page()
         self.dnt_page = self._build_dnt_page()
         self.context_page = self._build_context_page()
@@ -304,6 +304,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         label.setAttribute(Qt.WA_TransparentForMouseEvents)
         label.setWordWrap(True)
         layout = QVBoxLayout(table.viewport())
+        layout.setContentsMargins(4, 0, 4, 0)
         layout.addWidget(label)
         return label
 
@@ -440,7 +441,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.cancel_extract_btn.clicked.connect(self._cancel_extraction)
         ext_top.addWidget(self.extract_status_label, 1)
         ext_top.addWidget(self.cancel_extract_btn)
-        self.extract_busy_bar = IndeterminateProgressBar(self.extract_progress_card, start=False)
+        self.extract_busy_bar = TaskBusyBar(self.extract_progress_card, start=False)
         ext_lay.addLayout(ext_top)
         ext_lay.addWidget(self.extract_busy_bar)
         self.extract_progress_card.hide()
@@ -521,7 +522,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.glossary_search.textChanged.connect(self.glossary_table.queue_search)
         self.glossary_table.searchApplied.connect(self._update_glossary_empty)
         apply_table_polish(self.glossary_table, radius=RADIUS_MD)
-        self.glossary_table.setMinimumHeight(92)
+        self.glossary_table.setMinimumHeight(124)
         headers = [
             (self.tr("启用"), self.tr("取消勾选可暂时停用该术语，但保留记录方便日后重新开启")),
             (self.tr("原文"), self.tr("字幕原文中要匹配的词（双击编辑；正则模式下填正则表达式）")),
@@ -639,6 +640,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         lay.addLayout(ctrl)
 
         self.dnt_table = RuleTable(page, 7, (1, 2))
+        self.dnt_table.setMinimumHeight(124)
         apply_table_polish(self.dnt_table, radius=RADIUS_MD)
         dnt_headers = [
             (self.tr("启用"), self.tr("取消勾选可暂时停用该禁翻规则")),
@@ -1419,7 +1421,6 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.extract_status_label.setText("正在核查来源、专名和错听别名…")
         self.glossary_guide_label.hide()
         self.extract_progress_card.show()
-        self.extract_busy_bar.start()
         self._extract_thread.start()
 
     def _research_texts(self):
@@ -1483,7 +1484,6 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self.tr(f"正在扫描 {len(texts)} 条字幕，提取人名与专有名词…")
         )
         self.glossary_guide_label.hide()
-        self.extract_busy_bar.start()
         self.extract_progress_card.show()
 
         self._extract_origin = self._extraction_scope()
@@ -1541,7 +1541,6 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._extract_thread = None
         self._extract_origin = None
         self.glossary_guide_label.show()
-        self.extract_busy_bar.stop()
         self.extract_progress_card.hide()
         self.extract_now_btn.setEnabled(not self._using_global_scope)
         self.extract_now_btn.setText(self.tr("立即提取"))
@@ -1730,5 +1729,4 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self._extract_thread.stop()
             self._extract_thread.wait(1500)
         self.glossary_guide_label.show()
-        self.extract_busy_bar.stop()
         self.extract_progress_card.hide()

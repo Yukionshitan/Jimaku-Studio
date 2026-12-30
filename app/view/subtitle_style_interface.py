@@ -4,10 +4,12 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from PyQt5.QtGui import QColor, QFontDatabase
-from PyQt5.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QFileDialog, QHBoxLayout, QLayout, QMessageBox, QSizePolicy, QVBoxLayout, QWidget, QWIDGETSIZE_MAX,
+)
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
@@ -18,6 +20,7 @@ from qfluentwidgets import (
     MessageBoxBase,
     PushSettingCard,
     ScrollArea,
+    SegmentedWidget,
     SettingCardGroup,
 )
 
@@ -120,6 +123,13 @@ class SubtitleStyleInterface(QWidget):
         self.mainLayout.setContentsMargins(*PAGE_MARGINS)
         self.mainLayout.setSpacing(PAGE_SPACING)
         self.page_header = PageHeader(self.tr("字幕样式"), self.tr("调整字体、颜色与排布，预览烧录效果"), self)
+        self.pane_tabs = SegmentedWidget(self.page_header)
+        self.pane_tabs.setFixedHeight(34)
+        self.pane_tabs.addItem("settings", self.tr("样式参数"))
+        self.pane_tabs.addItem("preview", self.tr("预览与预设"))
+        self.pane_tabs.setCurrentItem("settings")
+        self.pane_tabs.hide()
+        self.page_header.actions.addWidget(self.pane_tabs)
         self.mainLayout.addWidget(self.page_header)
         self.hBoxLayout = QHBoxLayout()
         self.hBoxLayout.setSpacing(PAGE_SPACING)
@@ -149,7 +159,7 @@ class SubtitleStyleInterface(QWidget):
     def _initSettingsArea(self):
         """初始化左侧设置区域"""
         self.settingsScrollArea = ScrollArea()
-        self.settingsScrollArea.setFixedWidth(350)
+        self.settingsScrollArea.setMinimumWidth(350)
         self.settingsWidget = QWidget()
         self.settingsLayout = QVBoxLayout(self.settingsWidget)
         self.settingsLayout.setContentsMargins(0, 0, 0, 0)
@@ -172,11 +182,16 @@ class SubtitleStyleInterface(QWidget):
 
         # 顶部预览区域
         self.previewTopWidget = QWidget()
+        self.previewTopWidget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.previewTopWidget.setFixedHeight(430)
         self.previewTopLayout = QVBoxLayout(self.previewTopWidget)
+        # ImageLabel uses a fixed size. Its previous width must not constrain the viewport.
+        self.previewTopLayout.setSizeConstraint(QLayout.SetNoConstraint)
+        self.previewTopLayout.setContentsMargins(0, 0, 0, 0)
 
         self.previewLabel = BodyLabel(self.tr("预览效果"))
         self.previewImage = ImageLabel()
+        self.previewImage.setBorderRadius(8, 8, 8, 8)
         self.previewImage.setAlignment(Qt.AlignCenter)
         self.previewTopLayout.addWidget(self.previewImage, 0, Qt.AlignCenter)
         self.previewTopLayout.setAlignment(Qt.AlignVCenter)
@@ -213,6 +228,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("删除"), FIF.DELETE, self.tr("删除已保存样式"), self.tr("删除当前自定义样式"),
         )
         self.styleStatus = CaptionLabel("", self.previewBottomWidget)
+        self.styleStatus.setWordWrap(True)
         self.previewBottomLayout.addWidget(self.styleNameComboBox)
         self.previewBottomLayout.addWidget(self.styleStatus)
         self.previewBottomLayout.addWidget(self.saveStyleButton)
@@ -401,8 +417,10 @@ class SubtitleStyleInterface(QWidget):
         self.previewScrollArea.setWidgetResizable(True)
         self.previewScrollArea.setWidget(self.previewCard)
         self.previewScrollArea.viewport().setAutoFillBackground(False)
+        self.previewScrollArea.viewport().installEventFilter(self)
         self.previewCard.setAutoFillBackground(False)
         self.hBoxLayout.addWidget(self.previewScrollArea, 1)
+        self.pane_tabs.currentItemChanged.connect(self._sync_panes)
 
     def _initStyle(self):
         """初始化样式"""
@@ -680,22 +698,34 @@ class SubtitleStyleInterface(QWidget):
         self.updatePreviewImage()
 
     def updatePreviewImage(self):
-        """更新预览图片"""
-        height = int(self.previewTopWidget.height() * 0.98)
-        width = int(self.previewTopWidget.width() * 0.98)
-        self.previewImage.scaledToWidth(width)
-        if self.previewImage.height() > height:
-            self.previewImage.scaledToHeight(height)
-        self.previewImage.setBorderRadius(8, 8, 8, 8)
+        if self.previewImage.isNull():
+            return
+        viewport = self.previewScrollArea.viewport()
+        margins = self.previewLayout.contentsMargins()
+        width = max(1, viewport.width() - margins.left() - margins.right())
+        height = max(1, min(420, viewport.height() - margins.top() - margins.bottom()))
+        size = self.previewImage.image.size().scaled(width, height, Qt.KeepAspectRatio)
+        self.previewImage.setScaledSize(size)
+        self.previewTopWidget.setFixedHeight(size.height())
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.previewScrollArea.viewport():
+            self.updatePreviewImage()
+        return super().eventFilter(obj, event)
+
+    def _sync_panes(self):
+        settings_width = self.settingsScrollArea.minimumWidth()
+        required = settings_width + self.hBoxLayout.spacing() + self.previewCard.minimumSizeHint().width()
+        compact = self.mainLayout.contentsRect().width() < required
+        self.pane_tabs.setVisible(compact)
+        self.settingsScrollArea.setMaximumWidth(QWIDGETSIZE_MAX if compact else settings_width)
+        preview = self.pane_tabs.currentRouteKey() == "preview"
+        self.settingsScrollArea.setVisible(not compact or not preview)
+        self.previewScrollArea.setVisible(not compact or preview)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.updatePreviewImage()
-
-    def showEvent(self, event):
-        """窗口显示事件"""
-        super().showEvent(event)
-        self.updatePreviewImage()
+        self._sync_panes()
 
     def loadStyle(self, style_name):
         """加载指定样式"""

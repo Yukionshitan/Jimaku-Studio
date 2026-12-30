@@ -31,7 +31,6 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     PrimaryPushButton,
-    ProgressBar,
     PushButton,
     RoundMenu,
     SingleDirectionScrollArea,
@@ -49,11 +48,13 @@ from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
     DesignTokens,
+    ElidedStatusLabel,
     RADIUS_LG,
     RADIUS_MD,
     RADIUS_SM,
     SurfaceCard,
     TaskErrorBar,
+    TaskProgressBar,
     VerticalSeparator,
     _connect_theme_listener,
     apply_page_font,
@@ -603,13 +604,14 @@ class TaskCreationInterface(QWidget):
         self.status_layout = QVBoxLayout()
         self.status_layout.setContentsMargins(0, 0, 0, 0)
         self.status_layout.setSpacing(4)
-        self.status_label = CaptionLabel(self.tr("准备就绪"), self.drop_card)
+        self.status_label = ElidedStatusLabel(self.drop_card)
+        self.status_label.setText(self.tr("准备就绪"))
         self.status_label.setAlignment(Qt.AlignCenter)
-        self.progress_bar = ProgressBar(self.drop_card)
+        self.progress_bar = TaskProgressBar(self.drop_card)
         self.progress_bar.setFixedWidth(320)
         self.status_label.hide()
         self.progress_bar.hide()
-        self.status_layout.addWidget(self.status_label, 0, Qt.AlignCenter)
+        self.status_layout.addWidget(self.status_label)
         self.status_layout.addWidget(self.progress_bar, 0, Qt.AlignCenter)
         card_layout.addLayout(self.status_layout)
         self.download_error = TaskErrorBar(self.drop_card)
@@ -1152,11 +1154,17 @@ class TaskCreationInterface(QWidget):
             self.start_button.setText(self.tr("选择文件"))
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            self.drop_card.set_drag_active(True)
+        allowed = self._can_drop_files(event)
+        self.drop_card.set_drag_active(allowed)
+        if allowed:
+            event.setDropAction(Qt.CopyAction)
             event.accept()
         else:
             event.ignore()
+
+    def _can_drop_files(self, event):
+        return (not self.is_downloading and bool(event.possibleActions() & Qt.CopyAction)
+                and any(url.isLocalFile() for url in event.mimeData().urls()))
 
     def dragLeaveEvent(self, event):
         self.drop_card.set_drag_active(False)
@@ -1164,6 +1172,9 @@ class TaskCreationInterface(QWidget):
 
     def dropEvent(self, event):
         self.drop_card.set_drag_active(False)
+        event.ignore()
+        if not self._can_drop_files(event):
+            return
         files = [u.toLocalFile() for u in event.mimeData().urls()]
         for file_path in files:
             if not os.path.isfile(file_path):
@@ -1171,6 +1182,8 @@ class TaskCreationInterface(QWidget):
 
             kind = self._classify_local_file(file_path)
             if kind in ("video", "audio", "subtitle"):
+                event.setDropAction(Qt.CopyAction)
+                event.accept()
                 self.search_input.setText(file_path)
                 self.status_label.setText(self.tr("导入成功"))
                 InfoBar.success(

@@ -27,9 +27,7 @@ from qfluentwidgets import (
     FluentIcon,
     InfoBar,
     InfoBarPosition,
-    IndeterminateProgressRing,
     PrimaryPushButton,
-    ProgressRing,
     PushButton,
     RoundMenu,
     TransparentDropDownPushButton,
@@ -46,7 +44,9 @@ from app.components.page_style import (
     CONTROL_HEIGHT,
     DesignTokens,
     PageHeader,
+    TaskBusyRing,
     TaskErrorBar,
+    TaskProgressRing,
     RADIUS_MD,
     RADIUS_SM,
     _connect_theme_listener,
@@ -162,10 +162,10 @@ class VideoInfoCard(CardWidget):
         progress_layout.setContentsMargins(0, 2, 0, 0)
         progress_layout.setSpacing(8)
 
-        self.progress_ring = ProgressRing(self.progress_widget)
+        self.progress_ring = TaskProgressRing(self.progress_widget)
         self.progress_ring.setFixedSize(18, 18)
         self.progress_ring.setStrokeWidth(3)
-        self.busy_ring = IndeterminateProgressRing(self.progress_widget, start=False)
+        self.busy_ring = TaskBusyRing(self.progress_widget, start=False)
         self.busy_ring.setFixedSize(18, 18)
         self.busy_ring.setStrokeWidth(3)
         self.busy_ring.hide()
@@ -404,9 +404,14 @@ class VideoInfoCard(CardWidget):
                     )
                     if prev_task.output_path:
                         refreshed.output_path = prev_task.output_path
+                    if getattr(prev_task, "series_template", None):
+                        refreshed.series_template = prev_task.series_template
                     self.task = refreshed
                 else:
-                    self.task = TaskFactory.create_transcribe_task(self.video_info.file_path)
+                    refreshed = TaskFactory.create_transcribe_task(self.video_info.file_path)
+                    if same_file and getattr(prev_task, "series_template", None):
+                        refreshed.series_template = prev_task.series_template
+                    self.task = refreshed
                 if self.transcription_interface is not None:
                     self.transcription_interface.task = self.task
             self.transcript_thread = TranscriptThread(self.task)
@@ -428,7 +433,18 @@ class VideoInfoCard(CardWidget):
         if manual:
             if not self.video_info:
                 raise ValueError("请先加载视频")
-            task = TranscribeTask(file_path=self.video_info.file_path, use_ocr=True, need_next_task=True)
+            same_file = bool(
+                task is not None
+                and task.file_path
+                and os.path.normcase(os.path.abspath(task.file_path))
+                == os.path.normcase(os.path.abspath(self.video_info.file_path))
+            )
+            task = TranscribeTask(
+                file_path=self.video_info.file_path,
+                use_ocr=True,
+                need_next_task=True,
+                series_template=getattr(task, "series_template", None) if same_file else None,
+            )
             if not trial:
                 self.task = page.task = task
         page.ocr_device.setText("正在初始化 NVIDIA GPU…")
@@ -491,13 +507,7 @@ class VideoInfoCard(CardWidget):
 
     def _set_progress_busy(self, busy):
         self.progress_ring.setVisible(not busy)
-        if busy:
-            if self.busy_ring.isHidden():
-                self.busy_ring.start()
-            self.busy_ring.show()
-        else:
-            self.busy_ring.stop()
-            self.busy_ring.hide()
+        self.busy_ring.setVisible(busy)
 
     def _update_progress_elapsed(self):
         if self._progress_started_at is None:

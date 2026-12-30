@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -441,7 +442,6 @@ class SubtitleReviewAgentMixin:
 
     def _agent_queue_selection(self, *, queue_only: bool = False, semantic_only: bool = False) -> Optional[Tuple[str, ...]]:
         if semantic_only:
-            self._refresh_queue()
             incomplete = self._semantic_incomplete()
             items = self.review_service.build_queue(scope="all")
             return _semantic_agent_ids(items, incomplete)
@@ -456,19 +456,23 @@ class SubtitleReviewAgentMixin:
         )
 
     def _agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]], *, semantic_only=False) -> dict:
-        self.flush_pending_refresh()
         # Legacy and newly inserted rows may not have received an ID through project loading yet.
         missing_ids = [row for row in self.model._data.values() if not row.get("segment_id")]
         for row in missing_ids:
             row["segment_id"] = new_segment_id()
-        if missing_ids or (semantic_only and selected_item_ids is None):
-            self._refresh_queue()
-
-        # Select and package from one live queue. Do not reuse this snapshot across edits.
-        incomplete = semantic_only and self._semantic_incomplete()
-        all_items = self.review_service.build_queue(scope="all") if semantic_only else list(self._all_items)
         if semantic_only:
+            # The view annotates gap readings and adds advisories. Keep those changes
+            # separate from the audio flags and selection of this one export.
+            all_items = self.review_service.build_queue(scope="all")
+            self._refresh_queue(force=True, complete=[replace(item) for item in all_items])
             self._attach_gap_readings(all_items)
+        else:
+            if missing_ids:
+                self._refresh_queue(force=True)
+            else:
+                self.flush_pending_refresh()
+            all_items = list(self._all_items)
+        incomplete = semantic_only and self._semantic_incomplete()
         if semantic_only and selected_item_ids is None:
             selected_item_ids = _semantic_agent_ids(all_items, incomplete)
         if selected_item_ids is not None:
@@ -525,9 +529,14 @@ class SubtitleReviewAgentMixin:
 
     def _prepare_agent_export(self, *, queue_only=False, semantic_only=False):
         host = _host()
-        self._commit_subtitle_editor()
-        selection = None if semantic_only else self._agent_queue_selection(queue_only=queue_only)
-        kwargs = self._agent_export_kwargs(selection, semantic_only=semantic_only)
+        if semantic_only:
+            with self._batch_queue_refresh():
+                self._commit_subtitle_editor(flush=False)
+                kwargs = self._agent_export_kwargs(None, semantic_only=True)
+        else:
+            self._commit_subtitle_editor()
+            selection = self._agent_queue_selection(queue_only=queue_only)
+            kwargs = self._agent_export_kwargs(selection)
         if semantic_only:
             if not host.resolve_project_audio(kwargs["subtitle_path"], kwargs["media_path"]):
                 host.InfoBar.warning(self.tr("缺少复核原声"), self.tr("请先在「更多工具」中关联原音视频。"), parent=self)

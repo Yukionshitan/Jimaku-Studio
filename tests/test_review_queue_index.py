@@ -57,6 +57,25 @@ class ReviewQueueIndexTests(IsolatedQtTestCase):
             self.assertEqual(scoped, service.items_for_scope(complete, "translation"))
         page.workspace.agent_advisories.clear()
 
+    def test_semantic_export_uses_one_full_snapshot_and_keeps_audio_flags_off_view(self):
+        page = self.page
+        for scope in ("translation", "source", "all"):
+            with self.subTest(scope=scope):
+                page._review_scope = scope
+                page._queue_refresh_pending = True
+                page.model._data["1"]["translation_note"] = "已拦截高风险校正"
+                with (
+                    patch.object(page.review_service, "build_queue", wraps=page.review_service.build_queue) as build,
+                    patch("app.view.subtitle_review_interface.resolve_project_audio", return_value=object()),
+                ):
+                    options = page._prepare_agent_export(semantic_only=True)
+                build.assert_called_once_with(scope="all")
+                self.assertFalse(page._queue_refresh_pending)
+                self.assertIn("tr-note:id0", options["selected_item_ids"])
+                self.assertTrue(all(item.review_with_audio for item in options["all_items"]))
+                self.assertFalse(any(item.review_with_audio for item in page._all_items))
+                self.assertEqual(page._all_items, page.review_service.build_queue(scope=scope))
+
     def test_batch_flush_is_synchronous_and_editor_commit_can_force_it(self):
         page = self.page
         with patch.object(page._queue_index, "refresh", wraps=page._queue_index.refresh) as refresh:

@@ -28,12 +28,13 @@ class ReviewQueueIndex:
         return (scope, ws.project_generation, id(data), len(data), model.row_error_revision,
                 frozenset(ws.dismissed_review_ids), translated)
 
-    def refresh(self, scope, changed_rows=None):
+    def refresh(self, scope, changed_rows=None, *, complete=None):
         ws = self.service.workspace
-        if ws.agent_advisories and scope != "all":
+        if complete is not None or (ws.agent_advisories and scope != "all"):
             self._baseline = None
             self._items = ()
-            complete = self.service.build_queue(scope="all")
+            if complete is None:
+                complete = self.service.build_queue(scope="all")
             return self.service.items_for_scope(complete, scope), complete
 
         signature = self._signature(scope)

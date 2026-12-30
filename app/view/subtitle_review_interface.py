@@ -818,7 +818,7 @@ class SubtitleReviewInterface(
         if self._queue_refresh_pending:
             self._refresh_queue(force=True)
 
-    def _refresh_queue(self, *, changed_rows=None, force=False) -> None:
+    def _refresh_queue(self, *, changed_rows=None, force=False, complete=None) -> None:
         if self.workspace.replacing_project_rows or (
             not force and (self._queue_batch_depth or self._is_tab_sleeping())
         ):
@@ -827,7 +827,9 @@ class SubtitleReviewInterface(
         if self._queue_refresh_pending:
             changed_rows = None
         self._queue_refresh_pending = False
-        self._all_items, complete = self._queue_index.refresh(self._review_scope, changed_rows)
+        self._all_items, complete = self._queue_index.refresh(
+            self._review_scope, changed_rows, complete=complete,
+        )
         self._attach_gap_readings(self._all_items)
         self._include_agent_advisories(complete)
         counts = self.model.review_counts()
@@ -980,13 +982,14 @@ class SubtitleReviewInterface(
 
     # ------------------------------------------------------------------ File / Save / Synthesis
 
-    def _commit_subtitle_editor(self) -> None:
+    def _commit_subtitle_editor(self, *, flush=True) -> None:
         if self.subtitle_table.state() == QAbstractItemView.EditingState:
             for editor in self.subtitle_table.viewport().findChildren(QLineEdit, options=Qt.FindDirectChildrenOnly):
                 if not editor.isHidden():
                     self.subtitle_table.commitData(editor)
                     self.subtitle_table.closeEditor(editor, QAbstractItemDelegate.NoHint)
-        self.flush_pending_refresh()
+        if flush:
+            self.flush_pending_refresh()
 
     def cancel_active_operation(self) -> None:
         if self._pending_auto_review is not None:

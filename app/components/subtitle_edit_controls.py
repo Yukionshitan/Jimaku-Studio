@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from dataclasses import dataclass
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QObject, Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import QDialog, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMessageBox, QShortcut
 from qfluentwidgets import CaptionLabel, ComboBox, LineEdit, InfoBar, PushButton
@@ -337,87 +337,93 @@ def _jump_to_risk(view, summary):
         table.scrollTo(index)
 
 
-class SubtitleExportMixin:
+def add_reopen_action(view, menu, rows):
+    from qfluentwidgets import Action, FluentIcon
+
+    locked = [i for i in rows if view.model._data[str(i + 1)].get("review_status") in ("ignored", "frozen")]
+    if locked:
+        action = Action(FluentIcon.EDIT, view.tr(f"解冻或取消免译 ({len(locked)})"))
+        generation = view.workspace.project_generation
+        ids = [view.workspace.segment_id_for_row(i) for i in locked]
+
+        def reopen():
+            if view.workspace.project_generation == generation:
+                view.edit_service.reopen_rows([view.workspace.row_index_for_segment(sid) for sid in ids])
+
+        action.triggered.connect(reopen)
+        menu.addAction(action)
+
+
+def retranslation_targets(view, rows):
+    requested = sorted(set(r for r in rows if 0 <= r < view.model.rowCount()))
+    targets = [r for r in requested if view.model._data[str(r + 1)].get("review_status")
+               not in ("ignored", "frozen")]
+    skipped = len(requested) - len(targets)
+    if skipped:
+        InfoBar.warning(view.tr("跳过受保护字幕"),
+                        view.tr(f"{skipped} 行已冻结或免译，未发送重译请求。请在字幕表右键解冻或取消免译。"),
+                        duration=4000, parent=view)
+    return targets
+
+
+class SubtitleExportController(QObject):
     """Keep save-as, layout selection and export checks identical on both pages."""
 
-    def _add_reopen_action(self, menu, rows):
-        from qfluentwidgets import Action, FluentIcon
-
-        locked = [i for i in rows if self.model._data[str(i + 1)].get("review_status") in ("ignored", "frozen")]
-        if locked:
-            action = Action(FluentIcon.EDIT, self.tr(f"解冻或取消免译 ({len(locked)})"))
-            generation = self.workspace.project_generation
-            ids = [self.workspace.segment_id_for_row(i) for i in locked]
-
-            def reopen():
-                if self.workspace.project_generation == generation:
-                    self.edit_service.reopen_rows([self.workspace.row_index_for_segment(sid) for sid in ids])
-
-            action.triggered.connect(reopen)
-            menu.addAction(action)
-
-    def _retranslation_targets(self, rows):
-        requested = sorted(set(r for r in rows if 0 <= r < self.model.rowCount()))
-        targets = [r for r in requested if self.model._data[str(r + 1)].get("review_status")
-                   not in ("ignored", "frozen")]
-        skipped = len(requested) - len(targets)
-        if skipped:
-            InfoBar.warning(self.tr("跳过受保护字幕"),
-                            self.tr(f"{skipped} 行已冻结或免译，未发送重译请求。请在字幕表右键解冻或取消免译。"),
-                            duration=4000, parent=self)
-        return targets
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
 
     def _export_defaults(self):
-        task = self.workspace.task
-        source = self.workspace.subtitle_path
+        task = self.view.workspace.task
+        source = self.view.workspace.subtitle_path
         output = getattr(task, "output_path", None) or source
         folder = Path(output).parent if output else Path.cwd()
         return folder, clean_subtitle_stem(source or "subtitle.srt", getattr(task, "video_path", None))
 
-    def on_save_format_clicked(self, fmt: str) -> None:
-        if self.is_processing:
+    def save_as(self, fmt: str) -> None:
+        if self.view.is_processing:
             return
-        self._commit_subtitle_editor()
-        if not self.workspace.subtitle_path:
-            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+        self.view._commit_subtitle_editor()
+        if not self.view.workspace.subtitle_path:
+            InfoBar.warning(self.view.tr("警告"), self.view.tr("请先加载字幕文件"), duration=3000, parent=self.view)
             return
         folder, stem = self._export_defaults()
         file_path, _ = QFileDialog.getSaveFileName(
-            self, self.tr("保存字幕文件"), str(folder / f"{stem}.{fmt}"), f"{self.tr('字幕文件')} (*.{fmt})",
+            self.view, self.view.tr("保存字幕文件"), str(folder / f"{stem}.{fmt}"), f"{self.view.tr('字幕文件')} (*.{fmt})",
         )
-        if not file_path or self.is_processing:
+        if not file_path or self.view.is_processing:
             return
         try:
-            if not confirm_export_path(self, file_path, fmt):
+            if not confirm_export_path(self.view, file_path, fmt):
                 return
-            self.project_service.export_subtitle_to_path(file_path)
+            self.view.project_service.export_subtitle_to_path(file_path)
         except Exception as exc:
-            InfoBar.error(self.tr("保存失败"), str(exc), duration=5000, parent=self)
+            InfoBar.error(self.view.tr("保存失败"), str(exc), duration=5000, parent=self.view)
         else:
-            InfoBar.success(self.tr("保存成功"), self.tr("字幕已保存至 ") + file_path, duration=3000, parent=self)
+            InfoBar.success(self.view.tr("保存成功"), self.view.tr("字幕已保存至 ") + file_path, duration=3000, parent=self.view)
         finally:
-            self._refresh_after_export()
+            self.view._refresh_after_export()
 
-    def on_export_all_layouts_clicked(self) -> None:
-        if self.is_processing:
+    def export_all_layouts(self) -> None:
+        if self.view.is_processing:
             return
-        self._commit_subtitle_editor()
-        if not self.model._data:
-            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+        self.view._commit_subtitle_editor()
+        if not self.view.model._data:
+            InfoBar.warning(self.view.tr("警告"), self.view.tr("请先加载字幕文件"), duration=3000, parent=self.view)
             return
         default_dir, stem = self._export_defaults()
-        folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), str(default_dir))
-        if not folder or self.is_processing or not confirm_subtitle_output(self, all_layouts=True):
+        folder = QFileDialog.getExistingDirectory(self.view, self.view.tr("选择导出文件夹"), str(default_dir))
+        if not folder or self.view.is_processing or not confirm_subtitle_output(self.view, all_layouts=True):
             return
         try:
-            data = ASRData.from_json(self.model._data)
-            written = self.project_service.export_all_layouts_to_dir(data, Path(folder), stem)
+            data = ASRData.from_json(self.view.model._data)
+            written = self.view.project_service.export_all_layouts_to_dir(data, Path(folder), stem)
             InfoBar.success(
-                self.tr("导出成功"), self.tr("已导出 {0} 种排布字幕至 {1}").format(len(written), folder),
-                duration=3500, parent=self,
+                self.view.tr("导出成功"), self.view.tr("已导出 {0} 种排布字幕至 {1}").format(len(written), folder),
+                duration=3500, parent=self.view,
             )
         except Exception as exc:
-            InfoBar.error(self.tr("导出失败"), str(exc), duration=5000, parent=self)
+            InfoBar.error(self.view.tr("导出失败"), str(exc), duration=5000, parent=self.view)
 
 
 def confirm_export_path(view, file_path, fmt):

@@ -57,7 +57,7 @@ from app.components.audition_controller import AuditionController
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
 from app.components.subtitle_edit_controls import (
     bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
-    SubtitleExportMixin, prompt_shift_subtitle_rows,
+    SubtitleExportController, add_reopen_action, retranslation_targets, prompt_shift_subtitle_rows,
 )
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
@@ -145,7 +145,7 @@ from app.components.subtitle_table_model import (  # noqa: F401
 from app.thread.retranslate_rows_thread import RetranslateRowsThread  # noqa: F401
 
 
-class SubtitleInterface(QWidget, SubtitleExportMixin):
+class SubtitleInterface(QWidget):
     finished = pyqtSignal(str, str)
     review_requested = pyqtSignal(str, str)
     go_to_review_requested = pyqtSignal()
@@ -170,6 +170,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         self.edit_service = workspace.edit_service
         self.project_service = workspace.project_service
         self.review_service = workspace.review_service
+        self.exports = SubtitleExportController(self)
         self.workspace.register_processing_snapshot_provider(self.snapshot_processing_rows)
         if not self.workspace.custom_prompt_text:
             self.workspace.custom_prompt_text = cfg.custom_prompt_text.value
@@ -1485,6 +1486,12 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             skip_failed_rows=skip_all_future,
         )
 
+    def on_save_format_clicked(self, fmt: str) -> None:
+        self.exports.save_as(fmt)
+
+    def on_export_all_layouts_clicked(self) -> None:
+        self.exports.export_all_layouts()
+
     def _commit_subtitle_editor(self):
         if self.subtitle_table.state() == QAbstractItemView.EditingState:
             for editor in self.subtitle_table.viewport().findChildren(QLineEdit, options=Qt.FindDirectChildrenOnly):
@@ -2212,7 +2219,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         retranslate_action.setShortcut("Ctrl+R")
         retranslate_action.triggered.connect(lambda: self.retranslate_selected_rows(rows))
         menu.addAction(retranslate_action)
-        self._add_reopen_action(menu, rows)
+        add_reopen_action(self, menu, rows)
 
         adopt_action = Action(FIF.ACCEPT, self.tr("采用校正原文"))
         adopt_action.setEnabled(has_corrected)
@@ -2402,7 +2409,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         if self.is_processing or not self.model._data:
             return
         self._commit_subtitle_editor()
-        rows = self._retranslation_targets(rows)
+        rows = retranslation_targets(self, rows)
         if not rows:
             return
         self.set_processing(True)

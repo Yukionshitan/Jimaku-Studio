@@ -19,6 +19,7 @@ from app.components.subtitle_edit_controls import (
     confirm_batch_subtitle_delete,
     confirm_subtitle_output,
     prompt_shift_subtitle_rows,
+    retranslation_targets,
 )
 from app.core.entities import SupportedSubtitleFormats
 from app.core.subtitle_processor.agent_reviewer import agent_dismissal_key
@@ -399,7 +400,7 @@ class SubtitleRowActions(QObject):
         if self.view.is_processing or not self.model._data:
             return
         self.view._commit_subtitle_editor()
-        rows = self.view._retranslation_targets(rows)
+        rows = retranslation_targets(self.view, rows)
         if not rows:
             return
         self.retranslate_applied_count = 0

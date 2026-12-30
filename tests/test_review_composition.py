@@ -6,6 +6,7 @@ import isolated_app_data  # noqa: F401
 from qt_test_support import IsolatedQtTestCase
 
 from app.components.glossary_workbench import GlossaryWorkbenchWidget
+from app.view.subtitle_interface import SubtitleInterface
 from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
@@ -42,6 +43,20 @@ class ReviewCompositionTests(IsolatedQtTestCase):
             page.relisten.on_shadow_result(None, None)
             self.assertFalse(page.is_processing)
             scan.assert_not_called()
+
+    def test_shared_workspace_commits_only_the_exporting_page_editor(self):
+        editor = SubtitleInterface()
+        review = SubtitleReviewInterface(workspace=editor.workspace)
+        self._widgets.extend((editor, review))
+        with (patch.object(editor, "_commit_subtitle_editor") as commit_editor,
+              patch.object(review, "_commit_subtitle_editor") as commit_review,
+              patch("app.components.subtitle_edit_controls.InfoBar.warning")):
+            review.on_save_format_clicked("srt")
+            commit_review.assert_called_once_with()
+            commit_editor.assert_not_called()
+            editor.on_export_all_layouts_clicked()
+            commit_editor.assert_called_once_with()
+            commit_review.assert_called_once_with()
 
     def test_glossary_stats_timer_belongs_to_its_own_workbench(self):
         page = GlossaryWorkbenchWidget()

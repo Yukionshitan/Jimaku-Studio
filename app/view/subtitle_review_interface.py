@@ -40,7 +40,9 @@ from app.components.page_style import (
 )
 from app.components.review_delivery_filters import DELIVERY_FILTERS
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
-from app.components.subtitle_edit_controls import SubtitleExportMixin, bind_subtitle_edit_shortcuts
+from app.components.subtitle_edit_controls import (
+    SubtitleExportController, add_reopen_action, bind_subtitle_edit_shortcuts,
+)
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.bk_asr.row_retranscriber import MultiPassRowResult
@@ -66,7 +68,7 @@ from app.view.subtitle_review_relisten import RelistenController, _CURRENT_AUDIO
 from app.view.subtitle_review_ui import build_review_layout
 
 
-class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
+class SubtitleReviewInterface(QWidget):
     """Dedicated `4 字幕核查` workbench uniting ASR anomaly/gap checks and translation QA."""
 
     finished = pyqtSignal(str, str)
@@ -105,6 +107,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.edit_service = workspace.edit_service
         self.project_service = workspace.project_service
         self.review_service = workspace.review_service
+        self.exports = SubtitleExportController(self)
         self._queue_index = ReviewQueueIndex(self.review_service)
 
         self._queue_filter = "all"
@@ -848,6 +851,15 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ File / Save / Synthesis
+
+    def on_save_format_clicked(self, fmt: str) -> None:
+        self.exports.save_as(fmt)
+
+    def on_export_all_layouts_clicked(self) -> None:
+        self.exports.export_all_layouts()
+
+    def _add_reopen_action(self, menu, rows):
+        add_reopen_action(self, menu, rows)
 
     def _commit_subtitle_editor(self, *, flush=True) -> None:
         if self.subtitle_table.state() == QAbstractItemView.EditingState:

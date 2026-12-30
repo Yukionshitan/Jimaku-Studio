@@ -1500,9 +1500,17 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._extract_thread.finished.connect(self._on_extract_finished)
         self._extract_thread.start()
 
+    def _accept_extraction_update(self):
+        worker = self._extract_thread
+        return (
+            worker is not None
+            and self.sender() is worker
+            and self._extract_origin == self._extraction_scope()
+            and not worker.cancel_token.event.is_set()
+        )
+
     def _on_terms_extracted(self, entries: list, status: str, _fp: str):
-        if (self._ctx is None or self.sender() is not self._extract_thread
-                or self._extract_origin != self._extraction_scope()):
+        if self._ctx is None or not self._accept_extraction_update():
             return
         if status == "failed":
             self._on_extract_error(self.tr("提取请求失败，请检查模型配置和运行日志后重试。"))
@@ -1515,7 +1523,8 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
                 parent=self,
             )
             return
-        # Merge into in-memory current language list respecting user_verified & rejected
+        # Commit against the current rule objects before replacing them with merged copies.
+        self.commit_rule_editor()
         temp_ctx = deepcopy(self._ctx)
         temp_ctx.set_glossary_for_language(self._current_language, deepcopy(self._glossary_entries), claim_legacy_untagged=False)
         temp_ctx.do_not_translate = deepcopy(self._dnt_entries)
@@ -1531,7 +1540,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         )
 
     def _on_extract_error(self, message: str):
-        if self.sender() is not self._extract_thread or self._extract_origin != self._extraction_scope():
+        if not self._accept_extraction_update():
             return
         InfoBar.error(self.tr("提取术语失败"), message, duration=6000, parent=self)
 

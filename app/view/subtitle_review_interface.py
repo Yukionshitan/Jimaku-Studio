@@ -5397,7 +5397,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=False)
             if not output_path:
                 return
-            self.task_progress.finish(self.tr("已保存字幕，正在继续批量任务"))
+            self.task_progress.finish(self.tr("已保存审校草稿"))
             self.batch_review_confirmed.emit(batch_file)
             return
         video_path = self._delivery_media()

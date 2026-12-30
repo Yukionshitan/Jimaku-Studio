@@ -1,5 +1,7 @@
 from typing import Dict, Optional
 from PyQt5.QtCore import QThread, pyqtSignal, pyqtSlot, Qt
+import hashlib
+import json
 import os
 from pathlib import Path
 import queue
@@ -30,6 +32,7 @@ from app.core.entities import (
 )
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
+    compute_fast_media_fingerprint_v2,
     _read_reviewed_rows,
     _restore_srt_orientation,
     remember_translation_project,
@@ -65,12 +68,46 @@ def _reserve_srt_output(requested: Path, source: Path) -> Path:
     return reserve_srt_output(requested, (source,))
 
 
+class _ReviewChanged(RuntimeError):
+    """The queue no longer holds the files the user confirmed."""
+
+
+def _delivery_signature(task, subtitle_path):
+    source = Path(task.source_subtitle_path or subtitle_path)
+    output = Path(subtitle_path)
+    media = _project_media(task)
+    try:
+        if not source.is_file() or not output.is_file():
+            raise _ReviewChanged("原稿或审校字幕已移走，请恢复后重新确认")
+        fingerprint = compute_fast_media_fingerprint_v2(media)
+        if media and not fingerprint:
+            raise _ReviewChanged("关联媒体已移走或无法读取，请重新核对")
+        files = [source, *ASRData.output_files(output)]
+        stamps = [(str(p.resolve()), hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+                  for p in files]
+    except OSError as exc:
+        raise _ReviewChanged("无法读取审校文件，请重新核对后确认") from exc
+    config = task.subtitle_config
+    options = [task.force_synthesis, getattr(config, "subtitle_layout", None),
+               getattr(config, "need_translate", None), getattr(config, "export_all_layouts", None)]
+    return hashlib.sha256(json.dumps([fingerprint, stamps, options]).encode()).hexdigest()
+
+
+def _check_delivery(task, subtitle_path):
+    if task.confirmed_delivery and task.confirmed_delivery != _delivery_signature(task, subtitle_path):
+        raise _ReviewChanged("确认后字幕、排布或媒体发生变化，请重新核对后确认")
+
+
 def stage_transition(method):
     """Report asynchronous startup failures to the queue scheduler."""
     @wraps(method)
     def guarded(self, task, *args, **kwargs):
         try:
             return method(self, task, *args, **kwargs)
+        except _ReviewChanged as error:
+            if self._active(task):
+                task.error_message = str(error)
+                self._pause_for_translation_review(task, task.untranslated_rows, generation=kwargs.get("generation"))
         except Exception as error:
             logger.exception("批处理阶段启动失败")
             # Constructing the next stage can fail after the previous permit was released.
@@ -111,6 +148,7 @@ class BatchTask:
         self.transcribe_config = None
         self.synthesis_only = False
         self.force_synthesis = False
+        self.confirmed_delivery = ""
         self.current_thread: Optional[QThread] = None
         self.cancelled = False
         self.active_generation: Optional[int] = None
@@ -929,6 +967,7 @@ class BatchProcessThread(QThread):
                     logger.exception("恢复已发布字幕文件失败：%s", path)
 
         def write_outputs():
+            _check_delivery(batch_task, subtitle_path)
             state.check_reviewed_source(source, src)
             asr_data = ASRData.from_subtitle_file(str(src), include_ignored=True)
             if src.suffix.lower() == ".srt" and asr_data.file_layout is None:
@@ -948,6 +987,7 @@ class BatchProcessThread(QThread):
                         snapshots[path] = snapshot_file(path)
                 asr_data.save(save_path=str(output), ass_style=style_str, layout=output_layout)
                 published.append(output)
+            _check_delivery(batch_task, subtitle_path)
             state.check_reviewed_source(source, src)
             return asr_data
 
@@ -1023,6 +1063,9 @@ class BatchProcessThread(QThread):
         media = _project_media(batch_task)
         state, _ = ProjectTranslationState.load(source, media)
         state.check_reviewed_source(Path(source), Path(subtitle_path))
+        if (batch_task.confirmed_delivery and batch_task.wants_auto_review
+                and state.reviewed_output_for(Path(source)) != Path(subtitle_path).resolve()):
+            raise _ReviewChanged("未找到与当前字幕匹配的工程审校记录，请重新核对后保存")
         asr_data = ASRData.from_subtitle_file(subtitle_path, include_ignored=True)
         if not asr_data.segments and batch_task.untranslated_rows:
             raise ValueError(f"待补翻字幕中没有可识别的字幕行：{subtitle_path}")
@@ -1048,6 +1091,8 @@ class BatchProcessThread(QThread):
         ]
 
     def _pause_for_translation_review(self, task, rows, *, generation=None):
+        task.confirmed_delivery = ""
+        task.force_synthesis = False
         task.status = BatchTaskStatus.NEEDS_REVIEW
         task.progress = 66
         task.untranslated_rows = rows
@@ -1076,19 +1121,31 @@ class BatchProcessThread(QThread):
         task = self.current_tasks.get(file_path)
         if task is None or task.status not in (BatchTaskStatus.NEEDS_REVIEW, BatchTaskStatus.FAILED):
             return False
-        if task.status == BatchTaskStatus.NEEDS_REVIEW and task.wants_auto_review and not from_review:
+        if task.wants_auto_review and not from_review and not task.confirmed_delivery:
+            if task.status == BatchTaskStatus.FAILED:
+                self._pause_for_translation_review(task, task.untranslated_rows)
             return False
         try:
             latest_sub = self._resolve_latest_subtitle_for_synthesis(task)
             if not latest_sub or not Path(latest_sub).is_file():
                 raise FileNotFoundError(f"找不到可用于合成的字幕文件：{latest_sub}")
+            if from_review:
+                task.force_synthesis = bool(force)
+                task.confirmed_delivery = _delivery_signature(task, latest_sub)
+            else:
+                _check_delivery(task, latest_sub)
+                if task.confirmed_delivery:
+                    force = task.force_synthesis
             remaining = self._find_remaining_untranslated_rows(
                 task, latest_sub, include_missing=self._review_before_synthesis(task) and not force,
             )
         except Exception as error:
             logger.exception("继续合成时无法核验字幕")
-            task.status = BatchTaskStatus.FAILED
             task.error_message = f"无法核验待合成字幕：{error}"
+            if from_review or task.confirmed_delivery:
+                self._pause_for_translation_review(task, task.untranslated_rows)
+                return False
+            task.status = BatchTaskStatus.FAILED
             self.task_error.emit(task.file_path, task.error_message)
             return False
         task.error_message = ""
@@ -1111,6 +1168,9 @@ class BatchProcessThread(QThread):
             self._release_task_lane(batch_task, generation=generation)
             return
         latest_sub = self._resolve_latest_subtitle_for_synthesis(batch_task)
+        if batch_task.wants_auto_review and not batch_task.confirmed_delivery:
+            raise _ReviewChanged("缺少已确认的审校记录，请重新确认")
+        _check_delivery(batch_task, latest_sub)
         if not latest_sub or not Path(latest_sub).is_file():
             raise FileNotFoundError(f"找不到可用于合成的字幕文件：{latest_sub}")
         remaining = self._find_remaining_untranslated_rows(

@@ -1,11 +1,13 @@
 """Exercise the real translation, review, persistence and batch hand-offs offline."""
 import json
+from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from threading import Thread
 from unittest.mock import Mock, call, patch
 import wave
 
@@ -32,6 +34,7 @@ from app.view.batch_process_interface import BatchProcessInterface
 from app.view.home_interface import HomeInterface
 from app.view.setting_interface import SettingInterface
 from app.view.main_window import MainWindow
+from app.view.task_creation_interface import _load_last_session
 from app.view.subtitle_review_interface import _semantic_agent_ids
 
 
@@ -534,6 +537,162 @@ class AutoReviewTests(IsolatedQtTestCase):
         self.assertIsNone(home.subtitle_workspace.batch_review_file_path)
         self.assertEqual(win.switchTo.call_args.args, (ui,))
         self.assertEqual(second.status, BatchTaskStatus.NEEDS_REVIEW)
+
+    def test_next_review_skips_missing_original_even_when_translated_draft_exists(self):
+        ui = self.widget(BatchProcessInterface)
+        first, missing, moved, last = [self.enqueue(ui, name) for name in ("first", "missing", "moved", "last")]
+        self.wait_review(first, missing, moved, last)
+        Path(missing.source_subtitle_path).unlink()
+        Path(moved.file_path).unlink()
+        self.assertTrue(Path(missing.subtitle_output_path).is_file())
+        opened = []
+        ui.open_review_requested.connect(lambda source, path: opened.append((source, path)))
+        self.assertEqual(ui.open_next_review(first.file_path), last.file_path)
+        self.assertEqual(opened, [(last.source_subtitle_path, last.file_path)])
+        self.assertEqual(missing.status, BatchTaskStatus.NEEDS_REVIEW)
+        self.assertEqual(moved.status, BatchTaskStatus.NEEDS_REVIEW)
+
+    def test_changed_review_draft_is_not_published_after_leaving_for_next_video(self):
+        ui = self.widget(BatchProcessInterface)
+        task = self.enqueue(ui, "queued")
+        self.wait_review(task)
+        batch = ui.batch_thread
+        with patch.object(batch, "_enqueue") as enqueue:
+            self.assertTrue(batch.resume_synthesis(task.file_path, from_review=True))
+            enqueue.assert_called_once()
+        draft = Path(task.subtitle_output_path)
+        draft.write_bytes(draft.read_bytes().replace("明天见吧".encode(), "未经审校".encode()))
+        batch._process_task(task)
+        self.assertFalse((self.root / "queued.srt").exists())
+        self.assertEqual(task.status, BatchTaskStatus.NEEDS_REVIEW)
+        self.assertFalse(batch.resume_synthesis(task.file_path, force=True))
+        self.assertFalse(batch.resume_synthesis(task.file_path, from_review=True))
+
+    def test_restored_confirmed_delivery_keeps_explicit_missing_row_approval(self):
+        ui = self.widget(BatchProcessInterface)
+        task = self.enqueue(ui, "approved", BatchTaskType.TRANS_SUB)
+        self.wait_review(task)
+        home = self.widget(HomeInterface)
+        win = SimpleNamespace(homeInterface=home, batchProcessInterface=ui, switchTo=Mock())
+        review = home.subtitle_review_interface
+        review.batch_review_confirmed.connect(lambda path: MainWindow._on_batch_review_confirmed(win, path))
+        MainWindow._open_batch_item_in_review(win, task.source_subtitle_path, task.file_path)
+        home.subtitle_workspace.edit_service.update_translation(1, "")
+        with (patch.object(ui.batch_thread, "_enqueue"),
+              patch.object(QMessageBox, "exec_", lambda box: next(
+                  btn for btn in box.buttons() if btn.text() == "继续导出").click())):
+            review.confirm_and_proceed_to_synthesis()
+        self.assertTrue(task.force_synthesis)
+        reopened = self.widget(BatchProcessInterface)
+        self.assertTrue(reopened._paused_tasks[task.file_path].force_synthesis)
+        self.assertEqual(reopened.start_all_tasks(), 1)
+        restored = reopened.batch_thread.current_tasks[task.file_path]
+        self.wait_until(lambda: restored.status not in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING))
+        self.assertEqual(restored.status, BatchTaskStatus.COMPLETED, restored.error_message)
+        self.assertTrue((self.root / "approved.srt").is_file())
+
+    def test_changed_layout_during_publication_rolls_back_every_new_output(self):
+        ui = self.widget(BatchProcessInterface)
+        task = self.enqueue(ui, "layouts", BatchTaskType.TRANS_SUB)
+        self.wait_review(task)
+        batch = ui.batch_thread
+        with patch.object(batch, "_enqueue"):
+            self.assertTrue(batch.resume_synthesis(task.file_path, from_review=True))
+        existing = self.root / "layouts.srt"
+        existing.write_bytes(b"previous export")
+        layout = Path(str(task.subtitle_output_path) + ".layout.json")
+        saved = []
+        save = ASRData.save
+
+        def save_and_change_layout(data, **kwargs):
+            save(data, **kwargs)
+            saved.append(Path(kwargs["save_path"]))
+            if len(saved) == 1:
+                layout.write_text("{}", encoding="utf-8")
+
+        with patch.object(ASRData, "save", save_and_change_layout):
+            batch._process_task(task)
+        self.assertGreater(len(saved), 1)
+        self.assertEqual(task.status, BatchTaskStatus.NEEDS_REVIEW)
+        self.assertFalse(any(p.exists() for f in saved for p in ASRData.output_files(f)))
+        self.assertEqual(existing.read_bytes(), b"previous export")
+        self.assertEqual(layout.read_text("utf-8"), "{}")
+
+    def test_restored_confirmation_cannot_render_a_replaced_video(self):
+        cfg.set(cfg.soft_subtitle, False, save=False)
+        cfg.set(cfg.need_video, True, save=False)
+        media = self.root / "render.mp4"
+        media.write_bytes(b"original video")
+        path = str(media)
+        ui = self.widget(BatchProcessInterface)
+        with (patch("app.core.task_factory.is_audio_only_media", return_value=False),
+              patch("app.thread.batch_process_thread.VideoSynthesisThread") as render):
+            ui.add_task_to_table(path, BatchTaskType.FULL_PROCESS)
+            self.assertTrue(ui.start_task(path, notify=False))
+            task = ui.batch_thread.current_tasks[path]
+            self.wait_review(task)
+            self.assertEqual(Path(task.subtitle_output_path).suffix, ".ass")
+            with patch.object(ui.batch_thread, "_enqueue"):
+                self.assertTrue(ui.resume_synthesis_task(path, from_review=True, notify=False))
+            reopened = self.widget(BatchProcessInterface)
+            self.assertTrue(task.confirmed_delivery)
+            self.assertEqual(reopened._paused_tasks[path].confirmed_delivery, task.confirmed_delivery)
+            media.write_bytes(b"different clip")
+            self.assertTrue(reopened.start_task(path, notify=False))
+            restored = reopened.batch_thread.current_tasks[path]
+            self.wait_review(restored)
+            self.assertIn("重新核对", restored.error_message)
+            self.assertFalse(restored.confirmed_delivery)
+            render.assert_not_called()
+
+    def test_removing_open_batch_review_preserves_editor_without_a_dead_continue_action(self):
+        ui = self.widget(BatchProcessInterface)
+        first, second = self.enqueue(ui, "removed"), self.enqueue(ui, "cleared")
+        self.wait_review(first, second)
+        home = self.widget(HomeInterface)
+        win = SimpleNamespace(homeInterface=home, batchProcessInterface=ui, switchTo=Mock())
+        ui.open_review_requested.connect(lambda sub, path: MainWindow._open_batch_item_in_review(win, sub, path))
+        ui.review_removed.connect(home.detach_batch_review)
+        ws = home.subtitle_workspace
+        for task in (first, second):
+            ui._open_task_in_review(task.file_path)
+            self.assertEqual(ws.batch_review_file_path, task.file_path)
+            rows = deepcopy(ws.model._data)
+            if task is first:
+                ui.cancel_task(first.file_path)
+            else:
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+                    ui.clear_tasks()
+            self.assertIsNone(ws.batch_review_file_path)
+            self.assertIsNone(ws.batch_review_config)
+            self.assertIsNone(ws.batch_review_layout)
+            self.assertNotIn("批量", home.subtitle_review_interface.confirm_synthesis_btn.text())
+            self.assertFalse(_load_last_session()["review_position"]["batch_file"])
+            self.assertEqual(ws.model._data, rows)
+            self.assertTrue(Path(task.subtitle_output_path).is_file())
+        self.assertFalse(list(self.root.glob("*.srt")))
+
+    def test_queued_progress_and_errors_cannot_overwrite_paused_or_restarted_job(self):
+        ui = self.widget(BatchProcessInterface)
+        batch = ui.batch_thread
+        path = self.media("late")
+        ui.add_task_to_table(path, BatchTaskType.TRANS_SUB)
+        with patch.object(batch, "_enqueue"):
+            self.assertTrue(ui.start_task(path, notify=False))
+            signal = Thread(target=batch.task_progress.emit, args=(path, 40, "翻译中"))
+            signal.start()
+            signal.join()
+            ui.stop_all_tasks()
+            self.app.processEvents()
+            self.assertEqual(ui.task_table.item(0, 3).text(), str(BatchTaskStatus.WAITING))
+            signal = Thread(target=batch.task_error.emit, args=(path, "上一轮的报错"))
+            signal.start()
+            signal.join()
+            self.assertEqual(ui.start_all_tasks(), 1)
+            self.app.processEvents()
+            self.assertIn(path, ui.activity.active)
+            self.assertEqual(ui.task_table.item(0, 3).text(), str(BatchTaskStatus.WAITING))
+            ui.stop_all_tasks()
 
     def test_stopping_during_quota_wait_releases_power_without_completion_alert(self):
         ui = self.widget(BatchProcessInterface)

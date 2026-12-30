@@ -52,6 +52,7 @@ class MainWindow(FluentWindow):
         self.homeInterface.set_batch_conflict_checker(self._batch_conflict_reason)
         self.batchProcessInterface.set_home_conflict_checker(self._home_conflict_reason)
         self.batchProcessInterface.open_review_requested.connect(self._open_batch_item_in_review)
+        self.batchProcessInterface.review_removed.connect(self.homeInterface.detach_batch_review)
         self.homeInterface.subtitle_review_interface.batch_review_confirmed.connect(
             self._on_batch_review_confirmed
         )
@@ -309,16 +310,13 @@ class MainWindow(FluentWindow):
             and not (row.get("translated_subtitle") or "").strip()
             for row in workspace.model._data.values()
         )
+        review = self.homeInterface.subtitle_review_interface
         if not self.batchProcessInterface.resume_synthesis_task(
                 batch_file_path, force=allow_missing, from_review=True):
+            review.task_progress.fail(task.error_message or review.tr("草稿已保存，请处理待审校项后再继续批量任务"))
             return
-        self.homeInterface.subtitle_review_interface.review_completed.emit(workspace.subtitle_path or "")
-        workspace.pending_synthesis = None
-        workspace.batch_review_file_path = None
-        workspace.batch_review_layout = None
-        workspace.batch_review_config = None
-        workspace.batch_layout_changed.emit()
-        self.homeInterface.subtitle_review_interface._refresh_confirm_action_text()
+        review.review_completed.emit(workspace.subtitle_path or "")
+        self.homeInterface.detach_batch_review(batch_file_path)
         next_path = self.batchProcessInterface.open_next_review(batch_file_path)
         if not next_path or workspace.batch_review_file_path != next_path:
             self.switchTo(self.batchProcessInterface)

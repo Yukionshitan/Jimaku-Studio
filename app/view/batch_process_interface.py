@@ -92,6 +92,7 @@ class TaskProgressCell(QWidget):
 
 class BatchProcessInterface(QWidget):
     open_review_requested = pyqtSignal(str, str)  # subtitle_path, video_path
+    review_removed = pyqtSignal(str)  # Empty path means the whole queue was cleared.
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -438,10 +439,11 @@ class BatchProcessInterface(QWidget):
 
     def _review_path(self, file_path):
         task = self.batch_thread.current_tasks.get(file_path)
-        return (
-            (task.source_subtitle_path if task and task.source_subtitle_path and Path(task.source_subtitle_path).is_file() else None)
-            or (task.subtitle_output_path if task and task.subtitle_output_path and Path(task.subtitle_output_path).is_file() else None)
-        )
+        if not task or task.status != BatchTaskStatus.NEEDS_REVIEW or not Path(file_path).is_file():
+            return None
+        # A translated-only draft cannot stand in for a missing original.
+        source = task.source_subtitle_path or task.subtitle_output_path
+        return source if source and Path(source).is_file() else None
 
     def open_next_review(self, current):
         position = self._find_row(current)
@@ -459,7 +461,7 @@ class BatchProcessInterface(QWidget):
     def _open_task_in_review(self, file_path: str):
         sub_path = self._review_path(file_path)
         if not sub_path:
-            InfoBar.warning("无法打开审校", "找不到该任务的字幕文件", duration=3000, parent=self)
+            InfoBar.warning("无法打开审校", "请检查该任务的原文件和字幕是否仍在原位置", duration=3000, parent=self)
             return
         self.open_review_requested.emit(str(sub_path), str(file_path))
 
@@ -485,6 +487,11 @@ class BatchProcessInterface(QWidget):
             InfoBar.warning("输出文件夹尚未生成", str(directory), duration=3000, parent=self)
 
     def update_task_progress(self, file_path: str, progress: int, status: str):
+        # Signals from the scheduler may already be queued when Stop/Restart
+        # runs on the GUI thread. Never restore an old worker's display state.
+        task = self.batch_thread.current_tasks.get(file_path)
+        if status != str(BatchTaskStatus.WAITING) and (not task or task.status != BatchTaskStatus.RUNNING):
+            return
         row = self._find_row(file_path)
         if row >= 0:
             self.task_table.cellWidget(row, 2).setValue(progress)
@@ -492,6 +499,9 @@ class BatchProcessInterface(QWidget):
             self.task_table.item(row, 3).setToolTip(status)
 
     def on_task_error(self, file_path: str, error: str):
+        task = self.batch_thread.current_tasks.get(file_path)
+        if not task or task.status != BatchTaskStatus.FAILED:
+            return
         self.activity.finished(file_path)
         row = self._find_row(file_path)
         if row >= 0:
@@ -502,11 +512,13 @@ class BatchProcessInterface(QWidget):
         self._save_queue()
 
     def on_task_needs_review(self, file_path: str, missing_count: int):
+        task = self.batch_thread.current_tasks.get(file_path)
+        if not task or task.status != BatchTaskStatus.NEEDS_REVIEW:
+            return
         self.activity.finished(file_path)
         row = self._find_row(file_path)
         if row >= 0:
             status_item = self.task_table.item(row, 3)
-            task = self.batch_thread.current_tasks.get(file_path)
             stale = len(getattr(task, "stale_rows", ()))
             label = f"待审校 · 缺译 {max(0, missing_count - stale)} · 过期 {stale}" if stale else f"待补翻（{missing_count} 行）"
             risks = getattr(task, "hallucination_rows", ())
@@ -527,6 +539,9 @@ class BatchProcessInterface(QWidget):
                                if entry.get("stage") == "translate" and entry.get("row_key")}
                     if skipped:
                         label = f"待审校 · 跳过翻译 {len(skipped)} 行"
+            if task.error_message:
+                label = "待审校 · 需重新确认"
+                lines.insert(0, task.error_message)
             status_item.setText(self.tr(label))
             if risks:
                 lines.append(f"高风险幻觉待确认：第 {', '.join(risks[:12])} 行")
@@ -544,12 +559,14 @@ class BatchProcessInterface(QWidget):
         self._save_queue()
 
     def on_task_completed(self, file_path: str):
+        task = self.batch_thread.current_tasks.get(file_path)
+        if not task or task.status != BatchTaskStatus.COMPLETED:
+            return
         self.activity.finished(file_path)
         row = self._find_row(file_path)
         if row >= 0:
             item = self.task_table.item(row, 3)
             item.setText(str(BatchTaskStatus.COMPLETED))
-            task = self.batch_thread.current_tasks.get(file_path)
             if task and task.review_rows:
                 keys = {entry["row_key"] for entry in task.review_rows}
                 item.setText(self.tr(f"已完成 · {len(keys)} 行待复核"))
@@ -613,7 +630,7 @@ class BatchProcessInterface(QWidget):
             return False
         if not self.batch_thread.resume_synthesis(file_path, force=force, from_review=from_review):
             task = self.batch_thread.current_tasks.get(file_path)
-            if notify and task is not None and task.status == BatchTaskStatus.FAILED and task.error_message:
+            if notify and task is not None and task.error_message:
                 InfoBar.warning(self.tr("无法继续合成"), task.error_message, duration=4500, parent=self)
             elif notify and task is not None and task.hallucination_rows:
                 InfoBar.warning("仍有疑似幻觉待确认", "双击打开审校，点「保存并继续此批量任务」集中处理。",
@@ -701,6 +718,7 @@ class BatchProcessInterface(QWidget):
         if row >= 0:
             self.task_table.removeRow(row)
         self._save_queue()
+        self.review_removed.emit(file_path)
 
     def stop_all_tasks(self):
         self.activity.stop()
@@ -742,6 +760,7 @@ class BatchProcessInterface(QWidget):
         self._paused_tasks.clear()
         self.task_table.setRowCount(0)
         self._clear_series()
+        self.review_removed.emit("")
 
     def on_task_type_changed(self, task_type):
         # 仅更新后续添加文件所使用的默认任务类型，不取消或清空已有任务
@@ -773,6 +792,8 @@ class BatchProcessInterface(QWidget):
                 "path": path, "type": task.task_type.name, "status": task.status.name,
                 "source_subtitle": task.source_subtitle_path, "subtitle_output": task.subtitle_output_path,
                 "video_output": task.video_output_path, "synthesis_only": task.synthesis_only,
+                "confirmed_delivery": task.confirmed_delivery,
+                "approved_missing": bool(task.confirmed_delivery and task.force_synthesis),
                 "review_before_synthesis": task.review_before_synthesis,
                 "auto_review_after_translation": task.auto_review_after_translation,
                 "review_summary": task.review_summary,
@@ -828,6 +849,8 @@ class BatchProcessInterface(QWidget):
                     task.subtitle_output_path = entry.get("subtitle_output")
                     task.video_output_path = entry.get("video_output")
                     task.synthesis_only = bool(entry.get("synthesis_only"))
+                    task.confirmed_delivery = str(entry.get("confirmed_delivery") or "")
+                    task.force_synthesis = bool(task.confirmed_delivery and entry.get("approved_missing") is True)
                     task.untranslated_rows = list(entry.get("untranslated_rows") or [])
                     task.stale_rows = list(entry.get("stale_rows") or [])
                     task.hallucination_rows = list(entry.get("hallucination_rows") or [])

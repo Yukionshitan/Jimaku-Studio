@@ -276,6 +276,30 @@ class HomeInterface(QWidget):
         )
         self.task_creation_interface.refresh_last_session()
 
+    def detach_batch_review(self, file_path: str) -> None:
+        """Keep the open document and its edits when its queue entry goes away."""
+        workspace = self.subtitle_workspace
+        key = workspace.batch_review_file_path
+        if key and (not file_path or key == file_path):
+            workspace.pending_synthesis = None
+            workspace.batch_review_file_path = None
+            workspace.batch_review_layout = None
+            workspace.batch_review_config = None
+            workspace.batch_layout_changed.emit()
+            self.subtitle_review_interface._refresh_confirm_action_text()
+            self._remember_last_session(leaving_review=True)
+            return
+
+        # A restored queue can be cleared before the last review is reopened.
+        last = _load_last_session()
+        position = last and last["review_position"]
+        if position and position.get("batch_file") and (not file_path or position["batch_file"] == file_path):
+            position.update(batch_file="", batch_layout=None)
+            _save_last_session(last["subtitle_path"], last["video_path"], target_language=last["target_language"],
+                               work_output_path=last["work_output_path"], publish_output_path=last["publish_output_path"],
+                               review_position=position)
+            self.task_creation_interface.refresh_last_session()
+
     def _on_review_project_loaded(self, _path: str) -> None:
         self._exit_draft_finalized = False
         self._completed_review_source = None
@@ -361,11 +385,9 @@ class HomeInterface(QWidget):
             batch = getattr(self.window(), "batchProcessInterface", None)
             key = review_position["batch_file"]
             task = batch.batch_thread.current_tasks.get(key) if batch and isinstance(key, str) else None
-            source = task.source_subtitle_path if task else None
-            if task and (not source or not Path(source).is_file()):
-                source = task.subtitle_output_path
+            source = (task.source_subtitle_path or task.subtitle_output_path) if task else None
             queue_path = subtitle_path if task and task.task_type == BatchTaskType.SUBTITLE else video_path
-            if (not source or task.status != BatchTaskStatus.NEEDS_REVIEW
+            if (not source or not Path(source).is_file() or task.status != BatchTaskStatus.NEEDS_REVIEW
                     or Path(source).resolve() != Path(subtitle_path).resolve()
                     or not queue_path or Path(key).resolve() != Path(queue_path).resolve()):
                 InfoBar.warning(self.tr("无法恢复批量审校"), self.tr("任务状态已变化，请从批量队列重新打开。"),

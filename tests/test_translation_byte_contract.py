@@ -33,3 +33,25 @@ class TranslationByteContractTests(unittest.TestCase):
             "e178c8b1f2cdcff6a712d4e2ff07488aaedd56d1d00cc59813d3aa5cd7d48879",
             "4fd33f6879a3feb14ecff1e6604c6d2a2a8f0ace5131204da4b73bcda5ec5755",
         ])
+
+    def test_format_recovery_bisects_once_and_persists_merged_rows(self):
+        for second in (("{}", "length"), ("invalid", "stop")):
+            with self.subTest(second=second), patch.object(translate.OpenAITranslator, "_init_client"), \
+                    patch.object(translate, "CacheManager") as cm:
+                tr = translate.OpenAITranslator(thread_num=1, api_key="offline")
+                self.addCleanup(tr.stop)
+                tr._format_level = 0
+                cm.return_value._use_segment_cache = True
+                cm.return_value.get_segment_translation.return_value = None
+                rows = {"1": {"id": "a", "src": "はい"}, "2": {"id": "b", "src": "いいえ"}}
+                split = {"1": object(), "2": object()}
+                with (
+                    patch.object(tr, "_invoke_api", side_effect=[("invalid", "stop"), second]) as send,
+                    patch.object(tr, "_bisect_chunk", return_value=split) as bisect,
+                    patch.object(translate, "persist_healthy_segment_cache") as persist,
+                ):
+                    self.assertEqual(tr._translate_chunk(rows), split)
+                self.assertEqual(send.call_count, 2)
+                bisect.assert_called_once()
+                persist.assert_called_once()
+                self.assertEqual(persist.call_args.kwargs["rows"], split)

@@ -1,4 +1,7 @@
 import hashlib
+from dataclasses import dataclass
+from .term_rules import BatchDntMaskResult
+from .segment_cache import TranslationRequest
 from string import Template
 from typing import Callable, Dict, Iterable, Optional, List, Any, Sequence, Set
 import os
@@ -88,6 +91,36 @@ class _UnsupportedResponseFormat(Exception):
     def __init__(self, level: int):
         super().__init__(level)
         self.level = level
+
+
+@dataclass(frozen=True)
+class ChunkPlan:
+    subtitle_chunk: dict
+    before: Sequence
+    after: Sequence
+    mask_res: BatchDntMaskResult
+    prompt: str
+    params: dict
+    cached_partial_rows: dict
+    seg_request: Optional[TranslationRequest]
+
+
+@dataclass(frozen=True)
+class ActiveRequest:
+    active_chunk: dict
+    key_to_req_id: dict
+    req_id_to_key: dict
+    content: str
+    sources: List[str]
+    key_at_pos: Dict[int, str]
+
+
+@dataclass(frozen=True)
+class BatchReply:
+    raw: dict
+    draft: str
+    cached: Optional[str]
+    parse_failed: bool
 
 
 class OpenAITranslator(BaseTranslator):
@@ -652,6 +685,29 @@ class OpenAITranslator(BaseTranslator):
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
     ):
         self._check_running()
+        plan = self._prepare_chunk(subtitle_chunk, before, after, _known_rows, _validated)
+        active_keys = [key for key in subtitle_chunk if key not in plan.cached_partial_rows]
+        if not active_keys:
+            return plan.cached_partial_rows
+
+        request = self._build_active_request(plan, active_keys)
+        reply = self._request_batch_reply(plan, request, _bisect_depth)
+        if reply is None:
+            return self._bisect_and_cache(plan, _bisect_depth, _validated)
+
+        rows, issues, anchors, isolate, refresh_cache = self._validate_draft(plan, request, reply)
+        skipped = self._recover_failed_rows(request, rows, issues, anchors, isolate)
+        remaining = self._recheck_alignment(request, rows, skipped) if issues else {}
+        verified = self._verify_cast(plan, request, rows, skipped)
+        risks, locked = self._review_content(
+            plan, request, rows, skipped, remaining, verified, _validated,
+        )
+        self._check_running()
+        return self._cache_batch_result(
+            plan, request, rows, refresh_cache, skipped, remaining, risks, locked,
+        )
+
+    def _prepare_chunk(self, subtitle_chunk, before, after, _known_rows, _validated) -> ChunkPlan:
         all_keys = list(subtitle_chunk)
         raw_texts_by_key = {k: self._source_text(subtitle_chunk[k]) for k in all_keys}
         neighbor_texts = [self._source_text(r) for r in (*before, *after)]
@@ -743,51 +799,54 @@ class OpenAITranslator(BaseTranslator):
                 _validated.update(seg_request.cached_rows)
             self.metrics.inc("cache_hits", len(seg_request.cached_rows))
             self.metrics.inc("cache_misses", len(seg_request.missing_keys))
-        active_keys = [k for k in all_keys if k not in cached_partial_rows]
-        if not active_keys:
-            return cached_partial_rows
+        return ChunkPlan(subtitle_chunk, before, after, mask_res, prompt, params, cached_partial_rows, seg_request)
 
+    def _build_active_request(self, plan: ChunkPlan, active_keys) -> ActiveRequest:
+        all_keys = list(plan.subtitle_chunk)
         # Build request payload for ONLY active_keys; cached rows in the same window remain read-only context.
-        active_chunk = {k: subtitle_chunk[k] for k in active_keys}
+        active_chunk = {k: plan.subtitle_chunk[k] for k in active_keys}
         key_to_req_id = {
             k: (str(v["id"]) if isinstance(v, dict) and v.get("id") else str(k))
             for k, v in active_chunk.items()
         }
         req_id_to_key = {rid: k for k, rid in key_to_req_id.items()}
-        target_req_ids = [key_to_req_id[k] for k in active_keys]
         targets_payload = []
         for k in active_keys:
             entry = self._build_target_entry(key_to_req_id[k], active_chunk[k])
-            if mask_res.has_protections and k in mask_res.masked_texts:
-                entry["src"] = mask_res.masked_texts[k]
+            if plan.mask_res.has_protections and k in plan.mask_res.masked_texts:
+                entry["src"] = plan.mask_res.masked_texts[k]
             targets_payload.append(entry)
         # Fold any preceding/following cached rows inside the same window into read-only neighbors
-        if cached_partial_rows:
+        if plan.cached_partial_rows:
             first_pos = all_keys.index(active_keys[0])
             last_pos = all_keys.index(active_keys[-1])
-            effective_before = [*before, *[subtitle_chunk[k] for k in all_keys[:first_pos]]]
-            effective_after = [*[subtitle_chunk[k] for k in all_keys[last_pos + 1 :]], *after]
+            effective_before = [*plan.before, *[plan.subtitle_chunk[k] for k in all_keys[:first_pos]]]
+            effective_after = [*[plan.subtitle_chunk[k] for k in all_keys[last_pos + 1 :]], *plan.after]
         else:
-            effective_before = list(before)
-            effective_after = list(after)
+            effective_before = list(plan.before)
+            effective_after = list(plan.after)
         before_payload = [self._sanitize_neighbor(r) for r in effective_before]
         after_payload = [self._sanitize_neighbor(r) for r in effective_after]
         payload = {"before": before_payload, "targets": targets_payload, "after": after_payload}
-        if cached_partial_rows and any(k in cached_partial_rows for k in all_keys[first_pos:last_pos + 1]):
+        if plan.cached_partial_rows and any(k in plan.cached_partial_rows for k in all_keys[first_pos:last_pos + 1]):
             payload["window"] = [
-                {"id": key_to_req_id[k]} if k in active_chunk else self._sanitize_neighbor(subtitle_chunk[k])
+                {"id": key_to_req_id[k]} if k in active_chunk else self._sanitize_neighbor(plan.subtitle_chunk[k])
                 for k in all_keys[first_pos:last_pos + 1]
             ]
         content = json.dumps(payload, ensure_ascii=False)
-        keys = active_keys
-        sources = [self._source_text(row) for row in (*before, *subtitle_chunk.values(), *after)]
-        offset = len(before)
+        sources = [self._source_text(row) for row in (*plan.before, *plan.subtitle_chunk.values(), *plan.after)]
+        offset = len(plan.before)
         key_at_pos = {i: k for i, k in enumerate(all_keys, offset) if k in active_chunk}
+        return ActiveRequest(active_chunk, key_to_req_id, req_id_to_key, content, sources, key_at_pos)
 
+    def _request_batch_reply(self, plan: ChunkPlan, request: ActiveRequest, _bisect_depth) -> Optional[BatchReply]:
+        """Return None only when the entire request should be bisected."""
+        keys = list(request.active_chunk)
+        target_req_ids = [request.key_to_req_id[k] for k in keys]
         cached = None
-        if not use_segment_cache:
+        if plan.seg_request is None:
             cached = (
-                self.cache_manager.get_llm_result(content, self.model, **params)
+                self.cache_manager.get_llm_result(request.content, self.model, **plan.params)
                 if self.use_cache
                 else None
             )
@@ -800,7 +859,7 @@ class OpenAITranslator(BaseTranslator):
         finish_reason = None
         if not draft:
             draft, finish_reason = self._invoke_api(
-                prompt, content, target_req_ids, metric_field="batch_requests"
+                plan.prompt, request.content, target_req_ids, metric_field="batch_requests"
             )
 
         self._check_running()
@@ -810,16 +869,7 @@ class OpenAITranslator(BaseTranslator):
             not cached and bool(draft) and self._looks_truncated_json(draft)
         )
         if is_truncated and len(keys) >= 2 and _bisect_depth < self.max_bisect_depth:
-            bisected = self._bisect_chunk(subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated)
-            merged_bisected = {**cached_partial_rows, **bisected}
-            if seg_request is not None and self.use_cache:
-                persist_healthy_segment_cache(
-                    request=seg_request,
-                    subtitle_chunk=subtitle_chunk,
-                    rows=merged_bisected,
-                    cache_manager=self.cache_manager,
-                )
-            return merged_bisected
+            return None
 
         raw_by_req_id: Dict[str, Any] = {}
         parse_failed = False
@@ -840,25 +890,14 @@ class OpenAITranslator(BaseTranslator):
                 self.metrics.inc("format_downgrades")
                 logger.warning("批量结构化输出解析失败，降级为 json_object 重试本批")
                 draft, finish_reason = self._invoke_api(
-                    prompt, content, target_req_ids, metric_field="batch_requests"
+                    plan.prompt, request.content, target_req_ids, metric_field="batch_requests"
                 )
                 if (
                     (finish_reason == "length" or self._looks_truncated_json(draft))
                     and len(keys) >= 2
                     and _bisect_depth < self.max_bisect_depth
                 ):
-                    bisected = self._bisect_chunk(
-                        subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated
-                    )
-                    merged_bisected = {**cached_partial_rows, **bisected}
-                    if seg_request is not None and self.use_cache:
-                        persist_healthy_segment_cache(
-                            request=seg_request,
-                            subtitle_chunk=subtitle_chunk,
-                            rows=merged_bisected,
-                            cache_manager=self.cache_manager,
-                        )
-                    return merged_bisected
+                    return None
                 try:
                     raw_by_req_id = self._batch_reply(draft, allowed_ids=set(target_req_ids))
                     parse_failed = False
@@ -866,72 +905,82 @@ class OpenAITranslator(BaseTranslator):
                     parse_failed = True
 
             if parse_failed and len(keys) >= 2 and _bisect_depth < min(1, self.max_bisect_depth):
-                bisected = self._bisect_chunk(
-                    subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated
-                )
-                merged_bisected = {**cached_partial_rows, **bisected}
-                if seg_request is not None and self.use_cache:
-                    persist_healthy_segment_cache(
-                        request=seg_request,
-                        subtitle_chunk=subtitle_chunk,
-                        rows=merged_bisected,
-                        cache_manager=self.cache_manager,
-                    )
-                return merged_bisected
+                return None
 
         raw = {
-            req_id_to_key[rid]: val
+            request.req_id_to_key[rid]: val
             for rid, val in raw_by_req_id.items()
-            if rid in req_id_to_key
+            if rid in request.req_id_to_key
         }
+        return BatchReply(raw, draft, cached, parse_failed)
+
+    def _bisect_and_cache(self, plan: ChunkPlan, depth, validated):
+        bisected = self._bisect_chunk(
+            plan.subtitle_chunk, plan.before, plan.after, depth, plan.cached_partial_rows, validated,
+        )
+        merged = {**plan.cached_partial_rows, **bisected}
+        if plan.seg_request is not None and self.use_cache:
+            persist_healthy_segment_cache(
+                request=plan.seg_request,
+                subtitle_chunk=plan.subtitle_chunk,
+                rows=merged,
+                cache_manager=self.cache_manager,
+            )
+        return merged
+
+    def _validate_draft(self, plan: ChunkPlan, request: ActiveRequest, reply: BatchReply):
+        keys = list(request.active_chunk)
+        offset = len(plan.before)
         cached_already_restored = False
-        if cached and mask_res.has_protections:
+        if reply.cached and plan.mask_res.has_protections:
             try:
-                cached_env = json.loads(cached)
+                cached_env = json.loads(reply.cached)
                 cached_already_restored = bool(isinstance(cached_env, dict) and cached_env.get("dnt_restored"))
             except ValueError:
                 cached_already_restored = False
         rows, issues = self._check_rows(
-            raw,
+            reply.raw,
             keys,
-            sources,
+            request.sources,
             offset,
-            key_at_pos=key_at_pos,
-            mask_result=mask_res,
+            key_at_pos=request.key_at_pos,
+            mask_result=plan.mask_res,
             already_restored=cached_already_restored,
         )
-        refresh_cache = not cached or bool(issues) or set(raw) != set(keys)
+        refresh_cache = not reply.cached or bool(issues) or set(reply.raw) != set(keys)
         trusted_anchors = {
             k: rows[k].corrected_text for k, issue in issues.items() if issue.column == "translation" and k in rows
         }
         isolate = {k for k, issue in issues.items() if issue.isolate}
-        if issues and draft and not parse_failed:
+        if issues and reply.draft and not reply.parse_failed:
             self._patch_draft(
-                prompt,
-                content,
-                draft,
-                raw,
-                active_chunk,
+                plan.prompt,
+                request.content,
+                reply.draft,
+                reply.raw,
+                request.active_chunk,
                 issues,
-                key_to_req_id,
-                req_id_to_key,
-                mask_result=mask_res,
+                request.key_to_req_id,
+                request.req_id_to_key,
+                mask_result=plan.mask_res,
             )
             rows, issues = self._check_rows(
-                raw,
+                reply.raw,
                 keys,
-                sources,
+                request.sources,
                 offset,
-                key_at_pos=key_at_pos,
-                mask_result=mask_res,
+                key_at_pos=request.key_at_pos,
+                mask_result=plan.mask_res,
                 already_restored=False,
             )
+        return rows, issues, trusted_anchors, isolate, refresh_cache
 
+    def _recover_failed_rows(self, request: ActiveRequest, rows, issues, trusted_anchors, isolate):
         auto_skipped_keys: Set[str] = set()
         consecutive_single_failures = 0
         single_fallback_breaker_limit = 4
         breaker_tripped_err: Optional[Exception] = None
-        for pos, key in key_at_pos.items():
+        for pos, key in request.key_at_pos.items():
             if key not in issues:
                 continue
             self._check_running()
@@ -944,30 +993,30 @@ class OpenAITranslator(BaseTranslator):
                     row_key=key,
                     stage="translate",
                     reason=f"单行补翻熔断跳过（连续失败 {consecutive_single_failures} 行）：{reason_detail}",
-                    original_text=sources[pos],
+                    original_text=request.sources[pos],
                     suggestion="当前模型连续返回无效结果，请检查模型/提示词后重试或手工补翻。",
                 )
                 rows[key] = make_translation_row(
-                    sources[pos],
+                    request.sources[pos],
                     None,
                     "",
                     review_note=f"翻译失败已跳过（批次熔断）：{reason_detail}",
                 )
                 self._record_skipped([row_err])
                 continue
-            source = trusted_anchors.get(key, sources[pos])
+            source = trusted_anchors.get(key, request.sources[pos])
             if key in rows and issues[key].column == "translation":
                 source = rows[key].corrected_text
-            preceding = sources[max(0, pos - self.context_lines) : pos]
-            following = sources[pos + 1 : pos + 1 + self.context_lines]
+            preceding = request.sources[max(0, pos - self.context_lines) : pos]
+            following = request.sources[pos + 1 : pos + 1 + self.context_lines]
             try:
                 translated = (
                     self._translate_single(source, [], [])
                     if key in isolate or issues[key].isolate
                     else self._translate_single(source, preceding, following)
                 )
-                proposed_corr = source if source != sources[pos].strip() else None
-                rows[key] = make_translation_row(sources[pos], proposed_corr, translated)
+                proposed_corr = source if source != request.sources[pos].strip() else None
+                rows[key] = make_translation_row(request.sources[pos], proposed_corr, translated)
                 consecutive_single_failures = 0
             except (FatalAPIError, BatchTransportError):
                 raise
@@ -977,7 +1026,7 @@ class OpenAITranslator(BaseTranslator):
                     row_key=key,
                     stage="translate",
                     reason=f"单行补翻失败：{truncate_preview(str(err), 140)}",
-                    original_text=sources[pos],
+                    original_text=request.sources[pos],
                     suggestion="可编辑该行原文后重试，或点击“跳过失败行并继续”先完成其余字幕。",
                 )
                 if self.skip_failed:
@@ -985,7 +1034,7 @@ class OpenAITranslator(BaseTranslator):
                     breaker_tripped_err = err
                     auto_skipped_keys.add(key)
                     rows[key] = make_translation_row(
-                        sources[pos],
+                        request.sources[pos],
                         None,
                         "",
                         review_note=f"翻译失败已跳过：{truncate_preview(str(err), 80)}",
@@ -994,70 +1043,72 @@ class OpenAITranslator(BaseTranslator):
                     logger.warning("已跳过翻译失败行 %s：%s", key, err)
                 else:
                     raise SubtitleValidationError(
-                        f"第 {key} 行（{truncate_preview(sources[pos], 28)}）翻译失败：{err}",
+                        f"第 {key} 行（{truncate_preview(request.sources[pos], 28)}）翻译失败：{err}",
                         stage="translate",
                         failed_rows=[row_err],
                         suggestion=row_err.suggestion,
                     ) from err
+        return auto_skipped_keys
 
-        remaining = {}
-        if issues:
-            checkable = {
-                i: rows[k] for i, k in key_at_pos.items() if k not in auto_skipped_keys
-            }
-            remaining = alignment_issues(sources, checkable, self.target_language)
-            if remaining:
-                for pos, issue in remaining.items():
-                    key = key_at_pos[pos]
-                    source = sources[pos] if issue.column == "corrected_text" else rows[key].corrected_text
-                    try:
-                        translated = self._translate_single(source, [], [])
-                        proposed_corr = source if source != sources[pos].strip() else None
-                        rows[key] = make_translation_row(sources[pos], proposed_corr, translated)
-                    except (FatalAPIError, BatchTransportError):
-                        raise
-                    except Exception as err:
-                        self._check_running()
-                        row_err = RowFailure(
-                            row_key=key,
-                            stage="translate",
-                            reason=f"单行复译失败：{truncate_preview(str(err), 140)}",
-                            original_text=sources[pos],
-                            suggestion="可编辑该行原文后重试，或点击“跳过失败行并继续”先完成其余字幕。",
+    def _recheck_alignment(self, request: ActiveRequest, rows, auto_skipped_keys):
+        checkable = {
+            i: rows[k] for i, k in request.key_at_pos.items() if k not in auto_skipped_keys
+        }
+        remaining = alignment_issues(request.sources, checkable, self.target_language)
+        if remaining:
+            for pos, issue in remaining.items():
+                key = request.key_at_pos[pos]
+                source = request.sources[pos] if issue.column == "corrected_text" else rows[key].corrected_text
+                try:
+                    translated = self._translate_single(source, [], [])
+                    proposed_corr = source if source != request.sources[pos].strip() else None
+                    rows[key] = make_translation_row(request.sources[pos], proposed_corr, translated)
+                except (FatalAPIError, BatchTransportError):
+                    raise
+                except Exception as err:
+                    self._check_running()
+                    row_err = RowFailure(
+                        row_key=key,
+                        stage="translate",
+                        reason=f"单行复译失败：{truncate_preview(str(err), 140)}",
+                        original_text=request.sources[pos],
+                        suggestion="可编辑该行原文后重试，或点击“跳过失败行并继续”先完成其余字幕。",
+                    )
+                    if self.skip_failed:
+                        auto_skipped_keys.add(key)
+                        rows[key] = make_translation_row(
+                            request.sources[pos],
+                            None,
+                            "",
+                            review_note=f"翻译失败已跳过：{truncate_preview(str(err), 80)}",
                         )
-                        if self.skip_failed:
-                            auto_skipped_keys.add(key)
-                            rows[key] = make_translation_row(
-                                sources[pos],
-                                None,
-                                "",
-                                review_note=f"翻译失败已跳过：{truncate_preview(str(err), 80)}",
-                            )
-                            self._record_skipped([row_err])
-                        else:
-                            raise SubtitleValidationError(
-                                f"第 {key} 行（{truncate_preview(sources[pos], 28)}）翻译失败：{err}",
-                                stage="translate",
-                                failed_rows=[row_err],
-                                suggestion=row_err.suggestion,
-                            ) from err
-                checkable = {
-                    i: rows[k] for i, k in key_at_pos.items() if k not in auto_skipped_keys
-                }
-                remaining = alignment_issues(sources, checkable, self.target_language)
-            for pos, reason in remaining.items():
-                key = key_at_pos[pos]
-                rows[key] = rows[key]._replace(review_note=reason.message)
-                logger.warning("字幕 %s 需人工复核：%s", key, reason.message)
+                        self._record_skipped([row_err])
+                    else:
+                        raise SubtitleValidationError(
+                            f"第 {key} 行（{truncate_preview(request.sources[pos], 28)}）翻译失败：{err}",
+                            stage="translate",
+                            failed_rows=[row_err],
+                            suggestion=row_err.suggestion,
+                        ) from err
+            checkable = {
+                i: rows[k] for i, k in request.key_at_pos.items() if k not in auto_skipped_keys
+            }
+            remaining = alignment_issues(request.sources, checkable, self.target_language)
+        for pos, reason in remaining.items():
+            key = request.key_at_pos[pos]
+            rows[key] = rows[key]._replace(review_note=reason.message)
+            logger.warning("字幕 %s 需人工复核：%s", key, reason.message)
+        return remaining
 
+    def _verify_cast(self, plan: ChunkPlan, request: ActiveRequest, rows, auto_skipped_keys):
         # Phase 2.5: Self-introduction (「〇〇役の〇〇です」) phonetic fuzzy matching & Role–VA validation
         auto_verified_cast_positions: Set[int] = set()
         active_cast_pairs = self._active_cast_pairs
-        for pos, key in key_at_pos.items():
+        for pos, key in request.key_at_pos.items():
             if key not in rows or key in auto_skipped_keys:
                 continue
-            src = sources[pos]
-            if self.source_is_final or "役" not in src or mask_res.bindings_by_row.get(key):
+            src = request.sources[pos]
+            if self.source_is_final or "役" not in src or plan.mask_res.bindings_by_row.get(key):
                 continue
             row = rows[key]
             proposed = row.corrected_text if row.translation_basis == "proposed_correction" else ""
@@ -1095,16 +1146,20 @@ class OpenAITranslator(BaseTranslator):
                         review_note=row.review_note,
                     )
                 auto_verified_cast_positions.add(pos)
+        return auto_verified_cast_positions
 
+    def _review_content(self, plan: ChunkPlan, request: ActiveRequest, rows, auto_skipped_keys,
+                        remaining, auto_verified_cast_positions, _validated):
+        active_cast_pairs = self._active_cast_pairs
         # Phase 3: L2 non-destructive content / glossary / DNT / text-phonetic / cast risk assessment
         l2_checkable = {
             i: rows[k]
-            for i, k in key_at_pos.items()
+            for i, k in request.key_at_pos.items()
             if k in rows and k not in auto_skipped_keys
         }
         l2_verified = self._verified_glossary_for_l2()
         l2_risks = assess_content_risks(
-            sources,
+            request.sources,
             l2_checkable,
             self.target_language,
             source_language=self.source_language,
@@ -1122,36 +1177,36 @@ class OpenAITranslator(BaseTranslator):
                 # that already passed both alignment and content checks.
                 if _validated is not None:
                     _validated.update({
-                        key_at_pos[pos]: row for pos, row in l2_checkable.items()
+                        request.key_at_pos[pos]: row for pos, row in l2_checkable.items()
                         if pos not in l2_risks and pos not in remaining and row.translation and not row.review_note
                     })
                 source_locked_keys = self._run_l3_targeted_review(
-                    prompt,
+                    plan.prompt,
                     l3_positions,
-                    key_at_pos,
-                    sources,
+                    request.key_at_pos,
+                    request.sources,
                     rows,
-                    active_chunk,
-                    key_to_req_id,
-                    req_id_to_key,
+                    request.active_chunk,
+                    request.key_to_req_id,
+                    request.req_id_to_key,
                     l2_risks,
-                    before=before,
-                    after=after,
-                    mask_result=mask_res,
+                    before=plan.before,
+                    after=plan.after,
+                    mask_result=plan.mask_res,
                 )
                 # Cast approval belongs to the checked wording, not the row
                 # number. A new L3 rewrite must pass the normal R5 checks.
                 auto_verified_cast_positions = {
                     pos for pos in auto_verified_cast_positions
-                    if rows[key_at_pos[pos]].corrected_text == l2_checkable[pos].corrected_text
+                    if rows[request.key_at_pos[pos]].corrected_text == l2_checkable[pos].corrected_text
                 }
                 l2_checkable = {
                     i: rows[k]
-                    for i, k in key_at_pos.items()
+                    for i, k in request.key_at_pos.items()
                     if k in rows and k not in auto_skipped_keys
                 }
                 l2_risks = assess_content_risks(
-                    sources,
+                    request.sources,
                     l2_checkable,
                     self.target_language,
                     source_language=self.source_language,
@@ -1162,7 +1217,7 @@ class OpenAITranslator(BaseTranslator):
                     auto_verified_cast_positions=auto_verified_cast_positions,
                 )
         for pos, risk_list in l2_risks.items():
-            key = key_at_pos[pos]
+            key = request.key_at_pos[pos]
             if key not in rows:
                 continue
             existing_notes = [n for n in (rows[key].review_note or "").splitlines() if n.strip()]
@@ -1170,20 +1225,22 @@ class OpenAITranslator(BaseTranslator):
                 if flag.requires_review and flag.message not in existing_notes:
                     existing_notes.append(flag.message)
             rows[key] = rows[key]._replace(review_note="\n".join(existing_notes))
+        return l2_risks, source_locked_keys
 
-        self._check_running()
-        merged_rows = {**cached_partial_rows, **rows}
-        if use_segment_cache and seg_request is not None:
+    def _cache_batch_result(self, plan: ChunkPlan, request: ActiveRequest, rows, refresh_cache,
+                            auto_skipped_keys, remaining, l2_risks, source_locked_keys):
+        merged_rows = {**plan.cached_partial_rows, **rows}
+        if plan.seg_request is not None:
             if self.use_cache:
                 unhealthy_keys = (
                     set(auto_skipped_keys)
-                    | {key_at_pos[pos] for pos in remaining}
-                    | {key_at_pos[pos] for pos in l2_risks}
+                    | {request.key_at_pos[pos] for pos in remaining}
+                    | {request.key_at_pos[pos] for pos in l2_risks}
                     | source_locked_keys
                 )
                 persist_healthy_segment_cache(
-                    request=seg_request,
-                    subtitle_chunk=subtitle_chunk,
+                    request=plan.seg_request,
+                    subtitle_chunk=plan.subtitle_chunk,
                     rows=merged_rows,
                     cache_manager=self.cache_manager,
                     excluded_keys=unhealthy_keys,
@@ -1191,7 +1248,7 @@ class OpenAITranslator(BaseTranslator):
         else:
             saved_items = [
                 {
-                    "id": key_to_req_id[k],
+                    "id": request.key_to_req_id[k],
                     "corrected_text": (
                         rows[k].corrected_text
                         if rows[k].translation_basis == "proposed_correction"
@@ -1199,18 +1256,18 @@ class OpenAITranslator(BaseTranslator):
                     ),
                     "translation": rows[k].translation,
                 }
-                for k in keys
+                for k in request.active_chunk
                 if k in rows
             ]
             if refresh_cache and not remaining and not auto_skipped_keys and not l2_risks:
                 cache_payload: Dict[str, Any] = {"items": saved_items}
-                if mask_res.has_protections:
+                if plan.mask_res.has_protections:
                     cache_payload["dnt_restored"] = True
                 self.cache_manager.set_llm_result(
-                    content,
+                    request.content,
                     json.dumps(cache_payload, ensure_ascii=False),
                     self.model,
-                    **params,
+                    **plan.params,
                 )
         return merged_rows
 

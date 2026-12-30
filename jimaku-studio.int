@@ -1,0 +1,62 @@
+"""jimaku-studio launcher."""
+
+import os
+import sys
+import traceback
+
+# Add project root directory to Python path
+project_root = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, project_root)
+
+from app import APP_NAME
+from app.single_instance import claim_launch
+
+# The bundled Python and PyStand must claim the same installation.
+if not claim_launch(os.path.join(project_root, f"{APP_NAME}.exe")):
+    sys.exit(0)
+
+from app.qt_runtime import configure_qt_platform, configure_windows_taskbar
+configure_windows_taskbar()
+configure_qt_platform()
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication
+from qfluentwidgets import FluentTranslator
+
+from app.common.config import cfg
+from app.core.utils import logger
+from app.view.main_window import MainWindow
+
+logger = logger.setup_logger(APP_NAME)
+
+
+def exception_hook(exctype, value, tb):
+    logger.error("".join(traceback.format_exception(exctype, value, tb)))
+    sys.__excepthook__(exctype, value, tb)  # 调用默认的异常处理
+
+
+sys.excepthook = exception_hook
+
+
+# Enable DPI Scale
+if cfg.get(cfg.dpiScale) == "Auto":
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+else:
+    os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
+    os.environ["QT_SCALE_FACTOR"] = str(cfg.get(cfg.dpiScale))
+QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+
+app = QApplication(sys.argv)
+app.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings)
+
+# Internationalization (Multi-language)
+locale = cfg.get(cfg.language).value
+translator = FluentTranslator(locale)
+app.installTranslator(translator)
+
+w = MainWindow()
+w.show()
+sys.exit(app.exec_())

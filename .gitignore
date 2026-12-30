@@ -1,0 +1,52 @@
+# Python / Bytecode / Caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / Editor
+.idea/
+.vscode/
+
+# Packaged runtime, executables & bundled binaries
+runtime/
+runtime-gpu/
+runtime-ocr/
+resource/bin/
+*.exe
+*.dat
+*.dll
+*.7z
+*.zip
+
+# Local user data, settings (may contain API keys), caches, logs & models
+AppData/
+/.ocr-model.local
+work-dir/
+# Local subtitle review projects (media transcripts and editor drafts)
+/[0-9]*-review/
+debug.log
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Historical manual backups, staging artifacts & large offline benchmarks
+_backups/
+_staging/
+benchmarks/
+*.bak
+*.orig
+*.tmp
+
+# OS / Temp
+.DS_Store
+Thumbs.db
+desktop.ini
+tmp/
+temp/

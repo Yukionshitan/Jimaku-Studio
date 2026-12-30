@@ -1,0 +1,141 @@
+import logging
+import logging.handlers
+import re
+import threading
+from pathlib import Path
+
+from urllib3.exceptions import InsecureRequestWarning
+
+from app import APP_NAME, LEGACY_APP_NAME
+from ...config import LOG_LEVEL, LOG_PATH
+
+_HANDLER_LOCK = threading.Lock()
+_SHARED_FILE_HANDLERS: dict[str, logging.Handler] = {}
+
+_CREDENTIAL = re.compile(
+    r"""(?ix)
+    (?P<label>
+        \b(?:authorization|proxy-authorization|x-api-key|api[_\ -]?key|access[_-]?token|refresh[_-]?token)
+        ["']? [\t ]* [:=] [\t ]* ["']? (?:(?:Bearer|Basic)[\t ]+)?
+        | [?&](?:key|token)=
+        | \bBearer[\t ]+
+    ) (?:\[REDACTED\]|[^\s"',;&<>}\]]+)
+    | \b(?:sk-[\w-]{8,}|AIza[\w-]{30,})
+    """
+)
+
+
+def redact_log_text(text: str) -> str:
+    """Apply the same masking to formatted exceptions and previously saved log files."""
+    return _CREDENTIAL.sub(lambda m: (m.group("label") or "") + "[REDACTED]", text)
+
+
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler resilient to transient Windows file-sharing locks."""
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            # Another process (e.g., external log viewer or worker) temporarily
+            # holds the log file open on Windows; keep appending rather than
+            # spamming uncaught tracebacks on every subsequent log record.
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+        except OSError:
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
+def _get_shared_file_handler(
+    log_file: str,
+    level: int,
+    formatter: logging.Formatter,
+) -> logging.Handler:
+    resolved = str(Path(log_file).resolve())
+    with _HANDLER_LOCK:
+        handler = _SHARED_FILE_HANDLERS.get(resolved)
+        if handler is None:
+            Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+            handler = _SafeRotatingFileHandler(
+                resolved,
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+            handler.setLevel(level)
+            handler.setFormatter(formatter)
+            _SHARED_FILE_HANDLERS[resolved] = handler
+        elif level < handler.level:
+            handler.setLevel(level)
+        return handler
+
+
+def setup_logger(
+    name: str,
+    level: int = LOG_LEVEL,
+    info_fmt: str = "%(message)s",  # INFO级别使用简化格式
+    default_fmt: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s",  # 其他级别使用详细格式
+    datefmt: str = "%Y-%m-%d %H:%M:%S",
+    log_file: str = str(LOG_PATH / "app.log"),
+    console_output: bool = True,
+) -> logging.Logger:
+    """
+    创建并配置一个日志记录器，INFO级别使用简化格式。
+
+    参数：
+    - name: 日志记录器的名称
+    - level: 日志级别
+    - info_fmt: INFO级别的日志格式字符串
+    - default_fmt: 其他级别的日志格式字符串
+    - datefmt: 时间格式字符串
+    - log_file: 日志文件路径
+    """
+
+    logger = logging.getLogger(APP_NAME if name == LEGACY_APP_NAME else name)
+    logger.setLevel(level)
+
+    if not logger.handlers:
+        # 创建级别特定的格式化器
+        class LevelSpecificFormatter(logging.Formatter):
+            def format(self, record):
+                if record.levelno == logging.INFO:
+                    self._style._fmt = info_fmt
+                else:
+                    self._style._fmt = default_fmt
+                return redact_log_text(super().format(record))
+
+        level_formatter = LevelSpecificFormatter(default_fmt, datefmt=datefmt)
+
+        # 只在console_output为True时添加控制台处理器
+        if console_output:
+            console_handler = logging.StreamHandler()
+            console_handler.setLevel(level)
+            console_handler.setFormatter(level_formatter)
+            logger.addHandler(console_handler)
+
+        # 进程内按文件路径共享单一 RotatingFileHandler，避免 Windows 多句柄轮转死锁 (WinError 32)
+        if log_file:
+            file_handler = _get_shared_file_handler(log_file, level, level_formatter)
+            logger.addHandler(file_handler)
+
+    # 设置特定库的日志级别为ERROR以减少日志噪音
+    error_loggers = [
+        "urllib3",
+        "requests",
+        "openai",
+        "httpx",
+        "httpcore",
+        "ssl",
+        "certifi",
+    ]
+    for lib in error_loggers:
+        logging.getLogger(lib).setLevel(logging.ERROR)
+
+    return logger

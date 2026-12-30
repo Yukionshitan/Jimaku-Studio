@@ -1,0 +1,6 @@
+"""PyStand loads this fixed entry first, including from legacy desktop shortcuts."""
+
+from pathlib import Path
+import runpy
+
+runpy.run_path(str(Path(__file__).resolve().with_name("jimaku-studio.int")), run_name="__main__")

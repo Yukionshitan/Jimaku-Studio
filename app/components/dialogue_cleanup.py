@@ -20,9 +20,12 @@ class DialogueCleanupDialog(MessageBoxBase):
         super().__init__(parent)
         self.widget.setMinimumWidth(min(600, max(360, parent.width() - 48)))
         self.viewLayout.addWidget(SubtitleLabel("清理已交付工程的人声轨", self))
+        moved_count = sum(not item.delivery_present for item in tracks)
+        extra = (f"\n其中 {moved_count} 份的原导出字幕已移走，默认未勾选，请确认后再选。"
+                 if moved_count else "")
         note = BodyLabel(
             f"找到 {found} 份人声轨，可清理 {len(tracks)} 份。其余工程将保留。\n"
-            "只移走所选工程的 dialogue_16k.wav。再次使用分离人声时可能需要重新生成。",
+            f"只移走所选工程的 dialogue_16k.wav。再次使用分离人声时可能需要重新生成。{extra}",
             self,
         )
         note.setWordWrap(True)
@@ -38,13 +41,18 @@ class DialogueCleanupDialog(MessageBoxBase):
             row = QHBoxLayout()
             box = CheckBox(content)
             name = item.state_file.parent.name
-            box.setText(box.fontMetrics().elidedText(name, Qt.ElideMiddle, self.widget.minimumWidth() - 205))
-            box.setToolTip(str(item.track))
-            box.setChecked(True)
+            reserve = 285 if not item.delivery_present else 205
+            box.setText(box.fontMetrics().elidedText(name, Qt.ElideMiddle, max(120, self.widget.minimumWidth() - reserve)))
+            tip = str(item.track)
+            if not item.delivery_present:
+                tip += f"\n已记录成片交付，但原导出字幕已移走：{item.delivery[1]}"
+            box.setToolTip(tip)
+            box.setChecked(item.delivery_present)
             box.toggled.connect(self._refresh)
             self.choices.append((box, item))
             row.addWidget(box, 1)
-            row.addWidget(BodyLabel(_size(item.size), content))
+            size_text = _size(item.size) + ("" if item.delivery_present else " · 字幕已移走")
+            row.addWidget(BodyLabel(size_text, content))
             layout.addLayout(row)
         area.setWidget(content)
         area.enableTransparentBackground()

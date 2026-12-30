@@ -277,3 +277,82 @@ class ProjectToolsTests(IsolatedQtTestCase):
                 settings.cleanupTracksCard.clicked.emit()
             file.assert_called_once_with(str(track))
             file.return_value.moveToTrash.assert_called_once()
+
+    def test_scan_handles_legacy_published_records_and_moved_delivery_opt_in(self):
+        track, output = self._delivered_project()
+        state, path = ProjectTranslationState.load(str(self.source), str(self.media))
+        # Simulate a pre-status legacy published record (output outside work-dir, no "status" key).
+        state.reviewed_subtitle.pop("status", None)
+        state.save(path)
+        tracks, found = scan_delivered_tracks()
+        self.assertEqual((found, len(tracks)), (1, 1))
+        self.assertTrue(tracks[0].delivery_present)
+
+        # A legacy record pointing inside the project work directory is not treated as published.
+        internal = self.source.with_name("example.srt")
+        internal.write_bytes(b"draft")
+        state.record_reviewed_subtitle(self.source, internal, ["s1"])
+        state.reviewed_subtitle.pop("status", None)
+        state.save(path)
+        self.assertEqual(scan_delivered_tracks()[0], [])
+
+        # Restore published record, then move both video and exported SRT away.
+        state.record_reviewed_subtitle(self.source, output, ["s1"])
+        state.save(path)
+        self.media.rename(self.root / "archived.mp4")
+        output.unlink()
+        tracks, found = scan_delivered_tracks()
+        self.assertEqual((found, len(tracks)), (1, 1))
+        self.assertFalse(tracks[0].delivery_present)
+        # Single-media right-click cleanup still requires the delivery on disk.
+        with self.assertRaises(ValueError):
+            delivered_track(str(self.root / "archived.mp4"))
+
+        # Moved-delivery tracks are unchecked by default in the dialog and require explicit opt-in.
+        settings = SettingInterface()
+        self._widgets.append(settings)
+
+        def opt_in(dialog):
+            self.assertEqual(dialog.selected(), [])
+            self.assertFalse(dialog.yesButton.isEnabled())
+            dialog.choices[0][0].click()
+            self.assertEqual([item.track for item in dialog.selected()], [track])
+            return 1
+
+        with patch("app.application.project_tools.QFile") as file:
+            with patch.object(DialogueCleanupDialog, "exec_", opt_in):
+                settings.cleanupTracksCard.clicked.emit()
+            file.assert_called_once_with(str(track))
+            file.return_value.moveToTrash.assert_called_once()
+            # If the exported SRT reappears with unexpected contents, recycle still refuses.
+            output.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                tracks[0].recycle()
+
+    def test_transcription_retry_and_manual_ocr_preserve_series_template(self):
+        home = self.home()
+        creation = home.task_creation_interface
+        page = home.transcription_interface
+        card = page.video_info_card
+        template = {"target_language": self.lang, "glossary": [GlossaryEntry("杜氏", "杜氏").to_dict()]}
+        creation.series_template = template
+        with patch.object(page, "process"):
+            home.switch_to_transcription(str(self.media))
+        self.assertEqual(page.task.series_template, template)
+        card.video_info = type("Info", (), {"file_path": str(self.media)})()
+        with patch("app.view.transcription_interface.TranscriptThread") as worker:
+            card.start_transcription(need_create_task=True)
+            worker.return_value.start.assert_called_once()
+        self.assertEqual(page.task.series_template, template)
+        card.is_processing = False
+        page.is_processing = False
+        with patch("scripts.ocr_app.OcrJob") as ocr_job, patch.object(card, "launch_ocr"):
+            card.start_ocr(manual=True, trial=False)
+            ocr_job.assert_called_once()
+        self.assertEqual(page.task.series_template, template)
+        other = self.root / "other.mp4"
+        other.write_bytes(b"other")
+        card.video_info = type("Info", (), {"file_path": str(other)})()
+        with patch("app.view.transcription_interface.TranscriptThread"):
+            card.start_transcription(need_create_task=True)
+        self.assertIsNone(page.task.series_template)

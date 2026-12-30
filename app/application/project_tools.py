@@ -1,5 +1,6 @@
 """User-initiated actions on a media project and its verified glossary."""
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -30,6 +31,9 @@ def review_sources(media):
                   key=lambda p: p.stat().st_mtime_ns, reverse=True)
 
 
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
 @dataclass(frozen=True)
 class DeliveredTrack:
     media: str | None
@@ -39,6 +43,7 @@ class DeliveredTrack:
     revision: int
     stamp: tuple
     delivery: tuple
+    delivery_present: bool = True
 
     @property
     def size(self):
@@ -51,7 +56,7 @@ class DeliveredTrack:
                 or self.state_file.resolve().parent != self.track.parent.parent):
             raise ValueError("工程或人声轨已移走，请重新检查")
         with project_file_lock(self.state_file), project_file_lock(self.track.with_name("tracks.json")):
-            if _verify_track(self.source, self.media) != self:
+            if _verify_track(self.source, self.media, allow_moved_output=not self.delivery_present) != self:
                 raise ValueError("工程或人声轨已变化，请重新检查")
             if not QFile(str(self.track)).moveToTrash():
                 raise OSError("无法移入回收站，已取消清理")
@@ -65,7 +70,25 @@ def delivered_track(media):
     return _verify_track(raw, str(media))
 
 
-def _verify_track(raw, media=None):
+def _is_published_record(record: dict, project: Path, root: Path) -> bool:
+    status = record.get("status")
+    if status == "published":
+        return True
+    if status is not None:
+        return False
+    # Legacy projects created before status="published"/"draft" existed only
+    # count as published when the recorded output is outside the work directory.
+    output = record.get("output_path")
+    if not isinstance(output, str) or not output:
+        return False
+    try:
+        resolved = Path(output).resolve()
+    except OSError:
+        return False
+    return root not in resolved.parents and project.resolve() not in resolved.parents
+
+
+def _verify_track(raw, media=None, *, allow_moved_output: bool = False):
     project = raw.parent.parent
     root = Path(cfg.work_dir.value).resolve()
     expected = root / project.name / "audio" / "dialogue_16k.wav"
@@ -80,11 +103,25 @@ def _verify_track(raw, media=None):
         raise ValueError("无法核实原始字幕与工程的关联")
     state, path = ProjectTranslationState.load(str(raw), media)
     record = state.reviewed_subtitle
+    output_str = record.get("output_path") if isinstance(record, dict) else None
+    source_sha = record.get("source_sha256") if isinstance(record, dict) else None
+    output_sha = record.get("output_sha256") if isinstance(record, dict) else None
     if (state.recovered_from_backup or not path.is_file() or path.resolve() != project.resolve() / path.name
             or (state.project_id, state.project_label, state.media_fingerprint) != identity
-            or record.get("status") != "published" or not isinstance(record.get("output_path"), str)
-            or Path(record["output_path"]).resolve() in (raw.resolve(), expected)
-            or not state.reviewed_output_for(raw)):
+            or not isinstance(record, dict) or not _is_published_record(record, project, root)
+            or not isinstance(output_str, str) or not output_str
+            or not isinstance(source_sha, str) or not _SHA256_RE.fullmatch(source_sha)
+            or not isinstance(output_sha, str) or not _SHA256_RE.fullmatch(output_sha)
+            or Path(output_str).resolve() in (raw.resolve(), expected)):
+        raise ValueError("未能核实当前字幕已交付，保留人声轨")
+    if hashlib.sha256(raw.read_bytes()).hexdigest() != source_sha:
+        raise ValueError("原始字幕与交付记录不匹配，保留人声轨")
+    output_path = Path(output_str)
+    delivery_present = output_path.is_file()
+    if delivery_present:
+        if hashlib.sha256(output_path.read_bytes()).hexdigest() != output_sha:
+            raise ValueError("未能核实当前字幕已交付，保留人声轨")
+    elif not allow_moved_output or output_path.exists() or output_path.is_symlink():
         raise ValueError("未能核实当前字幕已交付，保留人声轨")
     track = cached_dialogue_track(expected.parent, state.media_fingerprint)
     if track != expected:
@@ -92,7 +129,8 @@ def _verify_track(raw, media=None):
     stat = track.stat()
     return DeliveredTrack(media, raw, path, track, state.state_revision,
                           (stat.st_size, stat.st_mtime_ns, stat.st_ino),
-                          (record["source_sha256"], record["output_path"], record["output_sha256"]))
+                          (source_sha, output_str, output_sha),
+                          delivery_present=delivery_present)
 
 
 def scan_delivered_tracks():
@@ -108,11 +146,11 @@ def scan_delivered_tracks():
             found += 1
             raw = next((project / "subtitle").glob("*.raw.srt"), None)
             if raw:
-                approved.append(_verify_track(raw))
+                approved.append(_verify_track(raw, allow_moved_output=True))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, StateConflictError):
             # One unreadable or incomplete project cannot prevent checking the others.
             continue
-    return sorted(approved, key=lambda item: item.size, reverse=True), found
+    return sorted(approved, key=lambda item: (not item.delivery_present, -item.size)), found
 
 
 def save_series_template(context, language, path):

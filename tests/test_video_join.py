@@ -197,6 +197,50 @@ class JoinTests(unittest.TestCase):
                 join(self.clips, self.output)
         self.assertFalse(self.output.exists())
 
+    def test_transcode_keeps_av_sync_when_audio_exceeds_video(self):
+        longer_audio = self.folder / "audio_longer.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=red:s=320x240:r=25:d=1.0",
+               "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.6",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", longer_audio)
+        part2 = self.folder / "part2_blue.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=480x270:r=25:d=1.0",
+               "-f", "lavfi", "-i", "sine=f=880:r=48000:d=1.0",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", part2)
+        result = join([probe_clip(longer_audio), probe_clip(part2)], self.output, True)
+        self.assertGreater(frame(result, 1.4)[0], 200)
+        self.assertLess(frame(result, 1.4)[2], 30)
+        early_audio = ffmpeg("-ss", "1.4", "-i", result, "-t", "0.1", "-ac", "1", "-ar", "8000", "-f", "u8", "-")
+        self.assertLessEqual(max(abs(b - 128) for b in early_audio), 2)
+        self.assertGreater(frame(result, 1.8)[2], 200)
+        late_audio = ffmpeg("-ss", "1.8", "-i", result, "-t", "0.1", "-ac", "1", "-ar", "8000", "-f", "u8", "-")
+        self.assertGreater(max(abs(b - 128) for b in late_audio), 5)
+
+    def test_he_aac_priming_and_warning_mentioning_error_in_filename_are_tolerated(self):
+        lines = [
+            "[mov @ 0] [warning] Opening '[error] part1.mp4'",
+            "[aost#0:1/copy @ 0] [warning] Non-monotonic DTS; previous: 48000, current: 45952",
+        ]
+        with patch.object(video_join, "start_process") as spawn:
+            spawn.return_value.stdout.__iter__.return_value = iter(lines)
+            spawn.return_value.wait.return_value = 0
+            spawn.return_value.poll.return_value = 0
+            video_join._render(["-c", "copy"], self.output, self.clips, "ok", lambda *_: None, transcode=False)
+        with patch.object(video_join, "start_process") as spawn:
+            spawn.return_value.stdout.__iter__.return_value = iter(["[mp4 @ 0] [error] mux failed"])
+            spawn.return_value.poll.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "mux failed"):
+                video_join._render(["-c", "copy"], self.output, self.clips, "ok", lambda *_: None, transcode=False)
+
+    def test_probe_skips_attached_pic_before_main_video_for_fps(self):
+        cover = self.folder / "cover.png"
+        ffmpeg("-f", "lavfi", "-i", "color=c=yellow:s=64x64:d=1", "-frames:v", "1", cover)
+        with_cover = self.folder / "cover_first.mp4"
+        ffmpeg("-i", cover, "-i", self.red, "-map", "0:v", "-map", "1:v", "-map", "1:a",
+               "-c:v:0", "png", "-disposition:v:0", "attached_pic", "-c:v:1", "copy", "-c:a", "copy", with_cover)
+        clip = probe_clip(with_cover)
+        self.assertAlmostEqual(clip.fps, 25.0, delta=0.01)
+        self.assertEqual((clip.width, clip.height), (320, 240))
+
 
 @unittest.skipUnless(FFMPEG.is_file(), "requires bundled FFmpeg")
 class JoinPageTests(IsolatedQtTestCase):
@@ -211,6 +255,25 @@ class JoinPageTests(IsolatedQtTestCase):
         self.page.resize(650, 610)
         self.page.show()
         self.app.processEvents()
+
+    def test_short_page_keeps_errors_progress_and_result_visible_without_scrolling(self):
+        page = self.page
+        page.resize(651, 401)
+        page.add_files(self.paths)
+        wait_for(page.start_button.isEnabled)
+        output = page.output.text()
+        page.output.setText("invalid")
+        page.start_button.click()
+        self.app.processEvents()
+        self.assertFalse(page.task_error.message.visibleRegion().isEmpty())
+        page.output.setText(output)
+        page.start_button.click()
+        wait_for(lambda: not page.is_processing)
+        self.app.processEvents()
+        self.assertTrue(page.result_path, page.task_error._error)
+        for control in (page.start_button, page.task_progress.percent_label,
+                        page.open_button, page.transcribe_button):
+            self.assertTrue(control.visibleRegion().contains(control.rect()), control.objectName())
 
     def test_drop_sort_reorder_join_and_load_result(self):
         page = self.page

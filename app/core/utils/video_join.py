@@ -88,7 +88,11 @@ def probe_clip(path: Path) -> Clip:
     angle = round(float(rotation[1])) % 360 if rotation else 0
     if angle in (90, 270):
         width, height = height, width
-    rate = re.search(r"Video: .*?, ([\d.]+) (?:fps|tbr)\b", info)
+    video_line = next(
+        (line for line in info.splitlines() if "Video:" in line and "(attached pic)" not in line),
+        "",
+    )
+    rate = re.search(r"Video: .*?, ([\d.]+) (?:fps|tbr)\b", video_line or info)
     fps = float(rate[1]) if rate else 0
     # The concat demuxer matches streams by position, before output mapping.
     layout = tuple(re.findall(r"^\s*Stream #0:\d+[^:]*: (\w+):", info, re.M))
@@ -161,8 +165,10 @@ def _transcode_args(clips: Sequence[Clip], folder: Path, gpu: bool) -> tuple[lis
             f"[{i}:V:0]{rotate}scale=w='if(gt(dar,{width}/{height}),{width},max(2,trunc({height}*dar/2)*2))':"
             f"h='if(gt(dar,{width}/{height}),max(2,trunc({width}/dar/2)*2),{height})',"
             f"setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,"
-            # Give fps a lookahead frame at EOF without extending the segment.
-            f"tpad=stop_mode=clone:stop=1,fps={fps}:start_time=0,trim=duration={part.duration:.6f}[v{i}]"
+            # Pad the last frame up to the container span so audio-longer clips
+            # stay in A/V sync across cuts; trim caps the exact segment length.
+            f"tpad=stop_mode=clone:stop_duration={part.duration:.6f},fps={fps}:start_time=0,"
+            f"trim=duration={part.duration:.6f}[v{i}]"
         )
         pads.append(f"[v{i}]")
         if with_audio:
@@ -183,14 +189,30 @@ def _transcode_args(clips: Sequence[Clip], folder: Path, gpu: bool) -> tuple[lis
     return args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18"], "CPU"
 
 
+_ERROR_LINE = re.compile(r"^(?:\[[^\]]+\]\s+)?\[(?:error|fatal)\]")
+
+
+def _audio_timebase(clip: Clip, stream_index: int, sample_rate: int, suffix: str) -> int:
+    if suffix == ".mkv":
+        return 1000
+    prefix = f"#tb {stream_index}: "
+    for header in clip.signature[1]:
+        if header.startswith(prefix):
+            num, sep, den = header[len(prefix):].strip().partition("/")
+            if sep and num == "1" and den.isdigit():
+                return max(sample_rate, int(den))
+    return sample_rate
+
+
 def _render(args: list[str], staged: Path, clips: Sequence[Clip], status: str, progress: Progress,
             *, transcode: bool):
-    # AAC priming can overlap the preceding packet at a cut. Let the muxer
-    # correct at most one packet per cut/track, never a video timestamp jump.
+    # AAC priming (including 2048-sample HE-AAC) can overlap the preceding
+    # packet at a cut. Allow at most one ~50 ms packet per cut/track, never a
+    # video timestamp jump or large reset.
     duration = sum(c.duration for c in clips)
     tracks = zip(clips[0].audio, clips[0].sample_rates)
     priming = {
-        str(i): (1000 if staged.suffix == ".mkv" else rate) // 40
+        str(i): _audio_timebase(clips[0], i, rate, staged.suffix) // 20
         for i, (codec, rate) in enumerate(tracks, 1) if codec == "aac" and not transcode
     }
     corrections = Counter()
@@ -203,7 +225,7 @@ def _render(args: list[str], staged: Path, clips: Sequence[Clip], status: str, p
     try:
         for line in process.stdout:
             check_cancelled()
-            if "[error]" in line or "[fatal]" in line:
+            if _ERROR_LINE.match(line):
                 raise RuntimeError(f"FFmpeg 拼接失败\n{line.strip()}")
             if "Non-monotonic DTS" in line:
                 jump = re.search(r"aost#0:(\d+)/copy .*previous: (-?\d+), current: (-?\d+)", line)

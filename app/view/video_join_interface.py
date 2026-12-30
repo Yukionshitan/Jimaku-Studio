@@ -145,7 +145,18 @@ class VideoJoinInterface(QWidget):
 
     def _setup_ui(self):
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(*PAGE_MARGINS)
+        outer.setSpacing(PAGE_SPACING)
+        header = PageHeader("视频拼接", "将多段视频按顺序合并为一个文件，无需字幕", self)
+        self.add_button = PushButton("添加视频", self, icon=FIF.ADD)
+        self.start_button = PrimaryPushButton("开始拼接", self, icon=FIF.PLAY)
+        self.cancel_button = PushButton("取消拼接", self, icon=FIF.CLOSE)
+        self.cancel_button.hide()
+        for button in (self.add_button, self.start_button, self.cancel_button):
+            header.actions.addWidget(button)
+        outer.addWidget(header)
+
+        # Keep cancel, progress and the result reachable even when the clip list overflows.
         scroll = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -154,18 +165,10 @@ class VideoJoinInterface(QWidget):
         scroll.setWidget(content)
         scroll.viewport().setAutoFillBackground(False)
         content.setAutoFillBackground(False)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(*PAGE_MARGINS)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(PAGE_SPACING)
-        header = PageHeader("视频拼接", "将多段视频按顺序合并为一个文件，无需字幕", self)
-        self.add_button = PushButton("添加视频", self, icon=FIF.ADD)
-        self.start_button = PrimaryPushButton("开始拼接", self, icon=FIF.PLAY)
-        self.cancel_button = PushButton("取消拼接", self, icon=FIF.CLOSE)
-        self.cancel_button.hide()
-        for button in (self.add_button, self.start_button, self.cancel_button):
-            header.actions.addWidget(button)
-        layout.addWidget(header)
 
         self.list_card = CardWidget(self)
         column = QVBoxLayout(self.list_card)
@@ -214,8 +217,8 @@ class VideoJoinInterface(QWidget):
         layout.addWidget(self.output_card)
         self.task_error = TaskErrorBar(self)
         self.task_progress = TaskProgressWidget(self)
-        layout.addWidget(self.task_error)
-        layout.addWidget(self.task_progress)
+        outer.addWidget(self.task_error)
+        outer.addWidget(self.task_progress)
         self.result_bar = QWidget(self)
         result = QHBoxLayout(self.result_bar)
         result.setContentsMargins(0, 0, 0, 0)
@@ -224,7 +227,7 @@ class VideoJoinInterface(QWidget):
         self.transcribe_button = PrimaryPushButton("转到语音转录", self, icon=FIF.MICROPHONE)
         result.addWidget(self.open_button)
         result.addWidget(self.transcribe_button)
-        layout.addWidget(self.result_bar)
+        outer.addWidget(self.result_bar)
         self.result_bar.hide()
         self.task_progress.hide()
         for widget in (self.add_button, self.start_button, self.cancel_button, self.sort_button,

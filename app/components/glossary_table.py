@@ -220,7 +220,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
         else owner.tr("取消勾选可暂时停用该术语而不删除")
     )
     cb.stateChanged.connect(
-        lambda state: invoke_rule(owner._glossary_entries, entry, owner._set_glossary_enabled, state == Qt.Checked)
+        lambda state: invoke_rule(owner._glossary_entries, entry, owner.rules.set_glossary_enabled, state == Qt.Checked)
     )
     cb_lay = QHBoxLayout(cb_wrap)
     cb_lay.setContentsMargins(6, 0, 0, 0)
@@ -239,7 +239,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
         else owner.tr("普通文本：按字面精准匹配")
     )
     mode_combo.currentTextChanged.connect(
-        lambda txt: invoke_rule(owner._glossary_entries, entry, owner._set_glossary_match_mode, txt)
+        lambda txt: invoke_rule(owner._glossary_entries, entry, owner.rules.set_glossary_match_mode, txt)
     )
     table.setCellWidget(visual_row, 4, mode_combo)
 
@@ -284,10 +284,10 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
     table.setCellWidget(visual_row, 5, badge)
 
     # Col 6: Hit / Compliance clickable widget
-    stat = owner._stats_by_index.get(real_idx)
+    stat = owner.stats.by_index.get(real_idx)
     hit_cnt = stat.hit_count if stat else 0
     miss_cnt = stat.unfollowed_count if stat else 0
-    translated_hits = owner._glossary_translated_hits.get(real_idx, 0)
+    translated_hits = owner.stats.translated_hits.get(real_idx, 0)
     stat_wrap = QWidget()
     stat_lay = QHBoxLayout(stat_wrap)
     stat_lay.setContentsMargins(4, 2, 4, 2)
@@ -335,7 +335,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
             f"QPushButton:hover {{ background: {rgba_css(DesignTokens.surface_hover())}; }}"
         )
         hit_btn.setToolTip(owner.tr(f"原文共命中 {hit_cnt} 行，点击可依次跳转到命中行查看"))
-        hit_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._jump_next_hit))
+        hit_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.jump_next_hit))
         stat_lay.addWidget(hit_btn)
 
         caption = f"/ {miss_cnt} ↗" if owner._compact else owner.tr(f"未遵守 {miss_cnt} ↗")
@@ -352,7 +352,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
             if status == "user_verified"
             else owner.tr("有译文未使用该自动建议词（自动添加仅作软参考，点「确认」后启用严格告警；点击可跳转查看）")
         )
-        jump_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._jump_next_unfollowed))
+        jump_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.jump_next_unfollowed))
         stat_lay.addWidget(jump_btn)
     elif translated_hits == 0:
         pending_text = f"{hit_cnt} 待译" if owner._compact else owner.tr(f"命中 {hit_cnt} · 待译")
@@ -366,7 +366,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
         pending_btn.setToolTip(
             owner.tr(f"原文命中 {hit_cnt} 行，尚未翻译；点击可跳转查看原文，翻译后将自动检查遵守情况")
         )
-        pending_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._jump_next_hit))
+        pending_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.jump_next_hit))
         stat_lay.addWidget(pending_btn)
     else:
         ok_text = f"{hit_cnt} ✓" if owner._compact else owner.tr(f"命中 {hit_cnt} · 已遵守")
@@ -380,7 +380,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
         ok_btn.setToolTip(
             owner.tr(f"原文命中 {hit_cnt} 行（已译 {translated_hits} 行全部遵守指定译文）；点击可跳转查看")
         )
-        ok_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._jump_next_hit))
+        ok_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.jump_next_hit))
         stat_lay.addWidget(ok_btn)
     table.setCellWidget(visual_row, 6, stat_wrap)
 
@@ -388,7 +388,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
     if owner._compact:
         more = TransparentToolButton(FIF.MORE)
         more.setToolTip(owner.tr("术语操作（确认 / 转禁翻 / 删除）"))
-        more.clicked.connect(lambda _, btn=more: invoke_rule(owner._glossary_entries, entry, owner._term_actions, btn))
+        more.clicked.connect(lambda _, btn=more: invoke_rule(owner._glossary_entries, entry, owner.rules.term_actions, btn))
         table.setCellWidget(visual_row, 7, more)
         return
     act_wrap = QWidget()
@@ -404,19 +404,19 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
             f"QPushButton:hover {{ background: {rgba_css(ok_pal['bg_hover'])}; }}"
         )
         confirm_btn.setToolTip(owner.tr("升级为「人工确认」术语（启用译后严格遵守告警）"))
-        confirm_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._confirm_glossary_entry))
+        confirm_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.confirm_glossary_entry))
         act_lay.addWidget(confirm_btn)
     elif status == "rejected":
         restore_btn = TransparentPushButton(owner.tr("恢复"), act_wrap)
         restore_btn.setFixedHeight(24)
         restore_btn.setToolTip(owner.tr("恢复为已启用的「人工确认」术语"))
-        restore_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._confirm_glossary_entry))
+        restore_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.confirm_glossary_entry))
         act_lay.addWidget(restore_btn)
     if status != "rejected":
         move_btn = TransparentPushButton(owner.tr("转禁翻"), act_wrap)
         move_btn.setFixedHeight(24)
         move_btn.setToolTip(owner.tr("移入禁翻表（原文原样保留不翻译，且不再自动加入术语表）"))
-        move_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._move_glossary_to_dnt))
+        move_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.move_glossary_to_dnt))
         act_lay.addWidget(move_btn)
     del_btn = TransparentPushButton(owner.tr("彻底删除") if status == "rejected" else owner.tr("删除"), act_wrap)
     del_btn.setFixedHeight(24)
@@ -425,7 +425,7 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
         if status == "rejected"
         else owner.tr("移入「已忽略」列表（停用并阻止自动提取再次加回）")
     )
-    del_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner._delete_glossary_entry))
+    del_btn.clicked.connect(lambda _=False: invoke_rule(owner._glossary_entries, entry, owner.rules.delete_glossary_entry))
     act_lay.addWidget(del_btn)
     table.setCellWidget(visual_row, 7, act_wrap)
 
@@ -441,7 +441,7 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
     cb = CheckBox(cb_wrap)
     cb.setChecked(bool(entry.enabled))
     cb.setToolTip(owner.tr("取消勾选可暂时停用该禁翻规则"))
-    cb.stateChanged.connect(lambda state: invoke_rule(owner._dnt_entries, entry, owner._set_dnt_enabled, state == Qt.Checked))
+    cb.stateChanged.connect(lambda state: invoke_rule(owner._dnt_entries, entry, owner.rules.set_dnt_enabled, state == Qt.Checked))
     cb_lay = QHBoxLayout(cb_wrap)
     cb_lay.setContentsMargins(6, 0, 0, 0)
     cb_lay.setAlignment(Qt.AlignCenter)
@@ -453,7 +453,7 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
     mode_combo.addItems(["普通" if owner._compact else "普通文本", "正则"])
     mode_combo.setCurrentIndex(int(entry.normalized_match_mode() == "regex"))
     mode_combo.setFixedHeight(26)
-    mode_combo.currentTextChanged.connect(lambda txt: invoke_rule(owner._dnt_entries, entry, owner._set_dnt_mode, txt))
+    mode_combo.currentTextChanged.connect(lambda txt: invoke_rule(owner._dnt_entries, entry, owner.rules.set_dnt_mode, txt))
     table.setCellWidget(visual_row, 3, mode_combo)
 
     # Col 4: Case Sensitive
@@ -462,7 +462,7 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
     cs_cb.setFixedWidth(22)
     cs_cb.setChecked(bool(entry.case_sensitive))
     cs_cb.setToolTip(owner.tr("勾选后严格区分英文大小写"))
-    cs_cb.stateChanged.connect(lambda state: invoke_rule(owner._dnt_entries, entry, owner._set_dnt_case, state == Qt.Checked))
+    cs_cb.stateChanged.connect(lambda state: invoke_rule(owner._dnt_entries, entry, owner.rules.set_dnt_case, state == Qt.Checked))
     cs_lay = QHBoxLayout(cs_wrap)
     cs_lay.setContentsMargins(0, 0, 0, 0)
     cs_lay.setAlignment(Qt.AlignCenter)
@@ -470,7 +470,7 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
     table.setCellWidget(visual_row, 4, cs_wrap)
 
     # Col 5: Subtitle Hit Count
-    hit_rows = owner._dnt_hit_rows.get(idx, ())
+    hit_rows = owner.stats.dnt_hits.get(idx, ())
     hit_wrap = QWidget()
     hit_lay = QHBoxLayout(hit_wrap)
     hit_lay.setContentsMargins(4, 2, 4, 2)
@@ -510,7 +510,7 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
             if is_broad_regex
             else owner.tr(f"当前字幕中有 {hit_cnt} 行会触发此禁翻保护（点击可依次跳转到对应字幕行）")
         )
-        hit_btn.clicked.connect(lambda _=False: invoke_rule(owner._dnt_entries, entry, owner._jump_next_dnt_hit))
+        hit_btn.clicked.connect(lambda _=False: invoke_rule(owner._dnt_entries, entry, owner.rules.jump_next_dnt_hit))
         hit_lay.addWidget(hit_btn)
     table.setCellWidget(visual_row, 5, hit_wrap)
 
@@ -518,5 +518,5 @@ def render_dnt_controls(owner, visual_row, entry, idx, *, total_ws, dnt_on):
     del_btn = TransparentPushButton(owner.tr("删除"))
     del_btn.setFixedHeight(24)
     del_btn.setToolTip(owner.tr("移除这条禁翻规则"))
-    del_btn.clicked.connect(lambda _=False: invoke_rule(owner._dnt_entries, entry, owner._delete_dnt_entry))
+    del_btn.clicked.connect(lambda _=False: invoke_rule(owner._dnt_entries, entry, owner.rules.delete_dnt_entry))
     table.setCellWidget(visual_row, 6, del_btn)

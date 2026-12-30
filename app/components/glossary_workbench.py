@@ -9,11 +9,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from app.components.glossary_actions import GlossaryRuleActionsMixin
+from app.components.glossary_actions import GlossaryRuleController
 from app.components.glossary_dialogs import (
     _match_mode_from_label,
     ExtractionPromptDialog,
-    BatchPasteRulesDialog,
     GlossaryHelpDialog,
     CompiledPromptPreviewDialog,
     QuickAddTermDialog,
@@ -21,11 +20,11 @@ from app.components.glossary_dialogs import (
     ProjectImportPickerDialog,
     AffectedRowsRetranslateDialog,
 )
-from app.components.glossary_stats_preview import GlossaryStatsPreviewMixin
+from app.components.glossary_stats_preview import GlossaryStatsPreview
 from app.components.glossary_table import (
     RuleTable, dnt_items, glossary_items, invoke_rule, render_dnt_controls, render_glossary_controls, rule_index,
 )
-from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QStandardItem
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -90,7 +89,6 @@ from app.core.subtitle_processor.auto_glossary import (
 )
 from app.core.subtitle_processor.term_rules import (
     AffectedRowImpact,
-    GlossaryTermStats,
     compile_rule_pattern,
     compute_glossary_stats,
     find_affected_rows_for_glossary_changes,
@@ -134,7 +132,7 @@ class _ScopeCombo(ComboBox):
         QPushButton.setText(self, self.fontMetrics().elidedText(label, Qt.ElideMiddle, max(0, self.width() - 44)))
 
 
-class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleActionsMixin):
+class GlossaryWorkbenchWidget(QWidget):
     """Full-featured Glossary, Do-Not-Translate, Hit Stats, and Background/Style editor widget."""
 
     context_saved = pyqtSignal(object)          # ProjectTranslationContext
@@ -164,36 +162,75 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._using_global_scope: bool = False
         self._global_selected = False
         self._extract_origin = None
-        self._stats_pending = False
         self._reload_pending = False
         self._discard_on_switch = False
         self._compact = True
         self._current_language: str = "简体中文"
         self._glossary_filter: str = "all"
-        self._status_action_kind: str = ""
         self._glossary_entries: List[GlossaryEntry] = []
         self._dnt_entries: List[DoNotTranslateEntry] = []
-        self._stats_by_index: Dict[int, GlossaryTermStats] = {}
-        self._glossary_translated_hits: Dict[int, int] = {}
-        self._dnt_hit_rows: Dict[int, Tuple[int, ...]] = {}
-        self._jump_cursor_by_term: Dict[int, int] = {}
-        self._jump_hit_cursor_by_term: Dict[int, int] = {}
-        self._jump_cursor_by_dnt: Dict[int, int] = {}
-        self._invalid_glossary_rows: Dict[int, str] = {}
-        self._invalid_dnt_rows: Dict[int, str] = {}
         self._extract_thread: Optional[AutoGlossaryExtractThread] = None
         self._loading_ui = False
         self._emitting_self_update = False
 
-        self._stats_timer = QTimer(self)
-        self._stats_timer.setSingleShot(True)
-        self._stats_timer.setInterval(220)
-        self._stats_timer.timeout.connect(self.refresh_stats_only)
+        self.stats = GlossaryStatsPreview(self)
+        self.rules = GlossaryRuleController(self, self.stats)
+        self.stats.tables_ready.connect(self.rules.render_glossary_table)
+        self.stats.tables_ready.connect(self.rules.render_dnt_table)
 
         self._init_ui()
         self._bind_workspace()
         _connect_theme_listener(self, self._on_theme_changed)
         self.reload_context()
+
+    @property
+    def notifications(self):
+        return InfoBar
+
+    @property
+    def _stats_by_index(self):
+        return self.stats.by_index
+
+    @property
+    def _dnt_hit_rows(self):
+        return self.stats.dnt_hits
+
+    @property
+    def _status_action_kind(self):
+        return self.stats.status_action
+
+    def _move_glossary_to_dnt(self, idx: int):
+        return self.rules.move_glossary_to_dnt(idx)
+
+    def _add_empty_glossary_row(self):
+        return self.rules.add_empty_glossary_row()
+
+    def _jump_next_unfollowed(self, real_idx: int):
+        return self.rules.jump_next_unfollowed(real_idx)
+
+    def _jump_next_hit(self, real_idx: int):
+        return self.rules.jump_next_hit(real_idx)
+
+    def _jump_next_dnt_hit(self, dnt_idx: int):
+        return self.rules.jump_next_dnt_hit(dnt_idx)
+
+    def _render_dnt_table(self):
+        return self.rules.render_dnt_table()
+
+    def _set_dnt_case(self, idx: int, case_sensitive: bool):
+        return self.rules.set_dnt_case(idx, case_sensitive)
+
+    def refresh_stats_only(self):
+        return self.stats.refresh_stats_only()
+
+    def _on_status_action_clicked(self):
+        return self.stats.on_status_action_clicked()
+
+    def _fill_glossary_test_sample(self):
+        return self.stats.fill_glossary_test_sample()
+
+    def _fill_dnt_preview_sample(self):
+        return self.stats.fill_dnt_preview_sample()
 
     # ------------------------------------------------------------------ UI Setup
 
@@ -261,7 +298,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.scope_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_action_btn = TransparentPushButton("", self.scope_card)
         self.status_action_btn.setFixedHeight(24)
-        self.status_action_btn.clicked.connect(self._on_status_action_clicked)
+        self.status_action_btn.clicked.connect(self.stats.on_status_action_clicked)
         self.status_action_btn.hide()
         status_row.addWidget(self.scope_status_badge)
         status_row.addWidget(self.scope_status_label, 1)
@@ -328,12 +365,12 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.summary_caption.setStyleSheet(f"color: {muted};")
         self.glossary_validation_label.setStyleSheet(f"color: {danger}; font-weight: 600;")
         self.dnt_validation_label.setStyleSheet(f"color: {danger}; font-weight: 600;")
-        self._update_extract_prompt_indicator()
+        self.stats.update_extract_prompt_indicator()
 
     def _on_theme_changed(self, *_):
         self._apply_theme_styles()
-        self._update_glossary_test_preview()
-        self._update_dnt_preview()
+        self.stats.update_glossary_test_preview()
+        self.stats.update_dnt_preview()
         self._schedule_workspace_stats()
 
     def resizeEvent(self, event):
@@ -342,14 +379,14 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.lang_label.setVisible(self.width() >= 680)
         if compact != self._compact:
             self._compact = compact
-            self._update_summary_caption()
-            self._update_extract_prompt_indicator()
+            self.stats.update_summary_caption()
+            self.stats.update_extract_prompt_indicator()
             # Keep active delegate editors alive until commit.
             if self._editing_rule():
-                self._stats_timer.start()
+                self.stats.timer.start()
             else:
-                self._render_glossary_table()
-                self._render_dnt_table()
+                self.rules.render_glossary_table()
+                self.rules.render_dnt_table()
 
     def _populate_language_combo(self, extra_languages: Sequence[str] = ()):
         blocker = QSignalBlocker(self.lang_combo)
@@ -407,13 +444,13 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.paste_glossary_btn = TransparentPushButton(FIF.PASTE, self.tr("批量粘贴"), page)
         self.paste_glossary_btn.setToolTip(self.tr("支持每行「原文 -> 译文」或 Tab 分隔批量导入"))
         self.paste_glossary_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.paste_glossary_btn.clicked.connect(self._batch_paste_glossary)
+        self.paste_glossary_btn.clicked.connect(self.rules.batch_paste_glossary)
 
         add_btn_cls = PushButton if self._show_save_button else PrimaryPushButton
         self.add_glossary_btn = add_btn_cls(FIF.ADD, self.tr("添加术语"), page)
         self.add_glossary_btn.setToolTip(self.tr("新增一条人工确认术语（自动进入编辑状态）"))
         self.add_glossary_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.add_glossary_btn.clicked.connect(self._add_empty_glossary_row)
+        self.add_glossary_btn.clicked.connect(self.rules.add_empty_glossary_row)
 
         ctrl.addWidget(self.glossary_enable_check)
         ctrl.addWidget(self.auto_glossary_check)
@@ -461,7 +498,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.clear_rejected_btn = TransparentToolButton(FIF.DELETE, page)
         self.clear_rejected_btn.setToolTip(self.tr("清空已忽略记录，允许下次提取时重新发现这些术语"))
         self.clear_rejected_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.clear_rejected_btn.clicked.connect(self._clear_rejected_entries)
+        self.clear_rejected_btn.clicked.connect(self.rules.clear_rejected_entries)
 
         filter_row.addWidget(self.glossary_search, 1)
         filter_row.addWidget(self.show_rejected_check)
@@ -520,7 +557,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         # Glossary Table
         self.glossary_table = RuleTable(page, 9, (1, 2, 3, 8))
         self.glossary_search.textChanged.connect(self.glossary_table.queue_search)
-        self.glossary_table.searchApplied.connect(self._update_glossary_empty)
+        self.glossary_table.searchApplied.connect(self.rules.update_glossary_empty)
         apply_table_polish(self.glossary_table, radius=RADIUS_MD)
         self.glossary_table.setMinimumHeight(124)
         headers = [
@@ -551,7 +588,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.glossary_table.verticalHeader().setVisible(False)
         self.glossary_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.glossary_table.setAlternatingRowColors(True)
-        self.glossary_table.source.itemChanged.connect(self._on_glossary_item_edited)
+        self.glossary_table.source.itemChanged.connect(self.rules.on_glossary_item_edited)
         gh = self.glossary_table.horizontalHeader()
         gh.setMinimumSectionSize(42)
         gh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -583,11 +620,11 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.glossary_test_input = LineEdit(test_card)
         self.glossary_test_input.setPlaceholderText(self.tr("输入一句字幕，实时验证哪些术语会命中"))
         self.glossary_test_input.setFixedHeight(28)
-        self.glossary_test_input.textChanged.connect(self._update_glossary_test_preview)
+        self.glossary_test_input.textChanged.connect(self.stats.update_glossary_test_preview)
         self.glossary_fill_sample_btn = TransparentPushButton(self.tr("填入字幕示例"), test_card)
         self.glossary_fill_sample_btn.setFixedHeight(26)
         self.glossary_fill_sample_btn.setToolTip(self.tr("从当前项目自动选取一句字幕填入测试框"))
-        self.glossary_fill_sample_btn.clicked.connect(self._fill_glossary_test_sample)
+        self.glossary_fill_sample_btn.clicked.connect(self.stats.fill_glossary_test_sample)
         self.glossary_fill_sample_btn.hide()
         test_row.addWidget(self.glossary_test_input, 1)
         test_row.addWidget(self.glossary_fill_sample_btn)
@@ -625,13 +662,13 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.paste_dnt_btn = TransparentPushButton(FIF.PASTE, self.tr("批量粘贴"), page)
         self.paste_dnt_btn.setToolTip(self.tr("每行一条文本，批量添加到禁翻表"))
         self.paste_dnt_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.paste_dnt_btn.clicked.connect(self._batch_paste_dnt)
+        self.paste_dnt_btn.clicked.connect(self.rules.batch_paste_dnt)
 
         add_btn_cls = PushButton if self._show_save_button else PrimaryPushButton
         self.add_dnt_btn = add_btn_cls(FIF.ADD, self.tr("添加禁翻项"), page)
         self.add_dnt_btn.setToolTip(self.tr("新增一条原样保留规则（自动进入编辑状态）"))
         self.add_dnt_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.add_dnt_btn.clicked.connect(self._add_empty_dnt_row)
+        self.add_dnt_btn.clicked.connect(self.rules.add_empty_dnt_row)
 
         ctrl.addWidget(self.dnt_enable_check)
         ctrl.addStretch(1)
@@ -659,7 +696,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.dnt_table.verticalHeader().setVisible(False)
         self.dnt_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.dnt_table.setAlternatingRowColors(True)
-        self.dnt_table.source.itemChanged.connect(self._on_dnt_item_edited)
+        self.dnt_table.source.itemChanged.connect(self.rules.on_dnt_item_edited)
         dh = self.dnt_table.horizontalHeader()
         dh.setMinimumSectionSize(42)
         dh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -691,11 +728,11 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self.tr("示例：こちらはProject SEKAIです。来自U.S.A.")
         )
         self.dnt_preview_input.setFixedHeight(28)
-        self.dnt_preview_input.textChanged.connect(self._update_dnt_preview)
+        self.dnt_preview_input.textChanged.connect(self.stats.update_dnt_preview)
         self.dnt_fill_sample_btn = TransparentPushButton(self.tr("填入字幕示例"), preview_card)
         self.dnt_fill_sample_btn.setFixedHeight(26)
         self.dnt_fill_sample_btn.setToolTip(self.tr("从当前项目自动选取一句字幕填入预览框"))
-        self.dnt_fill_sample_btn.clicked.connect(self._fill_dnt_preview_sample)
+        self.dnt_fill_sample_btn.clicked.connect(self.stats.fill_dnt_preview_sample)
         self.dnt_fill_sample_btn.hide()
         in_row.addWidget(self.dnt_preview_input, 1)
         in_row.addWidget(self.dnt_fill_sample_btn)
@@ -872,14 +909,14 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         else:
             ctx.cast_pairs[row] = pair
         self._render_cast_table(row)
-        self._update_summary_caption()
+        self.stats.update_summary_caption()
 
     def _delete_cast_pair(self):
         row = self.cast_table.currentRow()
         if self._ctx and 0 <= row < len(self._ctx.cast_pairs):
             self._ctx.cast_pairs.pop(row)
             self._render_cast_table(row)
-            self._update_summary_caption()
+            self.stats.update_summary_caption()
 
     # ------------------------------------------------------------------ Workspace Binding & Reload
 
@@ -929,7 +966,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         if (self._discard_on_switch and self.workspace.project_generation == self._discard_generation
                 and self._active_paths() == self._loaded_paths):
             self._discard_on_switch = False
-        self._stats_timer.stop()
+        self.stats.timer.stop()
         self._reload_pending = True
         if self.isVisible():
             self._maybe_reload_for_project_switch()
@@ -943,15 +980,15 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
 
     def _schedule_workspace_stats(self, *_):
         if self.isVisible():
-            self._stats_timer.start()
+            self.stats.timer.start()
         else:
-            self._stats_pending = True
+            self.stats.pending = True
 
     def showEvent(self, event):
         super().showEvent(event)
         if self._reload_pending:
             self._maybe_reload_for_project_switch()
-        elif self._stats_pending:
+        elif self.stats.pending:
             self.refresh_stats_only()
 
     def _on_external_context_updated(self, _ctx=None):
@@ -1032,7 +1069,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         """Reload current project (or global default) context and refresh all UI tables & stats."""
         self._reload_pending = False
         self._discard_on_switch = False
-        self._stats_timer.stop()
+        self.stats.timer.stop()
         self._loading_ui = True
         try:
             sub_path, vid_path = self._active_paths()
@@ -1118,14 +1155,14 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self._glossary_filter = "all"
             for key, btn in self._filter_buttons.items():
                 btn.setChecked(key == "all")
-            self._jump_cursor_by_term.clear()
-            self._jump_hit_cursor_by_term.clear()
-            self._jump_cursor_by_dnt.clear()
+            self.rules.unfollowed_cursors.clear()
+            self.rules.hit_cursors.clear()
+            self.rules.dnt_cursors.clear()
         finally:
             self._loading_ui = False
 
-        self._update_context_counts()
-        self._update_extract_prompt_indicator()
+        self.stats.update_context_counts()
+        self.stats.update_extract_prompt_indicator()
         self.refresh_stats_only()
 
     def _matches_workspace_language(self):
@@ -1288,8 +1325,8 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self._glossary_filter = "all"
         for key, btn in self._filter_buttons.items():
             btn.setChecked(key == "all")
-        self._jump_cursor_by_term.clear()
-        self._jump_hit_cursor_by_term.clear()
+        self.rules.unfollowed_cursors.clear()
+        self.rules.hit_cursors.clear()
         self.glossary_search.clear()
         self.refresh_stats_only()
 
@@ -1297,38 +1334,38 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.commit_rule_editor()
         mapping = {"glossary": 0, "dnt": 1, "context": 2}
         self.stack.setCurrentIndex(mapping.get(route_key, 0))
-        self._update_summary_caption()
+        self.stats.update_summary_caption()
 
     def _on_glossary_toggle_changed(self):
         enabled = self.glossary_enable_check.isChecked()
         self.auto_glossary_check.setEnabled(enabled)
-        self._update_glossary_test_preview()
-        self._update_summary_caption()
+        self.stats.update_glossary_test_preview()
+        self.stats.update_summary_caption()
         if not self._loading_ui:
-            self._stats_timer.start()
+            self.stats.timer.start()
 
     def _on_auto_glossary_toggle_changed(self):
         if not self._loading_ui:
-            self._update_summary_caption()
+            self.stats.update_summary_caption()
 
     def _on_dnt_toggle_changed(self):
-        self._update_dnt_preview()
-        self._update_glossary_test_preview()
-        self._update_summary_caption()
+        self.stats.update_dnt_preview()
+        self.stats.update_glossary_test_preview()
+        self.stats.update_summary_caption()
         if not self._loading_ui:
-            self._stats_timer.start()
+            self.stats.timer.start()
 
     def _on_context_text_changed(self):
-        self._update_context_counts()
+        self.stats.update_context_counts()
         if not self._loading_ui:
-            self._update_summary_caption()
+            self.stats.update_summary_caption()
 
     def _on_show_rejected_changed(self):
         self.commit_rule_editor()
         if self.show_rejected_check.isChecked() and self._glossary_filter != "all":
             self._set_glossary_filter("all")
             return
-        self._render_glossary_table()
+        self.rules.render_glossary_table()
 
     def _set_glossary_filter(self, filter_key: str):
         self.commit_rule_editor()
@@ -1336,7 +1373,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         for key, btn in self._filter_buttons.items():
             # clicked (not toggled) drives _set_glossary_filter; letting toggled emit updates SoftToggleButton style
             btn.setChecked(key == self._glossary_filter)
-        self._render_glossary_table()
+        self.rules.render_glossary_table()
 
     def _confirm_all_suggested(self):
         self.commit_rule_editor()
@@ -1362,8 +1399,8 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         dlg = ExtractionPromptDialog(self._ctx.auto_glossary_prompt_override, parent=self.window())
         if dlg.exec_():
             self._ctx.auto_glossary_prompt_override = dlg.get_override_prompt()
-            self._update_extract_prompt_indicator()
-            self._update_summary_caption()
+            self.stats.update_extract_prompt_indicator()
+            self.stats.update_summary_caption()
             InfoBar.info(
                 self.tr("提取提示词已更新"),
                 self.tr("点击右上角「保存设置」后持久生效"),
@@ -1390,7 +1427,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
             self.background_edit.setPlainText((text + "\n" + self._ctx.web_background).strip())
             self._ctx.web_background = ""
             self.web_summary.clear()
-            self._update_summary_caption()
+            self.stats.update_summary_caption()
 
     def investigate_web(self, keyword=""):
         from app.components.web_research_dialog import QueryDialog, ResearchThread
@@ -1608,7 +1645,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
 
     def _export_json_file(self):
         self.commit_rule_editor()
-        if self._ctx is None or not self._validate_all_regexes(all_languages=True)[0]:
+        if self._ctx is None or not self.stats.validate_all_regexes(all_languages=True)[0]:
             return
         self._sync_widgets_into_ctx()
         default_name = f"{self._ctx.project_label or 'glossary'}-术语禁翻表.json"
@@ -1630,8 +1667,8 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
         self.web_summary.clear()
         if self._ctx:
             self._ctx.web_background = ""
-        self._update_context_counts()
-        self._update_summary_caption()
+        self.stats.update_context_counts()
+        self.stats.update_summary_caption()
 
     # ------------------------------------------------------------------ Save & Affected-Row Impact
 
@@ -1653,7 +1690,7 @@ class GlossaryWorkbenchWidget(QWidget, GlossaryStatsPreviewMixin, GlossaryRuleAc
 
     def save_changes(self, *, prompt_retranslate: bool = True) -> bool:
         self.commit_rule_editor()
-        ok, err = self._validate_all_regexes(all_languages=True)
+        ok, err = self.stats.validate_all_regexes(all_languages=True)
         if not ok:
             InfoBar.error(self.tr("无法保存"), err, duration=6000, parent=self)
             return False

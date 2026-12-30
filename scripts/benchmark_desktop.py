@@ -41,6 +41,8 @@ def glossary(n):
     for query in ("A", "AB", "AB0", "AB00", "ZZZ", ""):
         start = perf_counter()
         page.glossary_search.setText(query)
+        # Measure completed filtering without counting idle debounce time.
+        page.glossary_table.flush_search()
         drain()
         samples.append(round((perf_counter() - start) * 1000, 2))
     print(f"terms={n} first={first * 1000:.2f} ms filter={samples} ms", flush=True)

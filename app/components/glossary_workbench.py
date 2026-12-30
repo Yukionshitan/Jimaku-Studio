@@ -9,8 +9,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from app.components.glossary_table import (
+    RuleTable, dnt_items, glossary_items, invoke_rule, render_dnt_controls, render_glossary_controls, rule_index,
+)
 from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QStandardItem
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QPushButton,
@@ -906,18 +909,6 @@ class GlossaryWorkbenchWidget(QWidget):
         layout.addWidget(label)
         return label
 
-    @staticmethod
-    def _clear_table_rows(table: TableWidget):
-        """Remove and hide existing cell widgets immediately so resizes never leave ghost widgets behind."""
-        for r in range(table.rowCount()):
-            for c in range(table.columnCount()):
-                w = table.cellWidget(r, c)
-                if w is not None:
-                    w.hide()
-                    table.removeCellWidget(r, c)
-                    w.deleteLater()
-        table.setRowCount(0)
-
     def _apply_theme_styles(self):
         muted = rgba_css(DesignTokens.text_muted())
         secondary = rgba_css(DesignTokens.text_secondary())
@@ -1063,7 +1054,6 @@ class GlossaryWorkbenchWidget(QWidget):
         self.glossary_search = SearchLineEdit(page)
         self.glossary_search.setPlaceholderText(self.tr("搜索原文、译文或备注"))
         self.glossary_search.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.glossary_search.textChanged.connect(self._render_glossary_table)
 
         self.show_rejected_check = CheckBox(self.tr("显示已忽略"), page)
         self.show_rejected_check.setToolTip(self.tr("显示被删除/屏蔽的术语（已忽略条目会阻止自动提取再次加回）"))
@@ -1129,10 +1119,11 @@ class GlossaryWorkbenchWidget(QWidget):
         lay.addLayout(pills_row)
 
         # Glossary Table
-        self.glossary_table = TableWidget(page)
+        self.glossary_table = RuleTable(page, 9, (1, 2, 3, 8))
+        self.glossary_search.textChanged.connect(self.glossary_table.queue_search)
+        self.glossary_table.searchApplied.connect(self._update_glossary_empty)
         apply_table_polish(self.glossary_table, radius=RADIUS_MD)
         self.glossary_table.setMinimumHeight(92)
-        self.glossary_table.setColumnCount(9)
         headers = [
             (self.tr("启用"), self.tr("取消勾选可暂时停用该术语，但保留记录方便日后重新开启")),
             (self.tr("原文"), self.tr("字幕原文中要匹配的词（双击编辑；正则模式下填正则表达式）")),
@@ -1153,15 +1144,15 @@ class GlossaryWorkbenchWidget(QWidget):
             ),
             (self.tr("错听别名"), self.tr("用竖线 | 分隔多个别名。点击联网来源可打开网页核查。")),
         ]
-        self.glossary_table.setHorizontalHeaderLabels([h[0] for h in headers])
+        self.glossary_table.source.setHorizontalHeaderLabels([h[0] for h in headers])
         for col_idx, (_, tip) in enumerate(headers):
-            item = self.glossary_table.horizontalHeaderItem(col_idx)
+            item = self.glossary_table.source.horizontalHeaderItem(col_idx)
             if item is not None:
                 item.setToolTip(tip)
         self.glossary_table.verticalHeader().setVisible(False)
         self.glossary_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.glossary_table.setAlternatingRowColors(True)
-        self.glossary_table.itemChanged.connect(self._on_glossary_item_edited)
+        self.glossary_table.source.itemChanged.connect(self._on_glossary_item_edited)
         gh = self.glossary_table.horizontalHeader()
         gh.setMinimumSectionSize(42)
         gh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -1249,9 +1240,8 @@ class GlossaryWorkbenchWidget(QWidget):
         ctrl.addWidget(self.add_dnt_btn)
         lay.addLayout(ctrl)
 
-        self.dnt_table = TableWidget(page)
+        self.dnt_table = RuleTable(page, 7, (1, 2))
         apply_table_polish(self.dnt_table, radius=RADIUS_MD)
-        self.dnt_table.setColumnCount(7)
         dnt_headers = [
             (self.tr("启用"), self.tr("取消勾选可暂时停用该禁翻规则")),
             (self.tr("内容 / 规则"), self.tr("要原样锁死的文本或正则表达式（双击编辑）")),
@@ -1261,15 +1251,15 @@ class GlossaryWorkbenchWidget(QWidget):
             (self.tr("命中字幕"), self.tr("当前项目字幕中触发该禁翻规则的行数（点击可依次跳转核对）")),
             (self.tr("操作"), self.tr("删除该条禁翻规则")),
         ]
-        self.dnt_table.setHorizontalHeaderLabels([h[0] for h in dnt_headers])
+        self.dnt_table.source.setHorizontalHeaderLabels([h[0] for h in dnt_headers])
         for col_idx, (_, tip) in enumerate(dnt_headers):
-            item = self.dnt_table.horizontalHeaderItem(col_idx)
+            item = self.dnt_table.source.horizontalHeaderItem(col_idx)
             if item is not None:
                 item.setToolTip(tip)
         self.dnt_table.verticalHeader().setVisible(False)
         self.dnt_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.dnt_table.setAlternatingRowColors(True)
-        self.dnt_table.itemChanged.connect(self._on_dnt_item_edited)
+        self.dnt_table.source.itemChanged.connect(self._on_dnt_item_edited)
         dh = self.dnt_table.horizontalHeader()
         dh.setMinimumSectionSize(42)
         dh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -2313,6 +2303,23 @@ class GlossaryWorkbenchWidget(QWidget):
 
     # ------------------------------------------------------------------ Glossary Table Rendering & Actions
 
+    def _update_glossary_empty(self):
+        query = self.glossary_search.text().strip()
+        active_filter = self._glossary_filter
+        self._glossary_empty.setVisible(not self.glossary_table.rowCount())
+        if query or active_filter != "all":
+            self._glossary_empty.setText(
+                self.tr("当前筛选条件下没有匹配的术语\n可点击上方「全部」或清空搜索框查看完整列表")
+            )
+        elif self._using_global_scope:
+            self._glossary_empty.setText(
+                self.tr("全局默认模板暂无术语\n点击「添加术语」或「批量粘贴」，新导入项目将自动继承")
+            )
+        else:
+            self._glossary_empty.setText(
+                self.tr("暂无术语\n可点击「立即提取」自动扫描当前字幕，或点击「添加术语」/「批量粘贴」手动录入")
+            )
+
     def _render_glossary_table(self):
         self._loading_ui = True
         try:
@@ -2338,301 +2345,32 @@ class GlossaryWorkbenchWidget(QWidget):
                     stat = self._stats_by_index.get(idx)
                     if status == "rejected" or not entry.enabled or not (stat and stat.unfollowed_count > 0):
                         continue
-                if query:
-                    hay = f"{entry.source} {entry.target} {entry.effective_note()} {entry.aliases}".lower()
-                    if query not in hay:
-                        continue
                 visible_indices.append(idx)
 
             table = self.glossary_table
-            self._glossary_empty.setVisible(not visible_indices)
-            if query or active_filter != "all":
-                self._glossary_empty.setText(
-                    self.tr("当前筛选条件下没有匹配的术语\n可点击上方「全部」或清空搜索框查看完整列表")
-                )
-            elif self._using_global_scope:
-                self._glossary_empty.setText(
-                    self.tr("全局默认模板暂无术语\n点击「添加术语」或「批量粘贴」，新导入项目将自动继承")
-                )
-            else:
-                self._glossary_empty.setText(
-                    self.tr("暂无术语\n可点击「立即提取」自动扫描当前字幕，或点击「添加术语」/「批量粘贴」手动录入")
-                )
-
             for col, width in enumerate((78, 56, 108, 46) if self._compact else (106, 90, 174, 192), 4):
                 table.setColumnWidth(col, width)
-            table.horizontalHeaderItem(4).setText(self.tr("匹配") if self._compact else self.tr("匹配方式"))
-            table.horizontalHeaderItem(6).setText(self.tr("命中/未遵守") if self._compact else self.tr("命中 / 未遵守"))
+            table.source.horizontalHeaderItem(4).setText(self.tr("匹配") if self._compact else self.tr("匹配方式"))
+            table.source.horizontalHeaderItem(6).setText(self.tr("命中/未遵守") if self._compact else self.tr("命中 / 未遵守"))
 
             ws_rows = self._workspace_rows()
             has_ws_rows = bool(ws_rows)
             matches_lang = self._matches_workspace_language()
             glossary_on = self.glossary_enable_check.isChecked()
-            muted_css = rgba_css(DesignTokens.text_muted())
-            danger_pal = DesignTokens.semantic("danger")
-            warn_pal = DesignTokens.semantic("warning")
-            ok_pal = DesignTokens.semantic("success")
-            info_pal = DesignTokens.semantic("info")
 
-            self._clear_table_rows(self.glossary_table)
-            self.glossary_table.setRowCount(len(visible_indices))
-            for visual_row, real_idx in enumerate(visible_indices):
-                entry = self._glossary_entries[real_idx]
-                status = entry.normalized_status()
-                invalid_msg = self._invalid_glossary_rows.get(real_idx, "")
+            entries = [(i, self._glossary_entries[i]) for i in visible_indices]
 
-                # Col 0: Enabled
-                cb_wrap = QWidget()
-                cb = CheckBox(cb_wrap)
-                cb.setChecked(bool(entry.enabled) and status != "rejected")
-                cb.setEnabled(status != "rejected" and not entry.superseded_by)
-                cb.setToolTip(
-                    self.tr("已忽略条目需先点击「恢复」才能重新启用")
-                    if status == "rejected"
-                    else self.tr("取消勾选可暂时停用该术语而不删除")
+            def render(row, source):
+                index, entry = entries[source]
+                render_glossary_controls(
+                    self, row, entry, index, has_ws_rows=has_ws_rows,
+                    matches_lang=matches_lang, glossary_on=glossary_on,
                 )
-                cb.stateChanged.connect(
-                    lambda state, i=real_idx: self._set_glossary_enabled(i, state == Qt.Checked)
-                )
-                cb_lay = QHBoxLayout(cb_wrap)
-                cb_lay.setContentsMargins(6, 0, 0, 0)
-                cb_lay.setAlignment(Qt.AlignCenter)
-                cb_lay.addWidget(cb)
-                self.glossary_table.setCellWidget(visual_row, 0, cb_wrap)
 
-                # Col 1-3: Source, Target, Note
-                src_item = QTableWidgetItem(entry.source)
-                src_item.setData(Qt.UserRole, real_idx)
-                tgt_item = QTableWidgetItem(entry.target)
-                tgt_item.setData(Qt.UserRole, real_idx)
-                note_item = QTableWidgetItem(entry.effective_note())
-                note_item.setData(Qt.UserRole, real_idx)
-                if invalid_msg:
-                    src_item.setForeground(danger_pal["text"])
-                    src_item.setToolTip(self.tr(f"规则无效：{invalid_msg}"))
-                elif status == "rejected" or not entry.enabled:
-                    muted_fg = DesignTokens.text_muted()
-                    for it in (src_item, tgt_item, note_item):
-                        it.setForeground(muted_fg)
-                    src_item.setToolTip(entry.source)
-                else:
-                    src_item.setToolTip(self.tr(f"{entry.source}（双击编辑）") if entry.source else self.tr("双击填写原文"))
-                tgt_item.setToolTip(self.tr(f"{entry.target}（双击编辑）") if entry.target else self.tr("双击填写期望译文"))
-                if entry.effective_note():
-                    note_item.setToolTip(entry.effective_note())
-                self.glossary_table.setItem(visual_row, 1, src_item)
-                self.glossary_table.setItem(visual_row, 2, tgt_item)
-                self.glossary_table.setItem(visual_row, 3, note_item)
-
-                aliases = QTableWidgetItem(" | ".join(entry.aliases))
-                aliases.setData(Qt.UserRole, real_idx)
-                aliases.setToolTip(aliases.text())
-                if not entry.enabled:
-                    aliases.setForeground(DesignTokens.text_muted())
-                table.setItem(visual_row, 8, aliases)
-
-                # Col 4: Match mode
-                mode_combo = ComboBox()
-                mode_combo.addItems(["普通" if self._compact else "普通文本", "正则"])
-                mode_combo.setCurrentIndex(int(entry.normalized_match_mode() == "regex"))
-                mode_combo.setFixedHeight(26)
-                mode_combo.setToolTip(
-                    self.tr("正则模式：按正则表达式匹配原文变体")
-                    if entry.normalized_match_mode() == "regex"
-                    else self.tr("普通文本：按字面精准匹配")
-                )
-                mode_combo.currentTextChanged.connect(
-                    lambda txt, i=real_idx: self._set_glossary_match_mode(i, txt)
-                )
-                self.glossary_table.setCellWidget(visual_row, 4, mode_combo)
-
-                # Col 5: Source status pill badge (direct QLabel so cellWidget(row, 5).text() stays exact)
-                label, tone, badge_tip = {
-                    "user_verified": (
-                        "人工确认",
-                        "success",
-                        self.tr("人工确认：翻译时严格遵循，若译文未使用指定译文会在右侧标出「未遵守」红标。"),
-                    ),
-                    "web_verified": ("联网核实", "info", "按语境采用，点击查看来源"),
-                    "model_suggested": (
-                        "自动添加",
-                        "info",
-                        self.tr("自动添加：AI 扫描发现的候选词，目前仅作软参考，不触发严格告警；双击修改或点击「确认」可升级为人工确认。"),
-                    ),
-                    "rejected": (
-                        "已忽略",
-                        "muted",
-                        self.tr("已忽略：翻译时停用，且阻止「自动添加」再次把该词加回；点击「恢复」可重新启用。"),
-                    ),
-                }[status]
-                if entry.superseded_by:
-                    label, tone, badge_tip = "已取代", "muted", f"已被 {entry.superseded_by} 取代，点击恢复可重新确认"
-                elif entry.source_urls and status == "model_suggested" and not entry.enabled:
-                    label, tone, badge_tip = "待确认", "muted", "核查来源后可人工确认"
-                pal = DesignTokens.semantic(tone)
-                badge = CaptionLabel(label if not self._compact or status == "rejected" else label[:2])
-                badge.setAlignment(Qt.AlignCenter)
-                badge.setToolTip(badge_tip)
-                badge.setStyleSheet(
-                    f"QLabel {{ color: {pal['text'].name()}; background: {rgba_css(pal['bg'])};"
-                    f" border: 1px solid {rgba_css(pal['border'])}; border-radius: 9px;"
-                    f" margin: 6px 4px; padding: 0px 4px; font-size: 11px; font-weight: 600; }}"
-                )
-                if entry.source_urls:
-                    from app.components.web_research_dialog import open_source
-                    badge.setTextFormat(Qt.RichText)
-                    badge.setText(f'<a href="source">{badge.text()}</a>')
-                    badge.setToolTip("\n".join([badge_tip, entry.source_title, *entry.source_urls, entry.retrieved_at]))
-                    badge.linkActivated.connect(lambda _, url=entry.source_urls[0]: open_source(url))
-                table.setCellWidget(visual_row, 5, badge)
-
-                # Col 6: Hit / Compliance clickable widget
-                stat = self._stats_by_index.get(real_idx)
-                hit_cnt = stat.hit_count if stat else 0
-                miss_cnt = stat.unfollowed_count if stat else 0
-                translated_hits = self._glossary_translated_hits.get(real_idx, 0)
-                stat_wrap = QWidget()
-                stat_lay = QHBoxLayout(stat_wrap)
-                stat_lay.setContentsMargins(4, 2, 4, 2)
-                stat_lay.setSpacing(4)
-                stat_lay.setAlignment(Qt.AlignCenter)
-
-                inactive_reason = None
-                inactive_tip = ""
-                if self._using_global_scope:
-                    inactive_reason = "—" if self._compact else self.tr("模板不统计")
-                    inactive_tip = self.tr("全局默认模板未绑定具体字幕，切换到「当前项目」后自动统计命中情况")
-                elif not matches_lang:
-                    inactive_reason = "—" if self._compact else self.tr("非当前语言")
-                    inactive_tip = self.tr(f"当前字幕译文语言为「{self._default_target_language()}」，切回后显示命中统计")
-                elif not has_ws_rows:
-                    inactive_reason = "—" if self._compact else self.tr("未加载字幕")
-                    inactive_tip = self.tr("在主页加载字幕项目后自动统计各术语命中与遵守情况")
-                elif not glossary_on:
-                    inactive_reason = "—" if self._compact else self.tr("总开关已关")
-                    inactive_tip = self.tr("已关闭「启用术语表」，翻译时不会应用术语")
-                elif status == "rejected":
-                    inactive_reason = "—" if self._compact else self.tr("已忽略")
-                    inactive_tip = self.tr("已忽略的术语不参与匹配统计")
-                elif not entry.enabled:
-                    inactive_reason = "—" if self._compact else self.tr("已停用")
-                    inactive_tip = self.tr("勾选左侧「启用」后立即参与命中统计")
-
-                if inactive_reason is not None:
-                    dim_lbl = CaptionLabel(inactive_reason, stat_wrap)
-                    dim_lbl.setAlignment(Qt.AlignCenter)
-                    dim_lbl.setToolTip(inactive_tip)
-                    dim_lbl.setStyleSheet(f"color: {muted_css}; background: transparent;")
-                    stat_lay.addWidget(dim_lbl)
-                elif hit_cnt == 0:
-                    zero_lbl = CaptionLabel("0" if self._compact else self.tr("未出现"), stat_wrap)
-                    zero_lbl.setAlignment(Qt.AlignCenter)
-                    zero_lbl.setToolTip(self.tr("当前项目字幕原文中暂未匹配到该术语"))
-                    zero_lbl.setStyleSheet(f"color: {muted_css}; background: transparent;")
-                    stat_lay.addWidget(zero_lbl)
-                elif miss_cnt > 0:
-                    hit_btn = TransparentPushButton(str(hit_cnt) if self._compact else self.tr(f"命中 {hit_cnt}"), stat_wrap)
-                    hit_btn.setFixedHeight(24)
-                    hit_btn.setStyleSheet(
-                        f"QPushButton {{ border: none; border-radius: 5px; padding: 0 4px; color: {rgba_css(DesignTokens.text_secondary())}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(DesignTokens.surface_hover())}; }}"
-                    )
-                    hit_btn.setToolTip(self.tr(f"原文共命中 {hit_cnt} 行，点击可依次跳转到命中行查看"))
-                    hit_btn.clicked.connect(lambda _=False, i=real_idx: self._jump_next_hit(i))
-                    stat_lay.addWidget(hit_btn)
-
-                    caption = f"/ {miss_cnt} ↗" if self._compact else self.tr(f"未遵守 {miss_cnt} ↗")
-                    jump_btn = TransparentPushButton(caption, stat_wrap)
-                    jump_btn.setFixedHeight(24)
-                    alert = danger_pal if status == "user_verified" else warn_pal
-                    jump_btn.setStyleSheet(
-                        "QPushButton { border: none; border-radius: 5px; padding: 0 5px; font-weight: 600;"
-                        f" color: {alert['text'].name()}; background: {rgba_css(alert['bg'])}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(alert['bg_hover'])}; }}"
-                    )
-                    jump_btn.setToolTip(
-                        self.tr("点击直接定位到未遵守该人工术语的字幕行（重复点击依次跳转）")
-                        if status == "user_verified"
-                        else self.tr("有译文未使用该自动建议词（自动添加仅作软参考，点「确认」后启用严格告警；点击可跳转查看）")
-                    )
-                    jump_btn.clicked.connect(lambda _=False, i=real_idx: self._jump_next_unfollowed(i))
-                    stat_lay.addWidget(jump_btn)
-                elif translated_hits == 0:
-                    pending_text = f"{hit_cnt} 待译" if self._compact else self.tr(f"命中 {hit_cnt} · 待译")
-                    pending_btn = TransparentPushButton(pending_text, stat_wrap)
-                    pending_btn.setFixedHeight(24)
-                    pending_btn.setStyleSheet(
-                        "QPushButton { border: none; border-radius: 5px; padding: 0 5px;"
-                        f" color: {info_pal['text'].name()}; background: {rgba_css(info_pal['bg'])}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(info_pal['bg_hover'])}; }}"
-                    )
-                    pending_btn.setToolTip(
-                        self.tr(f"原文命中 {hit_cnt} 行，尚未翻译；点击可跳转查看原文，翻译后将自动检查遵守情况")
-                    )
-                    pending_btn.clicked.connect(lambda _=False, i=real_idx: self._jump_next_hit(i))
-                    stat_lay.addWidget(pending_btn)
-                else:
-                    ok_text = f"{hit_cnt} ✓" if self._compact else self.tr(f"命中 {hit_cnt} · 已遵守")
-                    ok_btn = TransparentPushButton(ok_text, stat_wrap)
-                    ok_btn.setFixedHeight(24)
-                    ok_btn.setStyleSheet(
-                        "QPushButton { border: none; border-radius: 5px; padding: 0 5px; font-weight: 600;"
-                        f" color: {ok_pal['text'].name()}; background: {rgba_css(ok_pal['bg'])}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(ok_pal['bg_hover'])}; }}"
-                    )
-                    ok_btn.setToolTip(
-                        self.tr(f"原文命中 {hit_cnt} 行（已译 {translated_hits} 行全部遵守指定译文）；点击可跳转查看")
-                    )
-                    ok_btn.clicked.connect(lambda _=False, i=real_idx: self._jump_next_hit(i))
-                    stat_lay.addWidget(ok_btn)
-                self.glossary_table.setCellWidget(visual_row, 6, stat_wrap)
-
-                # Col 7: Actions
-                if self._compact:
-                    more = TransparentToolButton(FIF.MORE)
-                    more.setToolTip(self.tr("术语操作（确认 / 转禁翻 / 删除）"))
-                    more.clicked.connect(lambda _, i=real_idx, btn=more: self._term_actions(i, btn))
-                    self.glossary_table.setCellWidget(visual_row, 7, more)
-                    self.glossary_table.setRowHeight(visual_row, 38)
-                    continue
-                act_wrap = QWidget()
-                act_lay = QHBoxLayout(act_wrap)
-                act_lay.setContentsMargins(4, 2, 4, 2)
-                act_lay.setSpacing(4)
-                if status in ("model_suggested", "web_verified"):
-                    confirm_btn = TransparentPushButton(self.tr("恢复" if entry.superseded_by else "确认"), act_wrap)
-                    confirm_btn.setFixedHeight(24)
-                    confirm_btn.setStyleSheet(
-                        "QPushButton { border: none; border-radius: 5px; padding: 0 6px; font-weight: 600;"
-                        f" color: {ok_pal['text'].name()}; background: {rgba_css(ok_pal['bg'])}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(ok_pal['bg_hover'])}; }}"
-                    )
-                    confirm_btn.setToolTip(self.tr("升级为「人工确认」术语（启用译后严格遵守告警）"))
-                    confirm_btn.clicked.connect(lambda _=False, i=real_idx: self._confirm_glossary_entry(i))
-                    act_lay.addWidget(confirm_btn)
-                elif status == "rejected":
-                    restore_btn = TransparentPushButton(self.tr("恢复"), act_wrap)
-                    restore_btn.setFixedHeight(24)
-                    restore_btn.setToolTip(self.tr("恢复为已启用的「人工确认」术语"))
-                    restore_btn.clicked.connect(lambda _=False, i=real_idx: self._confirm_glossary_entry(i))
-                    act_lay.addWidget(restore_btn)
-                if status != "rejected":
-                    move_btn = TransparentPushButton(self.tr("转禁翻"), act_wrap)
-                    move_btn.setFixedHeight(24)
-                    move_btn.setToolTip(self.tr("移入禁翻表（原文原样保留不翻译，且不再自动加入术语表）"))
-                    move_btn.clicked.connect(lambda _=False, i=real_idx: self._move_glossary_to_dnt(i))
-                    act_lay.addWidget(move_btn)
-                del_btn = TransparentPushButton(self.tr("彻底删除") if status == "rejected" else self.tr("删除"), act_wrap)
-                del_btn.setFixedHeight(24)
-                del_btn.setToolTip(
-                    self.tr("彻底移除这条已忽略记录（下次自动提取可重新发现）")
-                    if status == "rejected"
-                    else self.tr("移入「已忽略」列表（停用并阻止自动提取再次加回）")
-                )
-                del_btn.clicked.connect(lambda _=False, i=real_idx: self._delete_glossary_entry(i))
-                act_lay.addWidget(del_btn)
-                self.glossary_table.setCellWidget(visual_row, 7, act_wrap)
-                self.glossary_table.setRowHeight(visual_row, 38)
+            rows = (glossary_items(entry, self._invalid_glossary_rows.get(i, ""), self.tr)
+                    for i, entry in entries)
+            table.replace_rows(rows, render, query)
+            self._update_glossary_empty()
         finally:
             self._loading_ui = False
 
@@ -2645,8 +2383,7 @@ class GlossaryWorkbenchWidget(QWidget):
         def add(title, handler):
             action = Action(title, menu)
             def invoke():
-                if idx < len(self._glossary_entries) and self._glossary_entries[idx] is entry:
-                    handler(idx)
+                invoke_rule(self._glossary_entries, entry, handler)
             action.triggered.connect(invoke)
             menu.addAction(action)
         if status != "user_verified":
@@ -2656,10 +2393,10 @@ class GlossaryWorkbenchWidget(QWidget):
         add(self.tr("彻底删除") if status == "rejected" else self.tr("删除（移入已忽略）"), self._delete_glossary_entry)
         menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
 
-    def _on_glossary_item_edited(self, item: QTableWidgetItem):
+    def _on_glossary_item_edited(self, item: QStandardItem):
         if self._loading_ui or item is None:
             return
-        real_idx = item.data(Qt.UserRole)
+        real_idx = rule_index(self._glossary_entries, item.data(Qt.UserRole))
         if not isinstance(real_idx, int) or not (0 <= real_idx < len(self._glossary_entries)):
             return
         entry = self._glossary_entries[real_idx]
@@ -2851,132 +2588,28 @@ class GlossaryWorkbenchWidget(QWidget):
             table = self.dnt_table
             for col, width in enumerate((78, 56, 72, 52) if self._compact else (106, 82, 114, 68), 3):
                 table.setColumnWidth(col, width)
-            table.horizontalHeaderItem(3).setText(self.tr("匹配") if self._compact else self.tr("匹配方式"))
-            table.horizontalHeaderItem(4).setText(self.tr("大小写") if self._compact else self.tr("区分大小写"))
-            table.horizontalHeaderItem(5).setText(self.tr("命中") if self._compact else self.tr("命中字幕"))
+            table.source.horizontalHeaderItem(3).setText(self.tr("匹配") if self._compact else self.tr("匹配方式"))
+            table.source.horizontalHeaderItem(4).setText(self.tr("大小写") if self._compact else self.tr("区分大小写"))
+            table.source.horizontalHeaderItem(5).setText(self.tr("命中") if self._compact else self.tr("命中字幕"))
 
             ws_rows = self._workspace_rows()
             total_ws = len(ws_rows)
             dnt_on = self.dnt_enable_check.isChecked()
-            muted_css = rgba_css(DesignTokens.text_muted())
-            danger_pal = DesignTokens.semantic("danger")
-            warn_pal = DesignTokens.semantic("warning")
-            info_pal = DesignTokens.semantic("info")
+            entries = tuple(self._dnt_entries)
 
-            self._clear_table_rows(table)
-            table.setRowCount(len(self._dnt_entries))
-            for idx, entry in enumerate(self._dnt_entries):
-                invalid_msg = self._invalid_dnt_rows.get(idx, "")
+            def render(row, source):
+                render_dnt_controls(self, row, entries[source], source, total_ws=total_ws, dnt_on=dnt_on)
 
-                # Col 0: Enabled
-                cb_wrap = QWidget()
-                cb = CheckBox(cb_wrap)
-                cb.setChecked(bool(entry.enabled))
-                cb.setToolTip(self.tr("取消勾选可暂时停用该禁翻规则"))
-                cb.stateChanged.connect(lambda state, i=idx: self._set_dnt_enabled(i, state == Qt.Checked))
-                cb_lay = QHBoxLayout(cb_wrap)
-                cb_lay.setContentsMargins(6, 0, 0, 0)
-                cb_lay.setAlignment(Qt.AlignCenter)
-                cb_lay.addWidget(cb)
-                table.setCellWidget(idx, 0, cb_wrap)
-
-                # Col 1-2: Pattern, Note
-                pat_item = QTableWidgetItem(entry.pattern)
-                pat_item.setData(Qt.UserRole, idx)
-                note_item = QTableWidgetItem(entry.note or "")
-                note_item.setData(Qt.UserRole, idx)
-                if invalid_msg:
-                    pat_item.setForeground(danger_pal["text"])
-                    pat_item.setToolTip(self.tr(f"规则无效：{invalid_msg}"))
-                elif not entry.enabled:
-                    muted_fg = DesignTokens.text_muted()
-                    pat_item.setForeground(muted_fg)
-                    note_item.setForeground(muted_fg)
-                else:
-                    pat_item.setToolTip(self.tr(f"{entry.pattern}（双击编辑）") if entry.pattern else self.tr("双击输入原样保留内容"))
-                table.setItem(idx, 1, pat_item)
-                table.setItem(idx, 2, note_item)
-
-                # Col 3: Match Mode
-                mode_combo = ComboBox()
-                mode_combo.addItems(["普通" if self._compact else "普通文本", "正则"])
-                mode_combo.setCurrentIndex(int(entry.normalized_match_mode() == "regex"))
-                mode_combo.setFixedHeight(26)
-                mode_combo.currentTextChanged.connect(lambda txt, i=idx: self._set_dnt_mode(i, txt))
-                table.setCellWidget(idx, 3, mode_combo)
-
-                # Col 4: Case Sensitive
-                cs_wrap = QWidget()
-                cs_cb = CheckBox(cs_wrap)
-                cs_cb.setFixedWidth(22)
-                cs_cb.setChecked(bool(entry.case_sensitive))
-                cs_cb.setToolTip(self.tr("勾选后严格区分英文大小写"))
-                cs_cb.stateChanged.connect(lambda state, i=idx: self._set_dnt_case(i, state == Qt.Checked))
-                cs_lay = QHBoxLayout(cs_wrap)
-                cs_lay.setContentsMargins(0, 0, 0, 0)
-                cs_lay.setAlignment(Qt.AlignCenter)
-                cs_lay.addWidget(cs_cb)
-                table.setCellWidget(idx, 4, cs_wrap)
-
-                # Col 5: Subtitle Hit Count
-                hit_rows = self._dnt_hit_rows.get(idx, ())
-                hit_wrap = QWidget()
-                hit_lay = QHBoxLayout(hit_wrap)
-                hit_lay.setContentsMargins(4, 2, 4, 2)
-                hit_lay.setAlignment(Qt.AlignCenter)
-                if self._using_global_scope or not total_ws or not dnt_on or not entry.enabled:
-                    dim_txt = "—" if self._compact else (
-                        self.tr("模板不统计") if self._using_global_scope
-                        else (self.tr("未加载") if not total_ws else self.tr("已停用"))
-                    )
-                    dim_lbl = CaptionLabel(dim_txt, hit_wrap)
-                    dim_lbl.setStyleSheet(f"color: {muted_css}; background: transparent;")
-                    hit_lay.addWidget(dim_lbl)
-                elif not hit_rows:
-                    z_lbl = CaptionLabel("0" if self._compact else self.tr("未出现"), hit_wrap)
-                    z_lbl.setToolTip(self.tr("当前项目字幕原文中暂未匹配到该禁翻规则"))
-                    z_lbl.setStyleSheet(f"color: {muted_css}; background: transparent;")
-                    hit_lay.addWidget(z_lbl)
-                else:
-                    hit_cnt = len(hit_rows)
-                    is_broad_regex = (
-                        entry.normalized_match_mode() == "regex"
-                        and hit_cnt >= 5
-                        and total_ws > 0
-                        and (hit_cnt / total_ws) >= 0.5
-                    )
-                    pal = warn_pal if is_broad_regex else info_pal
-                    btn_txt = f"{hit_cnt} ↗" if self._compact else self.tr(f"命中 {hit_cnt} 行 ↗")
-                    hit_btn = TransparentPushButton(btn_txt, hit_wrap)
-                    hit_btn.setFixedHeight(24)
-                    hit_btn.setStyleSheet(
-                        "QPushButton { border: none; border-radius: 5px; padding: 0 5px; font-weight: 600;"
-                        f" color: {pal['text'].name()}; background: {rgba_css(pal['bg'])}; }}"
-                        f"QPushButton:hover {{ background: {rgba_css(pal['bg_hover'])}; }}"
-                    )
-                    hit_btn.setToolTip(
-                        self.tr(f"注意：该正则命中了 {hit_cnt}/{total_ws} 行字幕，请确认规则未过于宽泛！点击可依次跳转查看")
-                        if is_broad_regex
-                        else self.tr(f"当前字幕中有 {hit_cnt} 行会触发此禁翻保护（点击可依次跳转到对应字幕行）")
-                    )
-                    hit_btn.clicked.connect(lambda _=False, i=idx: self._jump_next_dnt_hit(i))
-                    hit_lay.addWidget(hit_btn)
-                table.setCellWidget(idx, 5, hit_wrap)
-
-                # Col 6: Delete
-                del_btn = TransparentPushButton(self.tr("删除"))
-                del_btn.setFixedHeight(24)
-                del_btn.setToolTip(self.tr("移除这条禁翻规则"))
-                del_btn.clicked.connect(lambda _=False, i=idx: self._delete_dnt_entry(i))
-                table.setCellWidget(idx, 6, del_btn)
-                table.setRowHeight(idx, 38)
+            rows = (dnt_items(entry, self._invalid_dnt_rows.get(i, ""), self.tr)
+                    for i, entry in enumerate(entries))
+            table.replace_rows(rows, render)
         finally:
             self._loading_ui = False
 
-    def _on_dnt_item_edited(self, item: QTableWidgetItem):
+    def _on_dnt_item_edited(self, item: QStandardItem):
         if self._loading_ui or item is None:
             return
-        idx = item.data(Qt.UserRole)
+        idx = rule_index(self._dnt_entries, item.data(Qt.UserRole))
         if not isinstance(idx, int) or not (0 <= idx < len(self._dnt_entries)):
             return
         if item.column() == 1:

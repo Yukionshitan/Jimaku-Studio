@@ -81,7 +81,9 @@ def _run_git(
     return subprocess.run(
         cmd,
         cwd=str(repo_root),
-        env=env,
+        # Windows can drop empty GIT_CONFIG_VALUE_* entries from the native
+        # environment when Python restores os.environ after a temporary change.
+        env=os.environ.copy() if env is None else env,
         input=input_bytes,
         capture_output=True,
         check=check,

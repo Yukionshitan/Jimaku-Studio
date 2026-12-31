@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,6 +59,7 @@ class ReleaseSyncTests(unittest.TestCase):
             res = subprocess.run(
                 [git, "-c", "core.quotepath=false", *args],
                 cwd=str(repo),
+                env=os.environ.copy(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

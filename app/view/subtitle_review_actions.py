@@ -23,20 +23,24 @@ from app.components.subtitle_edit_controls import (
 )
 from app.core.entities import SupportedSubtitleFormats
 from app.core.subtitle_processor.agent_reviewer import agent_dismissal_key
-from app.core.subtitle_processor.review_assistant import ReviewQueueItem
 from app.core.subtitle_processor.translation_context import ProjectTranslationContext
 from app.thread.retranslate_rows_thread import RetranslateRowsThread
 
 if TYPE_CHECKING:
+    from app.application.review_queue_index import ReviewQueueIndex
     from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
 class SubtitleRowActions(QObject):
     """Single/batch row operations, retranslation, table context menu, and load/save/confirm flows."""
 
-    def __init__(self, view: SubtitleReviewInterface):
+    def __init__(
+        self, view: SubtitleReviewInterface, *,
+        queue_index: ReviewQueueIndex,
+    ):
         super().__init__(view)
         self.view = view
+        self.queue_index = queue_index
         self.workspace = view.workspace
         self.model = view.model
         self.review_service = view.review_service
@@ -96,7 +100,7 @@ class SubtitleRowActions(QObject):
 
     def retranscribe_neighbor_rows(self) -> None:
         item = self.view._selected_item
-        if item is None or self.view.is_processing or self.editable_item_row(item) is None:
+        if item is None or self.view.is_processing or self.review_service.editable_item_row(item) is None:
             return
         r = item.row_index
         rows = [idx for idx in (r - 1, r, r + 1) if 0 <= idx < self.model.rowCount()]
@@ -105,7 +109,7 @@ class SubtitleRowActions(QObject):
 
     def ignore_selected_item_row(self) -> None:
         item = self.view._selected_item
-        if item is None or self.view.is_processing or self.editable_item_row(item) is None:
+        if item is None or self.view.is_processing or self.review_service.editable_item_row(item) is None:
             return
         keys = [item.dismissal_key or item.item_id] if item.source == "verifier" else []
         self.mark_rows_ignored([item.row_index], dismissals=keys)
@@ -199,7 +203,7 @@ class SubtitleRowActions(QObject):
             return 0
         selected = self.view._selected_queue_items()
         rows = [
-            r for r in self.view.inspector.editable_rows_from_items(selected)
+            r for r in self.review_service.editable_rows_from_items(selected)
             if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
         ]
         if not rows:
@@ -210,7 +214,7 @@ class SubtitleRowActions(QObject):
         if self.view.is_processing:
             return 0
         rows = [
-            r for r in self.view.inspector.editable_rows_from_items(self.view._selected_queue_items())
+            r for r in self.review_service.editable_rows_from_items(self.view._selected_queue_items())
             if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
         ]
         if not rows:
@@ -222,7 +226,7 @@ class SubtitleRowActions(QObject):
         if self.view.is_processing:
             return 0
         rows = [
-            r for r in self.view.inspector.editable_rows_from_items(self.view._selected_queue_items())
+            r for r in self.review_service.editable_rows_from_items(self.view._selected_queue_items())
             if (self.model._data.get(str(r + 1), {}).get("translation_note") or "").strip()
         ]
         if not rows:
@@ -233,14 +237,14 @@ class SubtitleRowActions(QObject):
     def retranslate_selected_queue_items(self) -> None:
         if self.view.is_processing:
             return
-        rows = self.view.inspector.editable_rows_from_items(self.view._selected_queue_items())
+        rows = self.review_service.editable_rows_from_items(self.view._selected_queue_items())
         if rows:
             self.view.retranslate_selected_rows(rows)
 
     def retranscribe_selected_queue_items(self, *, max_rows: Optional[int] = None) -> None:
         if self.view.is_processing:
             return
-        rows = self.view.inspector.editable_rows_from_items(self.view._selected_queue_items())
+        rows = self.review_service.editable_rows_from_items(self.view._selected_queue_items())
         if max_rows is not None:
             rows = rows[:max_rows]
         if rows:
@@ -250,7 +254,7 @@ class SubtitleRowActions(QObject):
         if self.view.is_processing:
             return 0
         items = self.view._selected_queue_items()
-        rows = self.view.inspector.editable_rows_from_items(items)
+        rows = self.review_service.editable_rows_from_items(items)
         if not rows:
             return 0
         verifier_keys = [
@@ -274,7 +278,7 @@ class SubtitleRowActions(QObject):
                 batch_id = str(adv.get("batch_id") or "") if adv else ""
                 dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
                 keys.append(dismiss_key)
-                rep_key = self.view.inspector.same_cause_repetition_dismissals.get(item.item_id)
+                rep_key = self.queue_index.related_dismissal_key(item.item_id)
                 if rep_key and rep_key != dismiss_key and rep_key not in keys:
                     keys.append(rep_key)
                 if item.source == "gap" and item.gap_id:
@@ -292,30 +296,14 @@ class SubtitleRowActions(QObject):
     def delete_selected_queue_items(self) -> int:
         if self.view.is_processing:
             return 0
-        rows = self.view.inspector.editable_rows_from_items(self.view._selected_queue_items())
+        rows = self.review_service.editable_rows_from_items(self.view._selected_queue_items())
         if not rows:
             return 0
         return self.delete_selected_rows(rows)
 
-    def editable_item_row(self, item: ReviewQueueItem) -> Optional[dict]:
-        if item.row_index < 0:
-            return None
-        row = self.model._data.get(str(item.row_index + 1))
-        if row is None:
-            return None
-        if item.segment_id:
-            return row if row.get("segment_id") == item.segment_id else None
-        if (
-            row.get("start_time") == item.start_ms
-            and row.get("end_time") == item.end_ms
-            and (row.get("original_subtitle") or "").strip() == item.official_text
-        ):
-            return row
-        return None
-
     def apply_selected_row_action(self, action) -> None:
         item = self.view._selected_item
-        if item is not None and not self.view.is_processing and self.editable_item_row(item) is not None:
+        if item is not None and not self.view.is_processing and self.review_service.editable_item_row(item) is not None:
             action([item.row_index])
 
     def dismiss_selected_item(self) -> None:
@@ -325,7 +313,7 @@ class SubtitleRowActions(QObject):
         adv = self.review_service.dismiss_advisory(item.item_id)
         batch_id = str(adv.get("batch_id") or "") if adv else ""
         dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
-        rep_key = self.view.inspector.same_cause_repetition_dismissals.get(item.item_id)
+        rep_key = self.queue_index.related_dismissal_key(item.item_id)
         keys = (dismiss_key, rep_key) if (rep_key and rep_key != dismiss_key) else (dismiss_key,)
         self.review_service.dismiss_review_items(keys)
 
@@ -614,22 +602,17 @@ class SubtitleRowActions(QObject):
                 target,
                 freeze_all=freeze_all,
                 is_main_output=True,
-                default_language=self.view.agent.agent_target_language(),
+                default_language=self.review_service.target_language(),
             )
         except Exception as exc:
             self.view._report_local_error(self.view.tr("保存失败"), str(exc))
             return None
-        self.view.agent.sync_agent_undo_controls()
-        self.view._refresh_save_state_label()
+        self.view._refresh_after_export()
         if notify:
             self.view.notifications.success(
                 self.view.tr("保存成功"), self.view.tr("字幕已保存至: ") + result.target_path, duration=2500, parent=self.view,
             )
         return result.target_path
-
-    def refresh_after_export(self):
-        self.view.agent.sync_agent_undo_controls()
-        self.view._refresh_save_state_label()
 
     def on_open_folder_clicked(self) -> None:
         output = self.project_service.resolve_save_target()

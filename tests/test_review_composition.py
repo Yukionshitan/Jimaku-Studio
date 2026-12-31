@@ -34,15 +34,28 @@ class ReviewCompositionTests(IsolatedQtTestCase):
         page = SubtitleReviewInterface()
         self._widgets.append(page)
         task = Mock()
-        with (patch.object(page, "_shadow_jobs", Mock(worker=object())),
+        with (patch.object(page._shadow_jobs, "worker", object()),
               patch.object(page, "start_semantic_scan") as scan):
             page.workspace.task = task
             page.start_post_translation_review(task)
             self.assertTrue(page.is_processing)
             page.cancel_active_operation()
-            page.relisten.on_shadow_result(None, None)
+            page._shadow_jobs.completed.emit(None, "")
             self.assertFalse(page.is_processing)
             scan.assert_not_called()
+
+    def test_shadow_completion_resumes_the_waiting_task_only_once(self):
+        page = SubtitleReviewInterface()
+        self._widgets.append(page)
+        task = Mock()
+        page.workspace.task = task
+        with (patch.object(page._shadow_jobs, "worker", object()),
+              patch.object(page, "start_semantic_scan") as scan):
+            page.start_post_translation_review(task)
+            page._shadow_jobs.completed.emit(None, "")
+            page._shadow_jobs.completed.emit(None, "")
+            scan.assert_called_once_with(auto_listen=True, config=task.subtitle_config)
+            self.assertFalse(page.is_processing)
 
     def test_shared_workspace_commits_only_the_exporting_page_editor(self):
         editor = SubtitleInterface()

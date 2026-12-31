@@ -9,7 +9,7 @@ import hashlib
 import json
 from typing import List, Optional, TYPE_CHECKING, Tuple
 
-from PyQt5.QtCore import QObject, Qt
+from PyQt5.QtCore import QModelIndex, QObject, Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -46,6 +46,7 @@ from app.core.subtitle_processor.review_assistant import (
     comparison_context,
     is_chinese_target_language,
 )
+from app.core.subtitle_processor.review_detection import audio_observation
 from app.core.task_factory import TaskFactory
 from app.thread.review_threads import (
     AutoSplitCueThread,
@@ -57,15 +58,22 @@ from app.thread.review_threads import (
 _CURRENT_AUDIO = object()
 
 if TYPE_CHECKING:
+    from app.view.subtitle_review_actions import SubtitleRowActions
     from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
 class RelistenController(QObject):
     """Relisten panel/cache, Chinese comparison, gap scan, Shadow verifier, and auto-split methods."""
 
-    def __init__(self, view: SubtitleReviewInterface):
+    row_focus_requested = pyqtSignal(QModelIndex)
+
+    def __init__(
+        self, view: SubtitleReviewInterface, *,
+        row_actions: SubtitleRowActions,
+    ):
         super().__init__(view)
         self.view = view
+        self.row_actions = row_actions
         self.workspace = view.workspace
         self.model = view.model
         self.review_service = view.review_service
@@ -551,7 +559,7 @@ class RelistenController(QObject):
             gap_id=gap_id,
         )
         if inserted_idx >= 0:
-            self.view.row_actions.locate_subtitle_at(item.start_ms, seg_id, row_hint=inserted_idx)
+            self.row_actions.locate_subtitle_at(item.start_ms, seg_id, row_hint=inserted_idx)
         if translate_after and inserted_idx >= 0:
             self.view.retranslate_selected_rows([inserted_idx])
         else:
@@ -568,11 +576,9 @@ class RelistenController(QObject):
         self.notify_shadow |= notify_if_missing
         self.view._shadow_jobs.request(force=True)
 
-    def on_shadow_result(self, shadow, error):
+    def on_shadow_result(self, shadow, error, *, current=True):
         notify, self.notify_shadow = self.notify_shadow, False
-        if not self.view.agent.resume_after_shadow():
-            return
-        if self.view._is_tab_sleeping() or not notify:
+        if not current or self.view._is_tab_sleeping() or not notify:
             return
         if error:
             self.view.notifications.warning(self.view.tr("异常核查"), error, parent=self.view)
@@ -593,7 +599,7 @@ class RelistenController(QObject):
 
     def open_shadow_verifier_dialog(self) -> None:
         if not self.view.is_processing:
-            self.view.dialog_coordinator.open_shadow_verifier_dialog(on_locate=self.view.row_actions.locate_subtitle_at)
+            self.view.dialog_coordinator.open_shadow_verifier_dialog(on_locate=self.row_actions.locate_subtitle_at)
 
     # ------------------------------------------------------------------ Inline multipass & auto-split
 
@@ -608,7 +614,7 @@ class RelistenController(QObject):
             if rows:
                 self.view.retranscribe_selected_rows(rows, multipass_mode=True, deep_whisper=deep_whisper)
             return
-        row_seg = self.view.row_actions.editable_item_row(item)
+        row_seg = self.review_service.editable_item_row(item)
         if row_seg is None:
             return
         media = self.view._resolve_audition_media()
@@ -713,7 +719,7 @@ class RelistenController(QObject):
         if item is None or self.view.is_processing:
             return
         self.view._commit_subtitle_editor()
-        row_seg = self.view.row_actions.editable_item_row(item)
+        row_seg = self.review_service.editable_item_row(item)
         if row_seg is None:
             return
         start_ms = int(row_seg.get("start_time", 0))
@@ -867,7 +873,7 @@ class RelistenController(QObject):
             reused_gloss = candidate.reusable_gloss
             payload["translated_text"] = reused_gloss
             payload["translation_language"] = target_lang
-        updated = self.view.row_actions.apply_retranscribed_rows([payload])
+        updated = self.row_actions.apply_retranscribed_rows([payload])
         if not updated:
             return
         if reused_gloss:
@@ -908,28 +914,23 @@ class RelistenController(QObject):
         if not rows:
             self.view.notifications.info(self.view.tr("定位超长段"), self.view.tr("当前没有 ≥7 秒的超长字幕行"), duration=2200, parent=self.view)
             return
-        cur = self.view._selected_item.row_index if self.view._selected_item is not None else self.view.row_actions.current_row()
+        cur = self.view._selected_item.row_index if self.view._selected_item is not None else self.row_actions.current_row()
         target = next((r for r in rows if r > cur), rows[0])
         seg = self.model._data.get(str(target + 1))
         if seg is None:
             return
         self.view._set_subtitle_table_visible(True)
-        self.view.row_actions.locate_subtitle_at(int(seg.get("start_time", 0)), seg.get("segment_id"), row_hint=target)
-        self.view.inspector.on_subtitle_row_changed(self.model.index(target, 2))
+        self.row_actions.locate_subtitle_at(int(seg.get("start_time", 0)), seg.get("segment_id"), row_hint=target)
+        self.row_focus_requested.emit(self.model.index(target, 2))
 
-    def other_active_row_alerts(self, item: Optional[ReviewQueueItem]) -> int:
-        if item is None or item.row_index < 0 or item.source in ("gap", "verification_region", "manual", "agent"):
-            return 0
-        rep_clones = set(self.view.inspector.same_cause_repetition_dismissals.values())
-        return sum(
-            1
-            for other in self.view._all_items
-            if not other.is_dismissed
-            and other.row_index == item.row_index
-            and other.item_id != item.item_id
-            and other.source not in ("gap", "verification_region", "manual", "agent")
-            and (other.dismissal_key or other.item_id) not in rep_clones
-        )
+    def quick_listen_note(self, row_index: int, source: str) -> str:
+        """Only show observations backed by the active audio and fast Qwen result."""
+        if not (self.multipass_cache or self.persisted_relisten_cache):
+            return ""
+        resolved = self.resolve_multipass_for_row(row_index)
+        if not resolved or not self.cache_status_for_row(row_index, resolved[0][-1])[0]:
+            return ""
+        return audio_observation(source, resolved[1])
 
     def cache_status_for_row(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Tuple[bool, bool]:
         """Return `(has_qwen_fast_cache, has_legacy_only_cache)` for one subtitle row."""
@@ -990,7 +991,7 @@ class RelistenController(QObject):
             )
         )
         if len(queue_items) >= 2:
-            preselected = set(self.view.inspector.editable_rows_from_items(queue_items))
+            preselected = set(self.review_service.editable_rows_from_items(queue_items))
         elif len(table_selected) >= 2:
             preselected = set(table_selected)
         else:
@@ -1047,7 +1048,7 @@ class RelistenController(QObject):
                         cand.category_priorities[RELISTEN_BUCKET_ASR] = item.priority
                         cand.category_details[RELISTEN_BUCKET_ASR] = (item.title, cand.original_text)
                 continue
-            if self.view.row_actions.editable_item_row(item) is None:
+            if self.review_service.editable_item_row(item) is None:
                 continue
             if has_relisten_evidence(item, self.model._data.get(str(item.row_index + 1))):
                 audio_rows.add(item.row_index)
@@ -1073,9 +1074,9 @@ class RelistenController(QObject):
 
         if not by_row:
             fallback_rows = (
-                self.view.inspector.editable_rows_from_items(queue_items)
+                self.review_service.editable_rows_from_items(queue_items)
                 or table_selected[:1]
-                or ([self.view._selected_item.row_index] if self.view._selected_item and self.view.row_actions.editable_item_row(self.view._selected_item) is not None else [])
+                or ([self.view._selected_item.row_index] if self.view._selected_item and self.review_service.editable_item_row(self.view._selected_item) is not None else [])
             )
             for row_idx in fallback_rows:
                 cand = _ensure_candidate(row_idx)
@@ -1140,7 +1141,7 @@ class RelistenController(QObject):
             )
         )
         if len(queue_items) >= 2:
-            target_rows = self.view.inspector.editable_rows_from_items(queue_items)
+            target_rows = self.review_service.editable_rows_from_items(queue_items)
         elif len(selected) >= 2:
             target_rows = list(selected)
         else:

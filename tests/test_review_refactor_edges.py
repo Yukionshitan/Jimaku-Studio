@@ -1,4 +1,5 @@
 """Queue reuse across delivery filters and interrupted Agent exports."""
+from dataclasses import replace
 from unittest.mock import patch
 
 import isolated_app_data  # noqa: F401
@@ -31,6 +32,17 @@ class ReviewSnapshotTests(IsolatedQtTestCase):
         page.model._data["1"]["translation_note"] = "已拦截高风险校正"
         page._refresh_queue()
         return page
+
+    def test_editable_rows_reject_stale_ids_and_unbound_text(self):
+        page = self.review_page()
+        service = page.review_service
+        item = next(i for i in page._all_items if i.item_id == "tr-note:id0")
+        unbound = replace(item, segment_id="")
+        stale_id = replace(item, segment_id="other")
+        stale_text = replace(unbound, official_text="旧字幕")
+        self.assertEqual(service.editable_rows_from_items([item, unbound, item]), [0])
+        self.assertIsNotNone(service.editable_item_row(unbound))
+        self.assertEqual(service.editable_rows_from_items([stale_id, stale_text]), [])
 
     def export_build_counts(self, scopes):
         page = self.review_page()

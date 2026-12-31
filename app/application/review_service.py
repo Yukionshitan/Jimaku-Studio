@@ -64,6 +64,29 @@ class ReviewService:
     def model(self):
         return self.workspace.model
 
+    def target_language(self) -> str:
+        return self.workspace.effective_target_language() or "简体中文"
+
+    def editable_item_row(self, item: ReviewQueueItem) -> Optional[dict]:
+        if item.row_index < 0:
+            return None
+        row = self.model._data.get(str(item.row_index + 1))
+        if row is None:
+            return None
+        if item.segment_id:
+            return row if row.get("segment_id") == item.segment_id else None
+        if (
+            row.get("start_time") == item.start_ms
+            and row.get("end_time") == item.end_ms
+            and (row.get("original_subtitle") or "").strip() == item.official_text
+        ):
+            return row
+        return None
+
+    def editable_rows_from_items(self, items: Iterable[ReviewQueueItem]) -> List[int]:
+        """Resolve selections against the live model, rejecting stale segment bindings."""
+        return sorted({item.row_index for item in items if self.editable_item_row(item) is not None})
+
     def build_queue(
         self,
         *,

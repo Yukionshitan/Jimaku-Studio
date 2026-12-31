@@ -2,7 +2,7 @@
 from dataclasses import replace
 import os
 
-from app.core.subtitle_processor.review_policy import review_sort_key
+from app.core.subtitle_processor.review_policy import merge_repetition_alerts, review_sort_key
 from app.core.subtitle_processor.review_queue import build_review_queue
 
 
@@ -11,7 +11,17 @@ class ReviewQueueIndex:
         self.service = service
         self._baseline = None
         self._items = ()
+        self.same_cause_repetition_dismissals: dict[str, str] = {}
         self.shadow = os.environ.get("JIMAKU_REVIEW_SHADOW_COMPARE") == "1"
+
+    def merge_repetitions(self, items):
+        """Keep related dismissal keys per page, independent of the visible filter."""
+        merged, related = merge_repetition_alerts(items, self.service.model._data)
+        self.same_cause_repetition_dismissals = dict(related)
+        return merged, related
+
+    def related_dismissal_key(self, item_id):
+        return self.same_cause_repetition_dismissals.get(item_id)
 
     def _signature(self, scope):
         ws = self.service.workspace

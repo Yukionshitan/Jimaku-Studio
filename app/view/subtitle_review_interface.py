@@ -129,12 +129,16 @@ class SubtitleReviewInterface(QWidget):
             | AgentPackExportThread
             | SemanticScanThread
         ] = None
-        self.inspector = ReviewInspector(self)
-        self.relisten = RelistenController(self)
-        self.agent = AgentReviewController(self)
-        self.row_actions = SubtitleRowActions(self)
+        self.row_actions = SubtitleRowActions(self, queue_index=self._queue_index)
+        self.relisten = RelistenController(self, row_actions=self.row_actions)
+        self.agent = AgentReviewController(self, relisten=self.relisten)
+        self.inspector = ReviewInspector(
+            self, queue_index=self._queue_index, row_actions=self.row_actions,
+            relisten=self.relisten, agent=self.agent,
+        )
+        self.relisten.row_focus_requested.connect(self.inspector.on_subtitle_row_changed)
         self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
-        self._shadow_jobs.completed.connect(self.relisten.on_shadow_result)
+        self._shadow_jobs.completed.connect(self._on_shadow_result)
         self._operation_generation = -1
         self._last_bottom_error: str = ""
         self._owns_audition_controller = audition_controller is None
@@ -839,7 +843,7 @@ class SubtitleReviewInterface(QWidget):
                 self.row_actions.merge_selected_rows(rows)
             event.accept()
         elif event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_R:
-            queue_rows = self.inspector.editable_rows_from_items(self._selected_queue_items())
+            queue_rows = self.review_service.editable_rows_from_items(self._selected_queue_items())
             if self.queue_table.hasFocus():
                 if queue_rows:
                     self.retranslate_selected_rows(queue_rows)
@@ -971,7 +975,7 @@ class SubtitleReviewInterface(QWidget):
 
     @property
     def _same_cause_repetition_dismissals(self):
-        return self.inspector.same_cause_repetition_dismissals
+        return self._queue_index.same_cause_repetition_dismissals
 
     def _populate_queue_table(self, *, preserve_selection=False, counts=None, complete=None) -> None:
         self.inspector.populate_queue_table(
@@ -986,7 +990,7 @@ class SubtitleReviewInterface(QWidget):
         return self.inspector.selected_queue_items()
 
     def _editable_rows_from_items(self, items: Sequence[ReviewQueueItem]) -> List[int]:
-        return self.inspector.editable_rows_from_items(items)
+        return self.review_service.editable_rows_from_items(items)
 
     def _on_queue_selection_changed(self) -> None:
         self.inspector.on_queue_selection_changed()
@@ -1095,7 +1099,8 @@ class SubtitleReviewInterface(QWidget):
         self.relisten.refresh_shadow_diagnostics(notify_if_missing=notify_if_missing)
 
     def _on_shadow_result(self, shadow, error):
-        return self.relisten.on_shadow_result(shadow, error)
+        current = self.agent.resume_after_shadow()
+        self.relisten.on_shadow_result(shadow, error, current=current)
 
     def open_shadow_verifier_dialog(self) -> None:
         self.relisten.open_shadow_verifier_dialog()
@@ -1194,7 +1199,7 @@ class SubtitleReviewInterface(QWidget):
         return self.agent.accept_detection_results(worker, results)
 
     def _agent_target_language(self) -> str:
-        return self.agent.agent_target_language()
+        return self.review_service.target_language()
 
     def _build_agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]]=None) -> dict:
         return self.agent.build_agent_export_kwargs(selected_item_ids)
@@ -1375,7 +1380,8 @@ class SubtitleReviewInterface(QWidget):
         return self.row_actions.save_current_subtitle(notify=notify, freeze_all=freeze_all, publish=publish)
 
     def _refresh_after_export(self):
-        return self.row_actions.refresh_after_export()
+        self.agent.sync_agent_undo_controls()
+        self._refresh_save_state_label()
 
     def on_open_folder_clicked(self) -> None:
         self.row_actions.on_open_folder_clicked()

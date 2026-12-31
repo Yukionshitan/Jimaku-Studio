@@ -65,16 +65,20 @@ def _semantic_agent_ids(items, incomplete):
     ))
 
 if TYPE_CHECKING:
+    from app.view.subtitle_review_relisten import RelistenController
     from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
 class AgentReviewController(QObject):
     """Semantic scan, auto-listen detection, and Agent CLI/pack adjudication methods."""
 
-    def __init__(self, view: SubtitleReviewInterface):
+    def __init__(
+        self, view: SubtitleReviewInterface, *,
+        relisten: RelistenController,
+    ):
         super().__init__(view)
         self.view = view
-        self.relisten = view.relisten
+        self.relisten = relisten
         self.workspace = view.workspace
         self.model = view.model
         self.review_service = view.review_service
@@ -194,7 +198,7 @@ class AgentReviewController(QObject):
         if report is None:
             return False
         covered, total = semantic_coverage(
-            report, self.model._data.values(), self.agent_target_language(), self.workspace.active_project_context,
+            report, self.model._data.values(), self.review_service.target_language(), self.workspace.active_project_context,
         )
         return covered < total
 
@@ -261,7 +265,7 @@ class AgentReviewController(QObject):
                 previous=self.workspace.semantic_report, stretched_words=stretched,
                 boundary_words=boundary, auto_listen=auto_listen,
                 cache_scope=self.workspace.subtitle_path or self.workspace.agent_session_id,
-                rows=rows, language=self.agent_target_language(),
+                rows=rows, language=self.review_service.target_language(),
                 context=deepcopy(self.workspace.active_project_context),
                 readings=self.semantic_readings(rows),
                 config=config or TaskFactory.create_subtitle_config(),
@@ -282,7 +286,7 @@ class AgentReviewController(QObject):
         worker = self.view._local_worker
         if not self.view._finish_local_worker():
             return
-        if (worker.rows != list(self.model._data.values()) or report.language != self.agent_target_language()
+        if (worker.rows != list(self.model._data.values()) or report.language != self.review_service.target_language()
                 or worker.context != self.workspace.active_project_context):
             self.view.task_progress.fail(self.view.tr("字幕、目标语言或项目语境已改变，请重新体检。"))
             return
@@ -382,7 +386,7 @@ class AgentReviewController(QObject):
                 audio.path if audio else media, payload, TaskFactory.create_transcribe_task(media).transcribe_config,
                 subtitle_rows=deepcopy(self.model._data), custom_prompt=ws.custom_prompt_text or cfg.custom_prompt_text.value,
                 include_merged=False, include_wide=False, auto_chinese_gloss=False, qwen_only=True,
-                target_language=self.agent_target_language(),
+                target_language=self.review_service.target_language(),
             )
             worker.incomplete_scan = partial
             worker.detection_source = (media, signature, deepcopy(ws.active_project_context))
@@ -412,7 +416,7 @@ class AgentReviewController(QObject):
     def accept_detection_results(self, worker, results):
         media, signature, context = worker.detection_source
         if (worker.subtitle_rows != self.model._data or media != self.workspace.audition_media_path
-                or context != self.workspace.active_project_context or worker.target_language != self.agent_target_language()
+                or context != self.workspace.active_project_context or worker.target_language != self.review_service.target_language()
                 or signature != self.project_service.relisten_audio_signature(media)):
             self.view.task_progress.fail(self.view.tr("字幕、项目语境或音频已变化，已丢弃过期重听结果"))
             return
@@ -434,9 +438,6 @@ class AgentReviewController(QObject):
         else:
             self.finish_detection(note, worker.incomplete_scan)
 
-    def agent_target_language(self) -> str:
-        return self.workspace.effective_target_language() or "简体中文"
-
     def sync_agent_undo_controls(self) -> None:
         self.view.agent_undo_action.setEnabled(self.has_agent_undo())
 
@@ -445,7 +446,7 @@ class AgentReviewController(QObject):
         for item in items:
             if item.is_dismissed:
                 continue
-            row = self.view.row_actions.editable_item_row(item)
+            row = self.review_service.editable_item_row(item)
             if item.source == "semantic":
                 if row is not None and row.get("review_status") != "ignored":
                     eligible.append(item)
@@ -488,7 +489,7 @@ class AgentReviewController(QObject):
                     it.review_context_hash = context_hash
             else:
                 all_items = self.agent_eligible_queue_items(all_items)
-            selected = self.view.inspector.editable_rows_from_items(all_items)
+            selected = self.review_service.editable_rows_from_items(all_items)
             candidate_rows = sorted({it.row_index for it in all_items if it.row_index >= 0})
         else:
             selected = sorted({index.row() for index in self.view.subtitle_table.selectedIndexes()
@@ -516,7 +517,7 @@ class AgentReviewController(QObject):
             "project_generation": self.workspace.project_generation,
             "session_id": self.workspace.agent_session_id,
             "custom_prompt": self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
-            "target_language": self.agent_target_language(),
+            "target_language": self.review_service.target_language(),
             "slice_audio": bool(cfg.agent_review_slice_audio.value),
             "boost_audio": bool(cfg.agent_review_boost_audio.value),
         }
@@ -711,7 +712,7 @@ class AgentReviewController(QObject):
     def check_agent_scope(self, project_id: str, target_language: str) -> None:
         if self.current_agent_project_id() != project_id:
             raise ValueError("核查包所属字幕项目或关联媒体与当前项目不同。")
-        if target_language != self.agent_target_language():
+        if target_language != self.review_service.target_language():
             raise ValueError("核查包的目标语言与当前选择不同，请切回原语言或重新导出。")
 
     def import_agent_decisions(self, decisions_path: Optional[str] = None, *, choose_file: bool = False) -> bool:

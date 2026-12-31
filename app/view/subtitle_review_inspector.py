@@ -27,11 +27,9 @@ from app.core.subtitle_processor.review_assistant import (
     comparison_context,
     effective_char_count,
 )
-from app.core.subtitle_processor.review_detection import audio_observation
 from app.core.subtitle_processor.review_policy import (
     deduplicate_row_alerts,
     filter_review_items,
-    merge_repetition_alerts,
     review_method,
 )
 
@@ -43,21 +41,35 @@ _PRIORITY_TONES = {
 }
 
 if TYPE_CHECKING:
+    from app.application.review_queue_index import ReviewQueueIndex
+    from app.view.subtitle_review_actions import SubtitleRowActions
+    from app.view.subtitle_review_relisten import RelistenController
+    from app.view.subtitle_review_agent import AgentReviewController
     from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
 class ReviewInspector(QObject):
     """Queue filtering/population, workflow guide, inspector rendering, and queue menu."""
 
-    def __init__(self, view: SubtitleReviewInterface):
+    def __init__(
+        self, view: SubtitleReviewInterface, *,
+        queue_index: ReviewQueueIndex,
+        row_actions: SubtitleRowActions,
+        relisten: RelistenController,
+        agent: AgentReviewController,
+    ):
         super().__init__(view)
         self.view = view
+        self.queue_index = queue_index
+        self.row_actions = row_actions
+        self.relisten = relisten
+        self.agent = agent
+        self.review_service = view.review_service
         self.workspace = view.workspace
         self.model = view.model
         self.queue_render_keys = []
         self.syncing_selection = False
         self.merged_repetition_dismissals = {}
-        self.same_cause_repetition_dismissals: dict[str, str] = {}
 
     def prepare_delivery_menu(self):
         self.view._commit_subtitle_editor()
@@ -110,8 +122,8 @@ class ReviewInspector(QObject):
             self.view.delivery_filter.setEnabled(False)
             return
 
-        vocal_rows = self.view.row_actions.vocal_loop_rows()
-        overlong_rows = self.view.relisten.overlong_rows()
+        vocal_rows = self.row_actions.vocal_loop_rows()
+        overlong_rows = self.relisten.overlong_rows()
         overlong_cnt = len(overlong_rows)
         step1_parts = []
         if vocal_rows:
@@ -188,8 +200,7 @@ class ReviewInspector(QObject):
             self.view.filter_semantic_btn.setChecked(False)
         dedup_items, dedup_dismissals = deduplicate_row_alerts(self.view._all_items, self.model._data)
         translation_items, translation_dismissals = self.translation_alerts()
-        raw_items, rep_map = merge_repetition_alerts(self.view._all_items, self.model._data)
-        self.same_cause_repetition_dismissals = dict(rep_map)
+        raw_items, rep_map = self.queue_index.merge_repetitions(self.view._all_items)
         if self.view._queue_filter in ("all", "high"):
             display_items = dedup_items
             self.merged_repetition_dismissals = dedup_dismissals
@@ -207,7 +218,7 @@ class ReviewInspector(QObject):
         self.view.semantic_export_action.setEnabled(can_export)
         self.view.resume_local_action.setEnabled(bool(self.workspace.pending_audio_review))
         self.view.semantic_cli_action.setEnabled(can_export)
-        unlockable_count = len(self.view.agent.unlockable_agent_advisory_ids())
+        unlockable_count = len(self.agent.unlockable_agent_advisory_ids())
         self.view.unlock_protected_advisories_btn.setVisible(unlockable_count > 0)
         if unlockable_count > 0:
             self.view.unlock_protected_advisories_btn.setText(self.view.tr(f"解锁采纳受保护建议 ({unlockable_count})"))
@@ -372,15 +383,6 @@ class ReviewInspector(QObject):
             return []
         return [self.view._visible_items[r] for r in self.selected_queue_rows()]
 
-    def editable_rows_from_items(self, items: Sequence[ReviewQueueItem]) -> List[int]:
-        rows: List[int] = []
-        seen: set[int] = set()
-        for item in items:
-            if self.view.row_actions.editable_item_row(item) is not None and item.row_index not in seen:
-                seen.add(item.row_index)
-                rows.append(item.row_index)
-        return sorted(rows)
-
     def select_high_priority_queue_items(self) -> None:
         high_rows = [
             r for r, item in enumerate(self.view._visible_items)
@@ -471,7 +473,7 @@ class ReviewInspector(QObject):
                 dismissable_cnt += 1
             if item.source == "gap":
                 gap_cnt += 1
-            row_seg = self.view.row_actions.editable_item_row(item)
+            row_seg = self.review_service.editable_item_row(item)
             if row_seg is not None:
                 r = item.row_index
                 if r not in seen_rows:
@@ -538,7 +540,7 @@ class ReviewInspector(QObject):
             if item.segment_id:
                 self.syncing_selection = True
                 try:
-                    self.view.row_actions.locate_subtitle_at(item.start_ms, item.segment_id)
+                    self.row_actions.locate_subtitle_at(item.start_ms, item.segment_id)
                 finally:
                     self.syncing_selection = False
             else:
@@ -554,7 +556,7 @@ class ReviewInspector(QObject):
                 self.view.subtitle_table.clearSelection()
                 self.view.subtitle_table.setCurrentIndex(QModelIndex())
             else:
-                self.view.row_actions.locate_subtitle_at(item.start_ms, item.segment_id, row_hint=item.row_index)
+                self.row_actions.locate_subtitle_at(item.start_ms, item.segment_id, row_hint=item.row_index)
         finally:
             self.syncing_selection = False
         self.view._update_inspector(
@@ -641,6 +643,20 @@ class ReviewInspector(QObject):
             return f"{prefix}：{trans}  ｜  {orig}"
         return f"{prefix}：{trans or orig or '—'}"
 
+    def other_active_row_alerts(self, item: Optional[ReviewQueueItem]) -> int:
+        if item is None or item.row_index < 0 or item.source in ("gap", "verification_region", "manual", "agent"):
+            return 0
+        rep_clones = set(self.queue_index.same_cause_repetition_dismissals.values())
+        return sum(
+            1
+            for other in self.view._all_items
+            if not other.is_dismissed
+            and other.row_index == item.row_index
+            and other.item_id != item.item_id
+            and other.source not in ("gap", "verification_region", "manual", "agent")
+            and (other.dismissal_key or other.item_id) not in rep_clones
+        )
+
     def update_inspector(self, item: Optional[ReviewQueueItem], *, keep_gap_text: bool = False) -> None:
         self.view.batch_selection_panel.hide()
         self.view.single_inspector_widget.show()
@@ -676,22 +692,20 @@ class ReviewInspector(QObject):
             return
 
         badge_prefix = "手动复查" if item.source == "manual" else PRIORITY_LABELS.get(item.priority, item.priority)
-        other_alerts = self.view.relisten.other_active_row_alerts(item) if self.view._queue_filter in ("all", "high") else 0
+        other_alerts = self.other_active_row_alerts(item) if self.view._queue_filter in ("all", "high") else 0
         other_badge = f"  ·  同行另有 {other_alerts} 项独立提示" if other_alerts > 0 else ""
         self.view.detail_title_label.setText(
             f"[{badge_prefix}] {item.title}  ({_fmt_ms_short(item.start_ms)} – {_fmt_ms_short(item.end_ms)}){other_badge}"
         )
         advisory = self.workspace.agent_advisories.get(item.item_id)
         details = [f"建议{review_method(item)} · {item.plain_reason}"]
-        row_seg = self.view.row_actions.editable_item_row(item)
+        row_seg = self.review_service.editable_item_row(item)
         if row_seg and row_seg.get("original_asr_text") and row_seg["original_asr_text"] != item.official_text:
             details.append(f"初识原文：{row_seg['original_asr_text']}")
-        if row_seg and (self.view.relisten.multipass_cache or self.view.relisten.persisted_relisten_cache):
-            resolved = self.view.relisten.resolve_multipass_for_row(item.row_index)
-            if resolved and self.view.relisten.cache_status_for_row(item.row_index, resolved[0][-1])[0]:
-                note = audio_observation(row_seg.get("original_subtitle"), resolved[1])
-                if note:
-                    details.append(note)
+        if row_seg:
+            note = self.relisten.quick_listen_note(item.row_index, row_seg.get("original_subtitle"))
+            if note:
+                details.append(note)
         if advisory:
             if advisory.get("suggestion", {}).get("kind") in ("split", "retime", "insert"):
                 details.append(self.view.tr("可在更多操作中预览时间轴建议"))
@@ -744,7 +758,7 @@ class ReviewInspector(QObject):
             self.view.gap_adopt_qwen_btn.setEnabled(bool(item.candidate_b_text))
             self.view.gap_adopt_qwen_btn.setToolTip(item.candidate_b_text or self.view.tr("Qwen3-ASR 无候选"))
 
-        comparing, cached_text = self.view.relisten.comparison_state(item, context)
+        comparing, cached_text = self.relisten.comparison_state(item, context)
         if comparing:
             self.view.compare_result_label.setText(self.view.tr("正在结合前后中文语境分析两版差异，请稍候…"))
         elif cached_text:
@@ -815,7 +829,7 @@ class ReviewInspector(QObject):
             can_adopt_advisory=bool(advisory and advisory["adoptable"]),
             can_unlock_advisory=bool(advisory and not advisory["adoptable"] and advisory.get("can_unlock_adopt")),
         )
-        self.view.relisten.render_multipass_panel(item, row_seg)
+        self.relisten.render_multipass_panel(item, row_seg)
         has_active_compare = comparing or bool(cached_text)
         self.view.compare_box.setVisible(has_active_compare or self.view.multipass_panel.isHidden())
 
@@ -852,7 +866,7 @@ class ReviewInspector(QObject):
         adv = self.workspace.agent_advisories.get(item.item_id, {})
         if adv.get("suggestion", {}).get("kind") in ("split", "retime", "insert"):
             preview = Action(FIF.CUT, self.view.tr("预览时间轴建议"), menu)
-            preview.triggered.connect(lambda: self.view.agent.preview_timed_advice(item.item_id))
+            preview.triggered.connect(lambda: self.agent.preview_timed_advice(item.item_id))
             menu.addAction(preview)
             added += 1
         if item.region_members:
@@ -863,37 +877,37 @@ class ReviewInspector(QObject):
                 added += 1
         if can_adopt_advisory:
             adopt = Action(FIF.ACCEPT, self.view.tr("采纳核查建议"))
-            adopt.triggered.connect(self.view.agent.adopt_selected_agent_advisory)
+            adopt.triggered.connect(self.agent.adopt_selected_agent_advisory)
             menu.addAction(adopt)
             added += 1
         elif can_unlock_advisory:
             adopt_prot = Action(FIF.ACCEPT, self.view.tr("确认覆盖受保护行并采纳建议"))
-            adopt_prot.triggered.connect(lambda _checked=False: self.view.agent.adopt_selected_agent_advisory(allow_protected=True))
+            adopt_prot.triggered.connect(lambda _checked=False: self.agent.adopt_selected_agent_advisory(allow_protected=True))
             menu.addAction(adopt_prot)
             added += 1
         if has_row and not show_multipass_primary:
             mp_act = Action(FIF.MICROPHONE, self.view.tr("千问快听此行"))
-            mp_act.triggered.connect(lambda _checked=False: self.view.relisten.start_inline_multipass_relisten(deep_whisper=False))
+            mp_act.triggered.connect(lambda _checked=False: self.relisten.start_inline_multipass_relisten(deep_whisper=False))
             menu.addAction(mp_act)
             added += 1
         if has_row:
             deep_act = Action(FIF.HEADPHONE, self.view.tr("深度补听（Whisper 扩窗）"))
-            deep_act.triggered.connect(lambda _checked=False: self.view.relisten.start_inline_multipass_relisten(deep_whisper=True))
+            deep_act.triggered.connect(lambda _checked=False: self.relisten.start_inline_multipass_relisten(deep_whisper=True))
             menu.addAction(deep_act)
             added += 1
             if item.end_ms - item.start_ms >= 2500:
                 split_act = Action(FIF.CUT, self.view.tr("智能拆句（按停顿自动拆行）"))
-                split_act.triggered.connect(self.view.relisten.start_auto_split_selected_cue)
+                split_act.triggered.connect(self.relisten.start_auto_split_selected_cue)
                 menu.addAction(split_act)
                 added += 1
         if has_any_text and not show_compare_primary:
             cmp_act = Action(FIF.LANGUAGE, self.view.compare_chinese_btn.text())
-            cmp_act.triggered.connect(self.view.relisten.compare_selected_item_in_chinese)
+            cmp_act.triggered.connect(self.relisten.compare_selected_item_in_chinese)
             menu.addAction(cmp_act)
             added += 1
         if has_row and self.model.rowCount() > 1:
             nb_act = Action(FIF.LINK, self.view.tr("连邻行一起重听"))
-            nb_act.triggered.connect(self.view.row_actions.retranscribe_neighbor_rows)
+            nb_act.triggered.connect(self.row_actions.retranscribe_neighbor_rows)
             menu.addAction(nb_act)
             added += 1
         if has_row:
@@ -902,16 +916,16 @@ class ReviewInspector(QObject):
             self.view._add_reopen_action(menu, [item.row_index])
             if not is_ignored:
                 ign_act = Action(FIF.MUTE, self.view.tr("标为免译/拟声"))
-                ign_act.triggered.connect(self.view.row_actions.ignore_selected_item_row)
+                ign_act.triggered.connect(self.row_actions.ignore_selected_item_row)
                 menu.addAction(ign_act)
                 added += 1
             flag_act = Action(FIF.FLAG, self.view.tr("标为待核对"))
-            flag_act.triggered.connect(self.view.row_actions.flag_selected_item_row)
+            flag_act.triggered.connect(self.row_actions.flag_selected_item_row)
             menu.addAction(flag_act)
             added += 1
             menu.addSeparator()
             del_act = Action(FIF.DELETE, self.view.tr("删掉此行（幻觉/无人声）"))
-            del_act.triggered.connect(self.view.row_actions.delete_selected_item_row)
+            del_act.triggered.connect(self.row_actions.delete_selected_item_row)
             menu.addAction(del_act)
             added += 1
         self.view.detail_more_btn.setVisible(added > 0)
@@ -922,7 +936,7 @@ class ReviewInspector(QObject):
         target = self.model._data.get(str(row + 1))
         if target:
             self.view._set_subtitle_table_visible(True)
-            self.view.row_actions.locate_subtitle_at(target["start_time"], row_hint=row)
+            self.row_actions.locate_subtitle_at(target["start_time"], row_hint=row)
 
     def mark_audit(self, item, expected, status):
         from app.core.subtitle_processor.review_detection import audit_key
@@ -939,7 +953,7 @@ class ReviewInspector(QObject):
         if self.view._selected_item is not item or row not in item.live_region_rows(self.model._data, include_frozen=True):
             return
         self.view._set_subtitle_table_visible(True)
-        self.view.row_actions.locate_subtitle_at(item.start_ms, row_hint=row)
+        self.row_actions.locate_subtitle_at(item.start_ms, row_hint=row)
 
     def show_queue_context_menu(self, pos) -> None:
         if self.view.is_processing:
@@ -947,7 +961,7 @@ class ReviewInspector(QObject):
         items = self.view._selected_queue_items()
         if not items:
             return
-        rows = self.editable_rows_from_items(items)
+        rows = self.review_service.editable_rows_from_items(items)
         corr_rows = [
             r for r in rows
             if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
@@ -968,7 +982,7 @@ class ReviewInspector(QObject):
             selected = items[0]
             if selected.row_index >= 0 and self.workspace.subtitle_path:
                 web_action = Action(FIF.LINK, self.view.tr("带本片背景联网核查该词…"))
-                web_action.triggered.connect(lambda: self.view.row_actions.research_term_from_row(selected.row_index))
+                web_action.triggered.connect(lambda: self.row_actions.research_term_from_row(selected.row_index))
                 menu.addAction(web_action)
             payload = [(it.row_index, "", it.start_ms, it.end_ms, "") for it in self.view._all_items
                        if it.row_index >= 0 and not it.is_dismissed]
@@ -985,14 +999,14 @@ class ReviewInspector(QObject):
                 FIF.ACCEPT,
                 self.view.tr(f"采用校正原文 ({len(corr_rows)})") if multi else self.view.tr("采用校正原文"),
             )
-            adopt_act.triggered.connect(self.view.row_actions.adopt_selected_queue_corrections)
+            adopt_act.triggered.connect(self.row_actions.adopt_selected_queue_corrections)
             menu.addAction(adopt_act)
 
             reject_act = Action(
                 FIF.CANCEL,
                 self.view.tr(f"拒绝校正原文 ({len(corr_rows)})") if multi else self.view.tr("拒绝校正原文"),
             )
-            reject_act.triggered.connect(self.view.row_actions.reject_selected_queue_corrections)
+            reject_act.triggered.connect(self.row_actions.reject_selected_queue_corrections)
             menu.addAction(reject_act)
 
         if note_rows:
@@ -1000,26 +1014,26 @@ class ReviewInspector(QObject):
                 FIF.CHECKBOX,
                 self.view.tr(f"标记为已复核 ({len(note_rows)})") if multi else self.view.tr("标记为已复核"),
             )
-            clear_act.triggered.connect(self.view.row_actions.clear_selected_queue_notes)
+            clear_act.triggered.connect(self.row_actions.clear_selected_queue_notes)
             menu.addAction(clear_act)
 
         if rows:
             rt_act = Action(FIF.SYNC, self.view.tr("重新翻译选中行") + suffix)
-            rt_act.triggered.connect(self.view.row_actions.retranslate_selected_queue_items)
+            rt_act.triggered.connect(self.row_actions.retranslate_selected_queue_items)
             menu.addAction(rt_act)
 
             mp_act = Action(FIF.MICROPHONE, self.view.tr("千问快听选中项") + suffix)
-            mp_act.triggered.connect(self.view.row_actions.retranscribe_selected_queue_items)
+            mp_act.triggered.connect(self.row_actions.retranscribe_selected_queue_items)
             menu.addAction(mp_act)
 
             menu.addSeparator()
 
             ign_act = Action(FIF.MUTE, self.view.tr("标为免译/拟声") + suffix)
-            ign_act.triggered.connect(self.view.row_actions.ignore_selected_queue_items)
+            ign_act.triggered.connect(self.row_actions.ignore_selected_queue_items)
             menu.addAction(ign_act)
 
             del_act = Action(FIF.DELETE, self.view.tr("删除选中字幕行") + suffix)
-            del_act.triggered.connect(self.view.row_actions.delete_selected_queue_items)
+            del_act.triggered.connect(self.row_actions.delete_selected_queue_items)
             menu.addAction(del_act)
 
         if dismissable:
@@ -1028,7 +1042,7 @@ class ReviewInspector(QObject):
                 FIF.CLOSE,
                 self.view.tr(f"忽略 / 保持现状 ({len(dismissable)})") if multi else self.view.tr("忽略 / 保持现状"),
             )
-            dis_act.triggered.connect(self.view.row_actions.dismiss_selected_queue_items)
+            dis_act.triggered.connect(self.row_actions.dismiss_selected_queue_items)
             menu.addAction(dis_act)
 
         if len(self.view._visible_items) >= 2:

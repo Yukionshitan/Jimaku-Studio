@@ -20,12 +20,15 @@ DELIVERY_FILTERS = {
 }
 
 
-def delivery_groups(page, selected=None):
+def delivery_groups(page, selected=None, *, complete=None):
     """Include both review scopes. Never feed display-only entries back to Agent export."""
     ws = page.workspace
     data = page.model._data
     language = page._agent_target_language()
-    queue = page._all_items if page._review_scope == "all" else ws.review_service.build_queue(scope="all")
+    queue = page._all_items if page._review_scope == "all" else complete
+    if queue is None:
+        # Direct menu actions may run outside a queue refresh.
+        queue = ws.review_service.build_queue(scope="all")
     summary = output_review_summary(page, queue=queue)
     rows = list(data.values())
     groups = {name: [] for name in DELIVERY_FILTERS}

@@ -178,7 +178,7 @@ class ReviewInspector(QObject):
             fold_acoustic_gaps=self.view.fold_acoustic_gaps_action.isChecked(),
         )
 
-    def populate_queue_table(self, *, preserve_selection=False, counts=None) -> None:
+    def populate_queue_table(self, *, preserve_selection=False, counts=None, complete=None) -> None:
         selected = {it.item_id for it in self.view._selected_queue_items()} if preserve_selection else set()
         scroll = self.view.queue_table.verticalScrollBar().value()
         has_scan = self.workspace.semantic_report is not None
@@ -246,7 +246,7 @@ class ReviewInspector(QObject):
         )
         delivery = self.view._queue_filter in DELIVERY_FILTERS
         if delivery:
-            _, groups = delivery_groups(self.view, self.view._queue_filter)
+            _, groups = delivery_groups(self.view, self.view._queue_filter, complete=complete)
             items = groups[self.view._queue_filter]
         else:
             items = self.filtered_items(display_items)

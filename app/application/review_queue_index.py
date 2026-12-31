@@ -1,4 +1,5 @@
 """Per-page review projection. Only independent text rows can use the short path."""
+from dataclasses import replace
 import os
 
 from app.core.subtitle_processor.review_policy import review_sort_key
@@ -28,28 +29,33 @@ class ReviewQueueIndex:
         return (scope, ws.project_generation, id(data), len(data), model.row_error_revision,
                 frozenset(ws.dismissed_review_ids), translated)
 
-    def refresh(self, scope, changed_rows=None, *, complete=None):
-        ws = self.service.workspace
-        if complete is not None or (ws.agent_advisories and scope != "all"):
-            self._baseline = None
-            self._items = ()
-            if complete is None:
-                complete = self.service.build_queue(scope="all")
-            return self.service.items_for_scope(complete, scope), complete
-
-        signature = self._signature(scope)
-        bounds = self._patch_bounds(changed_rows)
-        if signature is not None and signature == self._baseline and bounds is not None:
-            items = self._patch(scope, *bounds, translated=signature[-1])
+    def refresh(self, scope, changed_rows=None, *, complete=None, include_all=False):
+        """Reuse the live export snapshot and keep only safe incremental baselines."""
+        # Delivery filters and shared advisories need both tracks. Maintain a
+        # single index for the wider scope, then project it for the active tab.
+        needs_projection = scope != "all" and (include_all or bool(self.service.workspace.agent_advisories))
+        indexed_scope = "all" if needs_projection else scope
+        signature = self._signature(indexed_scope)
+        if complete is not None:
+            items = self.service.items_for_scope(complete, indexed_scope)
+        elif signature is not None and signature == self._baseline and (
+            bounds := self._patch_bounds(changed_rows)
+        ):
+            items = self._patch(indexed_scope, *bounds, translated=signature[-1])
             if self.shadow:
-                expected = self.service.build_queue(scope=scope)
+                expected = self.service.build_queue(scope=indexed_scope)
                 # Full equality also checks order, priority, category and evidence keys.
                 if items != expected:
                     raise AssertionError("incremental review queue differs from full rebuild")
         else:
-            items = self.service.build_queue(scope=scope)
+            items = self.service.build_queue(scope=indexed_scope)
         self._baseline = signature
         self._items = tuple(items) if signature is not None else ()
+        if needs_projection:
+            # The page annotates gap readings and advisory rows. Do not feed
+            # those display changes back into the full delivery snapshot.
+            scoped = self.service.items_for_scope(items, scope)
+            return [replace(item) for item in scoped], items
         return items, None
 
     def _patch_bounds(self, changed_rows):

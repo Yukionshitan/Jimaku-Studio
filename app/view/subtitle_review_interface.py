@@ -699,6 +699,7 @@ class SubtitleReviewInterface(QWidget):
         self._queue_refresh_pending = False
         self._all_items, complete = self._queue_index.refresh(
             self._review_scope, changed_rows, complete=complete,
+            include_all=self._queue_filter in DELIVERY_FILTERS,
         )
         self.agent.attach_gap_readings(self._all_items)
         self.agent.include_agent_advisories(complete)
@@ -715,7 +716,7 @@ class SubtitleReviewInterface(QWidget):
             if counts["untranslated"] > 0
             else self.tr("补翻未译行")
         )
-        self._populate_queue_table(preserve_selection=True, counts=counts)
+        self._populate_queue_table(preserve_selection=True, counts=counts, complete=complete)
 
     def _report_local_error(self, title: str, message: str, *, duration: int = 8000) -> None:
         self.task_progress.fail(title)
@@ -972,8 +973,10 @@ class SubtitleReviewInterface(QWidget):
     def _same_cause_repetition_dismissals(self):
         return self.inspector.same_cause_repetition_dismissals
 
-    def _populate_queue_table(self, *, preserve_selection=False, counts=None) -> None:
-        self.inspector.populate_queue_table(preserve_selection=preserve_selection, counts=counts)
+    def _populate_queue_table(self, *, preserve_selection=False, counts=None, complete=None) -> None:
+        self.inspector.populate_queue_table(
+            preserve_selection=preserve_selection, counts=counts, complete=complete,
+        )
 
     @staticmethod
     def _apply_priority_colors(cell: QTableWidgetItem, priority: str) -> None:

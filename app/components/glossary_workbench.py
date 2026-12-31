@@ -1007,6 +1007,9 @@ class GlossaryWorkbenchWidget(QWidget):
                     self.reload_context()
                 return
             if editing:
+                # The editor still refers to the old entry. Commit before replacing
+                # the list so the merge sees the user's latest text and decisions.
+                self.commit_rule_editor()
                 # Merge only suggestions into the draft. Keep the loaded revision
                 # so save() still catches intervening manual writes.
                 temp = deepcopy(self._ctx)
@@ -1461,8 +1464,11 @@ class GlossaryWorkbenchWidget(QWidget):
         self._extract_thread.start()
 
     def _research_texts(self):
-        return [str(r.get("original_subtitle") or "").strip() for r in self._workspace_rows()
-                if r.get("review_status") != "ignored" and r.get("original_subtitle")]
+        return [
+            text for row in self._workspace_rows()
+            if row.get("review_status") != "ignored"
+            and (text := str(row.get("original_subtitle") or "").strip())
+        ]
 
     def _on_web_result(self, result):
         from app.components.web_research_dialog import ResultDialog
@@ -1492,12 +1498,7 @@ class GlossaryWorkbenchWidget(QWidget):
 
     def extract_terms_now(self):
         self.commit_rule_editor()
-        rows = self._workspace_rows()
-        texts = [
-            str(r.get("original_subtitle") or "").strip()
-            for r in rows
-            if r.get("review_status") != "ignored" and str(r.get("original_subtitle") or "").strip()
-        ]
+        texts = self._research_texts()
         if not texts:
             InfoBar.warning(
                 self.tr("无法提取术语"),
@@ -1548,6 +1549,13 @@ class GlossaryWorkbenchWidget(QWidget):
 
     def _on_terms_extracted(self, entries: list, status: str, _fp: str):
         if self._ctx is None or not self._accept_extraction_update():
+            return
+        if self._extract_thread.texts != self._research_texts():
+            InfoBar.info(
+                self.tr("字幕原文已变化"),
+                self.tr("本次提取结果已丢弃，请按当前字幕重新提取。"),
+                duration=4000, parent=self,
+            )
             return
         if status == "failed":
             self._on_extract_error(self.tr("提取请求失败，请检查模型配置和运行日志后重试。"))

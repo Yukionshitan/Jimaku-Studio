@@ -57,19 +57,52 @@ class RuleTable(TableView):
         self._search_timer = QTimer(self, singleShot=True, interval=150)
         self._search_timer.timeout.connect(self.flush_search)
         self._query = ""
+        self._row_keys = []
+        self._dirty_rows = set()
+        self.source.itemChanged.connect(self._remember_edit)
 
-    def replace_rows(self, rows, render, query=""):
+    def _remember_edit(self, item):
+        # Editing whitespace can change the displayed text without changing
+        # the normalized rule. Refresh that row's tooltips and search data too.
+        if self._render is not None and item.column() in self.source.editable:
+            self._dirty_rows.add(item.row())
+
+    def sync_rows(self, entries, make_items, invalid, render, control_key, *, query=None):
+        """Keep model indexes stable when a stats update leaves the same rules in order."""
         self._render = None
         self._search_timer.stop()
         self._viewport_timer.stop()
-        self._mounted.clear()
-        self.source.setRowCount(0)
-        self._query = query
-        self.proxy.setFilterFixedString(query)
-        for row in rows:
-            self.source.appendRow(row)
+        if query is not None:
+            self._query = query
+        dark = DesignTokens.is_dark()
+        # Rule fields are scalars and tuples. The model retains each object
+        # in UserRole so equal, separately edited rules stay distinguishable.
+        keys = [(id(entry), tuple(vars(entry).values()), invalid.get(i, ""), dark)
+                for i, entry in entries]
+        rebuild = len(keys) != len(self._row_keys) or any(
+            new[0] != old[0] for new, old in zip(keys, self._row_keys)
+        )
+        if rebuild:
+            self._mounted.clear()
+            self.source.setRowCount(0)
+        self.proxy.setFilterFixedString(self._query)
+        for row, (i, entry) in enumerate(entries):
+            if not rebuild and row not in self._dirty_rows and keys[row] == self._row_keys[row]:
+                continue
+            items = make_items(entry, invalid.get(i, ""))
+            if rebuild:
+                self.source.appendRow(items)
+            else:
+                for col in self.source.editable:
+                    self.source.setItem(row, col, items[col])
+        self._dirty_rows.clear()
+        self._row_keys = keys
+        self._control_key = control_key
         self._render = render
         self._sync_viewport()
+
+    def _mounted_key(self, source_row):
+        return self._row_keys[source_row], self._control_key(source_row)
 
     def queue_search(self, text):
         self._query = text.strip().lower()
@@ -93,9 +126,13 @@ class RuleTable(TableView):
         if not self.isVisible():
             first, last = 0, min(0, self.rowCount() - 1)
         visible = set(range(first, last + 1))
-        for key, index in list(self._mounted.items()):
+        for key, (index, previous) in list(self._mounted.items()):
             if index.isValid() and index.row() in visible:
                 visible.remove(index.row())
+                current = self._mounted_key(key)
+                if previous != current:
+                    self._mounted[key] = (index, current)
+                    self._render(index.row(), key)
                 continue
             if index.isValid():
                 for col in range(self.proxy.columnCount()):
@@ -105,7 +142,7 @@ class RuleTable(TableView):
         for row in sorted(visible):
             index = self.proxy.index(row, 1)
             source_row = self.proxy.mapToSource(index).row()
-            self._mounted[source_row] = QPersistentModelIndex(index)
+            self._mounted[source_row] = (QPersistentModelIndex(index), self._mounted_key(source_row))
             self._render(row, source_row)
 
     def scrollContentsBy(self, dx, dy):

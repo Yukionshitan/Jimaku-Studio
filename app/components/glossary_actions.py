@@ -107,9 +107,20 @@ class GlossaryRuleController(QObject):
                     matches_lang=matches_lang, glossary_on=glossary_on,
                 )
 
-            rows = (glossary_items(entry, self.stats.invalid_glossary_rows.get(i, ""), self.view.tr)
-                    for i, entry in entries)
-            table.replace_rows(rows, render, query)
+            target_language = self.view._default_target_language()
+
+            def control_key(source):
+                index, _ = entries[source]
+                return (
+                    index, self.view._compact, self.view._using_global_scope, has_ws_rows,
+                    matches_lang, glossary_on, target_language,
+                    self.stats.by_index.get(index), self.stats.translated_hits.get(index, 0),
+                )
+
+            table.sync_rows(
+                entries, lambda entry, error: glossary_items(entry, error, self.view.tr),
+                self.stats.invalid_glossary_rows, render, control_key, query=query,
+            )
             self.update_glossary_empty()
         finally:
             self.view._loading_ui = False
@@ -338,9 +349,16 @@ class GlossaryRuleController(QObject):
             def render(row, source):
                 render_dnt_controls(self.view, row, entries[source], source, total_ws=total_ws, dnt_on=dnt_on)
 
-            rows = (dnt_items(entry, self.stats.invalid_dnt_rows.get(i, ""), self.view.tr)
-                    for i, entry in enumerate(entries))
-            table.replace_rows(rows, render)
+            def control_key(source):
+                return (
+                    self.view._compact, self.view._using_global_scope, total_ws,
+                    dnt_on, self.stats.dnt_hits.get(source, ()),
+                )
+
+            table.sync_rows(
+                list(enumerate(entries)), lambda entry, error: dnt_items(entry, error, self.view.tr),
+                self.stats.invalid_dnt_rows, render, control_key,
+            )
         finally:
             self.view._loading_ui = False
 

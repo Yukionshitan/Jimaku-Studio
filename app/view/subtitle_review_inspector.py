@@ -10,6 +10,7 @@ from PyQt5.QtGui import QBrush
 from PyQt5.QtWidgets import QTableWidgetItem
 from qfluentwidgets import Action, FluentIcon as FIF, RoundMenu
 
+from app.common.config import cfg
 from app.components.page_style import DesignTokens
 from app.components.review_delivery_filters import DELIVERY_FILTERS, delivery_groups
 from app.components.review_queue_table import _fmt_ms_short, render_queue_rows
@@ -20,24 +21,28 @@ from app.core.subtitle_processor.review_assistant import (
     CATEGORY_RECOGNITION,
     CATEGORY_TRANSLATION,
     PRIORITY_HIGH,
-    PRIORITY_LABELS,
     PRIORITY_LOW,
-    PRIORITY_MEDIUM,
     ReviewQueueItem,
     comparison_context,
     effective_char_count,
 )
 from app.core.subtitle_processor.review_policy import (
+    REVIEW_TIER_LABELS,
+    classify_review_tier,
+    TIER_INFO,
+    TIER_MUST_FIX,
+    TIER_SUGGEST_REVIEW,
     deduplicate_row_alerts,
     filter_review_items,
     review_method,
+    summarize_review_tiers,
 )
 
 
-_PRIORITY_TONES = {
-    PRIORITY_HIGH: "danger",
-    PRIORITY_MEDIUM: "warning",
-    PRIORITY_LOW: "neutral",
+_TIER_TONES = {
+    TIER_MUST_FIX: "danger",
+    TIER_SUGGEST_REVIEW: "warning",
+    TIER_INFO: "success",
 }
 
 if TYPE_CHECKING:
@@ -294,16 +299,16 @@ class ReviewInspector(QObject):
                 self.view.queue_summary_label.setText(
                     self.view.tr(f"{fname}：显示 {len(items)} 项（其中高优先 {vis_high_cnt} 项 · 支持多选或「仅看高优先」）")
                 )
-        elif high_cnt > 0:
+        elif active_items:
             fold_hint = f" · 已折叠 {low_folded} 项低风险" if (low_folded and self.view.hide_low_risk_checkbox.isChecked()) else ""
             if acoustic_count and self.view.fold_acoustic_gaps_action.isChecked():
                 fold_hint += " · 未复听空档见「漏句候选」"
-            self.view.queue_summary_label.setText(
-                self.view.tr(f"高优先待核查 {high_cnt} 项{fold_hint}")
+            tier_counts = summarize_review_tiers(active_items)
+            tier_hint = (
+                f"（🔴 {tier_counts[TIER_MUST_FIX]} · 🟠 {tier_counts[TIER_SUGGEST_REVIEW]} · 🟢 {tier_counts[TIER_INFO]}）"
             )
-        elif active_items:
             self.view.queue_summary_label.setText(
-                self.view.tr(f"无高优先异常 · 另有 {len(active_items)} 项常规/低风险提示")
+                self.view.tr(f"待核查 {len(active_items)} 项 {tier_hint}{fold_hint}")
             )
         else:
             self.view.queue_summary_label.setText(
@@ -364,8 +369,8 @@ class ReviewInspector(QObject):
             self.view._update_inspector(None)
 
     @staticmethod
-    def apply_priority_colors(cell: QTableWidgetItem, priority: str) -> None:
-        palette = DesignTokens.semantic(_PRIORITY_TONES.get(priority, "neutral"))
+    def apply_priority_colors(cell: QTableWidgetItem, tier: str) -> None:
+        palette = DesignTokens.semantic(_TIER_TONES.get(tier, "neutral"))
         cell.setForeground(QBrush(palette["text"]))
         cell.setBackground(QBrush(palette["bg"]))
 
@@ -670,6 +675,10 @@ class ReviewInspector(QObject):
             self.view.context_next_label.setText(self.view.tr("后一句：—"))
             self.view.gap_editor_row.hide()
             self.view.multipass_panel.hide()
+            if hasattr(self.view, "waveform_timeline"):
+                self.view.waveform_timeline.clear_cue()
+                self.view.waveform_timeline.setVisible(False)
+            self._waveform_binding = None
             self.view.compare_box.show()
             self.view.compare_result_label.setText(
                 self.view.tr("选中任意字幕行或核查项后，可点「千问快听」或「中文对比」辅助判断；核查清单支持 Ctrl / Shift 多选批量处理。")
@@ -691,7 +700,7 @@ class ReviewInspector(QObject):
                 btn.hide()
             return
 
-        badge_prefix = "手动复查" if item.source == "manual" else PRIORITY_LABELS.get(item.priority, item.priority)
+        badge_prefix = REVIEW_TIER_LABELS[classify_review_tier(item)]
         other_alerts = self.other_active_row_alerts(item) if self.view._queue_filter in ("all", "high") else 0
         other_badge = f"  ·  同行另有 {other_alerts} 项独立提示" if other_alerts > 0 else ""
         self.view.detail_title_label.setText(
@@ -789,6 +798,81 @@ class ReviewInspector(QObject):
         show_compare_primary = has_any_text and (has_pair or is_gap or not has_note)
 
         self.view.detail_audition_btn.setVisible(True)
+        if hasattr(self.view, "waveform_timeline"):
+            if has_row and row_seg is not None:
+                from app.core.bk_asr.audio_clips import extract_window_peaks, resolve_project_audio
+                from app.core.bk_asr.vocal_separator import _project_audio
+
+                s_ms = int(row_seg.get("start_time", item.start_ms))
+                e_ms = int(row_seg.get("end_time", item.end_ms))
+                pad_ms = 1500 if self.view.context_preview_checkbox.isChecked() else 500
+                sub_path = getattr(self.view.workspace, "subtitle_path", None)
+                med_path = self.workspace.project_service.resolve_media_path(persist_to_workspace=False)
+                audio_key = (
+                    getattr(self.workspace, "project_generation", 0),
+                    str(sub_path or ""),
+                    str(med_path or ""),
+                    str(getattr(cfg, "vocal_separation_mode", None).value if hasattr(cfg, "vocal_separation_mode") else ""),
+                )
+                cached_audio = getattr(self, "_waveform_audio_cache", None)
+                if cached_audio is not None and cached_audio[0] == audio_key:
+                    audio_src, peaks_cache, media_fp = cached_audio[1]
+                else:
+                    audio_src = resolve_project_audio(sub_path, med_path)
+                    peaks_cache = None
+                    media_fp = ""
+                    if sub_path and med_path and audio_src and audio_src.audio_track == "original":
+                        try:
+                            audio_folder, media_fp = _project_audio(str(sub_path), str(med_path))
+                            peaks_cache = audio_folder / "peaks.json"
+                        except Exception:
+                            peaks_cache = None
+                    self._waveform_audio_cache = (audio_key, (audio_src, peaks_cache, media_fp))
+                peaks = (
+                    extract_window_peaks(
+                        audio_src.path,
+                        max(0, s_ms - pad_ms),
+                        e_ms + pad_ms,
+                        cache_path=peaks_cache, media_fingerprint=media_fp,
+                    )
+                    if audio_src is not None
+                    else []
+                )
+                row_idx = item.row_index if item.row_index is not None else -1
+                min_s = None
+                max_e = None
+                if row_idx > 0:
+                    prev_seg = self.model._data.get(str(row_idx))
+                    if isinstance(prev_seg, dict):
+                        prev_end = int(prev_seg.get("end_time", 0))
+                        if prev_end <= s_ms:
+                            min_s = prev_end
+                if 0 <= row_idx < self.model.rowCount() - 1:
+                    next_seg = self.model._data.get(str(row_idx + 2))
+                    if isinstance(next_seg, dict):
+                        next_start = int(next_seg.get("start_time", e_ms))
+                        if next_start >= e_ms:
+                            max_e = next_start
+                self._waveform_binding = (
+                    getattr(self.workspace, "project_generation", 0),
+                    row_idx,
+                    str(row_seg.get("segment_id") or ""),
+                )
+                self.view.waveform_timeline.set_cue(
+                    s_ms,
+                    e_ms,
+                    pad_ms=pad_ms,
+                    min_start_ms=min_s,
+                    max_end_ms=max_e,
+                    peaks=peaks,
+                )
+                self.view.waveform_timeline.setVisible(True)
+                if audio_src and not peaks:
+                    self.view.waveform_timeline.request_audio_window(audio_src.path)
+            else:
+                self._waveform_binding = None
+                self.view.waveform_timeline.clear_cue()
+                self.view.waveform_timeline.setVisible(False)
         self.view.gap_add_translate_btn.setVisible(is_gap)
         self.view.gap_add_only_btn.setVisible(is_gap)
         self.view.detail_adopt_btn.setVisible(has_corr)

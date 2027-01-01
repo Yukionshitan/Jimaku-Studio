@@ -224,7 +224,7 @@ class FastQwenRelistenTests(unittest.TestCase):
 
 class RefinerAndGlossaryNoiseTests(unittest.TestCase):
     def test_refiner_v9_heals_midword_kanji_compound_and_geminate_adverb_chops(self):
-        self.assertEqual(REFINER_VERSION, "ja-refiner-v9")
+        self.assertEqual(REFINER_VERSION, "ja-refiner-v10")
         refiner = JapaneseSegmentRefiner(max_chars=30)
         cues = [
             ASRDataSeg("すごい反", 1000, 1600),

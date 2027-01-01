@@ -73,6 +73,7 @@ class SubtitleOptimizer:
         self.do_not_translate_rules: List[Any] = list(do_not_translate_rules or ())
         self._base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
+        self.timeout = timeout
         self._init_client()
         self._stop_event = threading.Event()
         self._rate_limiter = RateLimitRegistry.get_bucket(
@@ -86,13 +87,15 @@ class SubtitleOptimizer:
         self.model = model
         self.custom_prompt = custom_prompt
         self.temperature = temperature
-        self.timeout = timeout
         self.retry_times = retry_times
         self.is_running = True
         self.update_callback = update_callback
         self.skip_keys: Set[str] = {str(k) for k in (skip_keys or ())}
         self.skip_failed = bool(skip_failed)
-        self.use_cache = bool(use_cache)
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+        self.use_cache = bool(use_cache) and not (
+            is_local_cli_url(self._base_url) and not str(model or "").strip()
+        )
         self.skipped_rows: List[RowFailure] = []
         self._skip_lock = threading.Lock()
         self._init_thread_pool()
@@ -107,8 +110,17 @@ class SubtitleOptimizer:
 
     def _init_client(self):
         """初始化OpenAI客户端"""
+        from app.core.subtitle_processor.local_cli import is_local_cli_url
+
         self._base_url, self._api_key = normalize_llm_credentials(self._base_url, self._api_key)
-        self.client = OpenAI(base_url=self._base_url, api_key=self._api_key, max_retries=0)
+        client_kwargs: Dict[str, Any] = dict(
+            base_url=self._base_url,
+            api_key=self._api_key,
+            max_retries=0,
+        )
+        if is_local_cli_url(self._base_url):
+            client_kwargs["timeout"] = self.timeout
+        self.client = OpenAI(**client_kwargs)
 
     def _init_thread_pool(self):
         """初始化线程池"""
@@ -409,12 +421,13 @@ class SubtitleOptimizer:
             )
         else:
             # 仅完整通过校验时写入缓存，避免污染后续运行
-            self.cache_manager.set_llm_result(
-                cache_key,
-                json.dumps(aligned_active, ensure_ascii=False),
-                self.model,
-                **cache_params,
-            )
+            if self.use_cache:
+                self.cache_manager.set_llm_result(
+                    cache_key,
+                    json.dumps(aligned_active, ensure_ascii=False),
+                    self.model,
+                    **cache_params,
+                )
 
         return {
             k: (subtitle_chunk[k] if k in self.skip_keys else aligned_active[k])

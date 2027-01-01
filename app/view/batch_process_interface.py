@@ -542,6 +542,9 @@ class BatchProcessInterface(QWidget):
             if task.error_message:
                 label = "待审校 · 需重新确认"
                 lines.insert(0, task.error_message)
+            if getattr(task, "verification_pending", False):
+                label = "待审校 · 原声待核验"
+                lines.append("请打开字幕审校，等待原声核验更新后再继续。")
             status_item.setText(self.tr(label))
             if risks:
                 lines.append(f"高风险幻觉待确认：第 {', '.join(risks[:12])} 行")
@@ -632,6 +635,8 @@ class BatchProcessInterface(QWidget):
             task = self.batch_thread.current_tasks.get(file_path)
             if notify and task is not None and task.error_message:
                 InfoBar.warning(self.tr("无法继续合成"), task.error_message, duration=4500, parent=self)
+            elif notify and task is not None and getattr(task, "verification_pending", False):
+                InfoBar.warning("原声待核验", "请打开字幕审校，等待原声核验更新后再继续。", duration=4500, parent=self)
             elif notify and task is not None and task.hallucination_rows:
                 InfoBar.warning("仍有疑似幻觉待确认", "双击打开审校，点「保存并继续此批量任务」集中处理。",
                                 duration=4500, parent=self)
@@ -801,6 +806,7 @@ class BatchProcessInterface(QWidget):
                 "untranslated_rows": list(task.untranslated_rows),
                 "stale_rows": list(task.stale_rows),
                 "hallucination_rows": list(task.hallucination_rows),
+                "verification_pending": task.verification_pending,
                 "review_rows": list(task.review_rows),
                 "error": task.error_message,
                 "subtitle_config": subtitle,
@@ -854,6 +860,7 @@ class BatchProcessInterface(QWidget):
                     task.untranslated_rows = list(entry.get("untranslated_rows") or [])
                     task.stale_rows = list(entry.get("stale_rows") or [])
                     task.hallucination_rows = list(entry.get("hallucination_rows") or [])
+                    task.verification_pending = bool(entry.get("verification_pending"))
                     task.review_rows = list(entry.get("review_rows") or [])
                     task.error_message = str(entry.get("error") or "")
                     if entry.get("subtitle_config"):

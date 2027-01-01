@@ -4,7 +4,11 @@ from PyQt5.QtWidgets import QTableWidgetItem
 
 from app.components.page_style import mono_font
 from app.core.subtitle_processor.review_assistant import PRIORITY_LABELS
-from app.core.subtitle_processor.review_policy import review_method
+from app.core.subtitle_processor.review_policy import (
+    REVIEW_TIER_LABELS,
+    classify_review_tier,
+    review_method,
+)
 
 
 def _fmt_ms_short(ms: int) -> str:
@@ -33,16 +37,19 @@ def render_queue_rows(table, items, previous_keys, *, prev_id, prev_visual_row,
                 restore_row = r
             method = review_method(item)
             has_seg = bool(item.segment_id)
-            key = (item.priority, item.start_ms, item.end_ms, item.title, item.plain_reason,
+            tier = classify_review_tier(item)
+            key = (tier, item.priority, item.start_ms, item.end_ms, item.title, item.plain_reason,
                    item.source, has_seg, method, item.official_text, item.translated_text,
                    item.candidate_a_text, item.candidate_b_text, item.candidate_b_label,
                    item.candidate_b_is_correction)
             render_keys.append(key)
             if r < len(previous_keys) and previous_keys[r] == key:
                 continue
-            prio_cell = QTableWidgetItem("记录" if item.source == "receipt" else PRIORITY_LABELS.get(item.priority, item.priority))
+            label = REVIEW_TIER_LABELS[tier]
+            prio_cell = QTableWidgetItem("记录" if item.source == "receipt" else label.split(" ", 1)[-1])
             prio_cell.setTextAlignment(Qt.AlignCenter)
-            apply_colors(prio_cell, item.priority)
+            prio_cell.setToolTip(f"{label} · {PRIORITY_LABELS.get(item.priority, item.priority)}")
+            apply_colors(prio_cell, tier)
             table.setItem(r, 0, prio_cell)
 
             ts_cell = QTableWidgetItem("—" if item.source == "receipt" and not has_seg else _fmt_ms_short(item.start_ms))

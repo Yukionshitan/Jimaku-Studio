@@ -26,6 +26,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -47,7 +48,9 @@ from app.core.bk_asr.asr_evidence import (
     cue_for_words,
     unique_word_owners,
 )
-from app.core.bk_asr.audio_clips import is_pcm16_mono, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
+from app.core.bk_asr.audio_clips import (
+    extract_pcm16_batch, is_pcm16_mono, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16,
+)
 from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.hallucination_phrases import (
     has_garbled_unicode,
@@ -68,8 +71,8 @@ logger = setup_logger("asr_verifier")
 
 SHADOW_VERIFIER_SCHEMA_VERSION = 1
 ASR_VERIFIER_VERSION = "asr-verifier-v1-shadow"
-# v8: distinguish missing secondary results from completed empty readings.
-DETECTOR_POLICY_VERSION = "v8"
+# v10: independently check speech windows left behind by filtered cues.
+DETECTOR_POLICY_VERSION = "v10"
 
 _SINGLE_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}")
 _PHRASE_REPEAT_RE = re.compile(r"(?:(.{1,4})\1{3,}|(.{4,24}?)\2{2,})")
@@ -483,9 +486,54 @@ class AnomalyDetector:
             # 2. recognition_error: repetition, hallucination, weak_speech, language
             phrase_catalog = load_phrase_catalog(track.language or track.detected_language or "")
             raw_seg_by_idx = {s.raw_seg_index: s for s in track.raw_evidence.raw_segments}
-            is_ja = (track.language or track.detected_language or "ja").lower().startswith("ja")
+            language = (track.language or "").lower()
+            if language in ("", "auto"):
+                language = track.detected_language or "ja"
+            is_ja = language.lower().startswith("ja")
 
             cues = track.subtitle_projection.cues
+            # These are separate hypotheses, never new subtitle text. Skip intervals
+            # already filled in the production projection or covered by a tighter gap.
+            for item in track.derived_verification.decisions:
+                filtered = item.get("decision") == "filtered"
+                if not is_ja or not (filtered or (item.get("kind") == "whisper_gap_recovery"
+                                                  and item.get("decision") == "review_gap")):
+                    continue
+                start, end = item.get("start_ms"), item.get("end_ms")
+                if (not isinstance(start, int) or not isinstance(end, int) or start < 0
+                        or not 320 <= end - start <= (6500 if filtered else 3000)
+                        or (track.audio_duration_ms and end > track.audio_duration_ms)
+                        or any(c.start_ms < end and c.end_ms > start for c in cues)):
+                    continue
+                # Keep the rejected transcript out of both candidate text and prompts.
+                if filtered and not any(
+                    min(end, span["end_ms"]) - max(start, span["start_ms"]) >= min(600, (end - start) // 2)
+                    for span in (resolved_vad or ())
+                    if isinstance(span.get("start_ms"), int) and isinstance(span.get("end_ms"), int)
+                ):
+                    continue
+                # Prefer the local word interval over a broad VAD hole for the same utterance.
+                candidates[:] = [c for c in candidates if not (
+                    c.error_category == "missing_speech"
+                    and min(c.end_ms, end) - max(c.start_ms, start) >= .5 * (end - start)
+                    and c.end_ms - c.start_ms <= end - start + 1200
+                )]
+                orig_m = _measure_open_wav_acoustics(orig_audio, start, end) if orig_audio is not None else {}
+                vocal_m = _measure_open_wav_acoustics(vocal_audio, start, end) if vocal_audio is not None else {}
+                candidates.append(AnomalyCandidate(
+                    candidate_id=f"cand-whisper-gap-{start}-{end}", suspect_type="gap",
+                    error_category="missing_speech", start_ms=start, end_ms=end,
+                    gap_id=f"shadow-gap-{start}-{end}", reason_codes=(
+                        ["filtered_speech_review"] if filtered else ["whisper_gap_review"]
+                    ),
+                    audio_source="vocal_only" if vocal_audio else "original",
+                    acoustic_metrics=vocal_m if (vocal_audio and not orig_audio) else orig_m,
+                    vocal_metrics=vocal_m,
+                    needs_secondary_decode=True,
+                ))
+                telemetry["missing_speech_checked"] = True
+                metric = "filtered_speech_targets" if filtered else "whisper_gap_targets"
+                telemetry[metric] = telemetry.get(metric, 0) + 1
             repeated = set()
             for left, middle, right in zip(cues, cues[1:], cues[2:]):
                 norm = normalize_asr_text(middle.text)
@@ -700,14 +748,17 @@ class AnomalyDetector:
                         continue
 
                 # 2d. Weak speech (low mean word probability, suppressing routine short backchannels)
-                if mean_prob is not None and mean_prob < cfg.weak_speech_mean_prob_threshold:
+                weak_word_count = sum(1 for p in probs if p < 0.35)
+                weak_run = (is_ja and mean_prob is not None and mean_prob < .60
+                            and weak_word_count >= 2 and 3 <= len(norm_text) <= 32
+                            and 400 <= cue_dur_ms <= 6500 and not _PURE_FILLER_RE.fullmatch(norm_text))
+                if mean_prob is not None and (mean_prob < cfg.weak_speech_mean_prob_threshold or weak_run):
                     is_routine_backchannel = (
                         norm_text in _COMMON_BACKCHANNEL_NORMS
                         and not (mean_prob < 0.20 and cue_dur_ms >= 4000)
                     ) or (
                         len(norm_text) <= 2 and mean_prob >= 0.25 and cue_dur_ms < 3000
                     )
-                    weak_word_count = sum(1 for p in probs if p < 0.35)
                     passes_weak_floor = (
                         mean_prob < min(cfg.weak_speech_mean_prob_threshold, 0.38)
                         or weak_word_count >= 2
@@ -724,7 +775,7 @@ class AnomalyDetector:
                                 segment_id=cue.segment_id or None,
                                 cue_index=cue.cue_index,
                                 source_word_ids=list(cue.source_word_ids),
-                                reason_codes=["low_mean_word_probability"],
+                                reason_codes=["low_mean_word_probability"] + (["weak_word_run"] if weak_run else []),
                                 audio_source=cue_audio_source,
                                 acoustic_metrics=orig_m,
                                 vocal_metrics=vocal_m,
@@ -800,9 +851,12 @@ def _secondary_targets(candidates, limit):
         return eligible
     # Prefer the best quiet/intra-cue candidates while preserving category coverage.
     priority = [c for c in eligible if "weak_repeated_short" in c.reason_codes
+                or "whisper_gap_review" in c.reason_codes or "filtered_speech_review" in c.reason_codes
                 or "relative_activity" in c.reason_codes or "gap_intra_cue" in c.reason_codes
                 or (c.error_category == "alignment_anomaly" and c.end_ms - c.start_ms >= 3000)]
-    priority.sort(key=lambda c: ("weak_repeated_short" not in c.reason_codes,
+    priority.sort(key=lambda c: ("filtered_speech_review" not in c.reason_codes,
+                                 "whisper_gap_review" not in c.reason_codes,
+                                 "weak_repeated_short" not in c.reason_codes,
                                  -c.acoustic_metrics.get("relative_score", 0), c.start_ms))
     head = priority[:max(1, limit // 2)]
     picked = {c.candidate_id for c in head}
@@ -861,28 +915,54 @@ class Qwen3ASRLocalVerifier:
             manifest_rows: List[Dict[str, Any]] = []
             idx_to_cand: Dict[int, AnomalyCandidate] = {}
 
-            with wave.open(str(wav_path), "rb") as audio:
-                if not is_pcm16_mono(audio):
-                    logger.warning("Qwen3ASRLocalVerifier 需要 16kHz 单声道 16-bit PCM WAV：%s", wav_path)
-                    return {}
-
-                for idx, cand in enumerate(targets):
-                    check_cancelled()
-                    pad = config.clip_pad_ms
-                    s_ms = max(0, cand.start_ms - pad)
-                    e_ms = max(s_ms + 300, cand.end_ms + pad)
-                    pcm = read_pcm16(audio, s_ms, e_ms)
-                    if len(pcm) < 1600:  # <100ms
-                        continue
-                    clip_path = folder / f"clip_{idx:04d}.wav"
-                    write_pcm16(clip_path, normalize_pcm16_bounded(pcm))
-                    manifest_rows.append(
-                        {"index": idx, "path": str(clip_path), "whisper": cand.primary_text}
+            # Reuse PCM tracks. For original videos seek only the selected short
+            # ranges and keep the same normalization as the separated-track path.
+            def add(idx, pcm):
+                cand = targets[idx]
+                if len(pcm) < 1600:
+                    # Genuinely <100ms / EOF clip: mark completed as empty rather than
+                    # leaving secondary_pending stuck forever on every reload.
+                    results[cand.candidate_id] = SecondaryVerificationResult(
+                        candidate_id=cand.candidate_id,
+                        secondary_text="",
+                        secondary_kana="",
+                        primary_kana="",
+                        secondary_language="",
+                        reading_similarity=None,
+                        backend="qwen3-asr-local",
                     )
-                    idx_to_cand[idx] = cand
+                    return
+                clip_path = folder / f"clip_{idx:04d}.wav"
+                write_pcm16(clip_path, normalize_pcm16_bounded(pcm))
+                manifest_rows.append({"index": idx, "path": str(clip_path), "whisper": cand.primary_text})
+                idx_to_cand[idx] = cand
+
+            clips = []
+            for idx, cand in enumerate(targets):
+                pad = max(config.clip_pad_ms, 320) if "whisper_gap_review" in cand.reason_codes else config.clip_pad_ms
+                start = max(0, cand.start_ms - pad)
+                clips.append((start, max(start + 300, cand.end_ms + pad), folder / f"source_{idx}.wav"))
+            try:
+                direct = False
+                if wav_path.suffix.lower() == ".wav":
+                    with wave.open(str(wav_path), "rb") as audio:
+                        direct = is_pcm16_mono(audio)
+                        if direct:
+                            for idx, (start, end, _) in enumerate(clips):
+                                check_cancelled()
+                                add(idx, read_pcm16(audio, start, end))
+                if not direct:
+                    for offset in range(0, len(clips), 6):
+                        group = clips[offset:offset + 6]
+                        extract_pcm16_batch(wav_path, group, fine_seek=True)
+                        for idx, (_, _, path) in enumerate(group, offset):
+                            with wave.open(str(path), "rb") as audio:
+                                add(idx, read_pcm16(audio))
+            except (OSError, subprocess.SubprocessError, wave.Error, EOFError):
+                logger.warning("部分复听音频未能提取，未完成片段留待重试", exc_info=True)
 
             if not manifest_rows:
-                return {}
+                return results
 
             self._runner.model_dir = self.model_dir
             raw_rows = self._runner.run_manifest(
@@ -954,6 +1034,14 @@ def _is_non_substantive_qwen(text: str, *, vocal_rms_db: Optional[float] = None)
     return False, ""
 
 
+def gap_reading_rejection(text, *, vocal_rms_db=None, min_chars=ASRVerifierConfig.qwen_confirm_min_chars):
+    """One confidence rule for both the background verifier and subsequent quick listens."""
+    non_sub, reason = _is_non_substantive_qwen(text, vocal_rms_db=vocal_rms_db)
+    if non_sub:
+        return reason
+    return "qwen_too_short" if len(normalize_asr_text(text)) < min_chars else ""
+
+
 class VerificationDecisionEngine:
     """Stage 3: Deterministic Shadow Mode decision engine separating all 3 error categories."""
 
@@ -997,12 +1085,12 @@ class VerificationDecisionEngine:
                     decision = "shadow_logged"
                     reasons.append("secondary_not_run")
                 else:
-                    non_sub, sub_reason = _is_non_substantive_qwen(
-                        sec_text, vocal_rms_db=cand.vocal_metrics.get("rms_db")
+                    sub_reason = gap_reading_rejection(
+                        sec_text, vocal_rms_db=cand.vocal_metrics.get("rms_db"), min_chars=cfg.qwen_confirm_min_chars
                     )
-                    if non_sub or len(normalize_asr_text(sec_text)) < cfg.qwen_confirm_min_chars:
+                    if sub_reason:
                         decision = "shadow_noise_suppressed"
-                        reasons.append(sub_reason or "qwen_too_short")
+                        reasons.append(sub_reason)
                     else:
                         decision = "shadow_candidate_missing"
                         reasons.append("qwen_speech_confirmed")
@@ -1030,6 +1118,14 @@ class VerificationDecisionEngine:
                         else:
                             decision = "shadow_candidate_recognition_error"
                             reasons.append(sub_reason or "qwen_empty_on_suspect_cue")
+                    elif ("weak_word_run" in reasons and sim is not None
+                          and cfg.qwen_agree_similarity <= sim < 1.0
+                          and normalize_asr_text(cand.primary_text) != normalize_asr_text(sec_text)):
+                        # A single disputed mora in a short weak phrase can still
+                        # score highly because the surrounding words match.
+                        decision = "shadow_candidate_recognition_error"
+                        suspect_type = "disagreement"
+                        reasons.append(f"weak_reading_diff_sim_{sim:.2f}")
                     elif sim is not None and sim >= cfg.qwen_agree_similarity:
                         decision = "shadow_confirmed_ok"
                         reasons.append(f"qwen_agrees_sim_{sim:.2f}")
@@ -1208,6 +1304,8 @@ class ASRVerifierReport:
         return compute_config_hash((
             track.raw_evidence.raw_evidence_digest, track.derived_verification.effective_word_ids,
             track.derived_verification.filter_status, track.language, track.detected_language,
+            [d for d in track.derived_verification.decisions
+             if d.get("kind") == "whisper_gap_recovery" or d.get("decision") == "filtered"],
         ))
 
     def _matches_inputs(self, track: ASREvidenceTrack) -> bool:
@@ -1456,6 +1554,7 @@ class ASRVerifier:
         gap_records: Optional[Sequence[Dict[str, Any]]] = None,
         run_secondary: bool = True,
         targeted_only: bool = False,
+        secondary_media_path: Optional[str | Path] = None,
         retry_report: Optional[ASRVerifierReport] = None,
         revision_number: int = 1,
     ) -> ASRVerifierReport:
@@ -1477,13 +1576,33 @@ class ASRVerifier:
         if telemetry["secondary_available"]:
             targets = candidates
             if targeted_only:
+                # Bound additional work separately so a noisy film cannot crowd out
+                # existing alignment and acoustic checks. No second full-file decode.
+                lang = (track.language or "").lower()
+                if lang in ("", "auto"):
+                    lang = (track.detected_language or "ja").lower()
+                weak = [c for c in candidates if (
+                    lang.startswith("ja")
+                    and {"whisper_gap_review", "filtered_speech_review", "low_mean_word_probability"}.intersection(c.reason_codes)
+                    and not _PURE_FILLER_RE.fullmatch(normalize_asr_text(c.primary_text))
+                    and c.end_ms - c.start_ms <= 6500 and "weak_repeated_short" not in c.reason_codes
+                )]
+                weak_limit = min(12, max(2, (int(track.audio_duration_ms or 0) + 89999) // 90000))
+                weak = _secondary_targets(weak, min(weak_limit, self.config.max_decode_clips))
                 targets = [c for c in candidates if (
                     {"relative_activity", "gap_vad_blind_acoustic", "gap_intra_cue", "weak_repeated_short"}
                     .intersection(c.reason_codes)
                     or c.error_category == "missing_speech" and c.end_ms - c.start_ms >= 6000
                     or c.error_category == "alignment_anomaly" and c.end_ms - c.start_ms >= 3000
                 )]
-                targets = _secondary_targets(targets, min(32, self.config.max_decode_clips))
+                if secondary_media_path and not (wav_path or vocal_wav_path):
+                    targets = []  # Raw video has no full-track acoustic scan.
+                ids = {c.candidate_id for c in weak}
+                targets = weak + _secondary_targets(
+                    [c for c in targets if c.candidate_id not in ids],
+                    min(32, self.config.max_decode_clips) - len(weak),
+                )
+                telemetry["weak_speech_targets"] = len(weak)
             # A successfully decoded silence is evidence. A worker timeout or a
             # partial JSONL file leaves the corresponding targets pending.
             if targeted_only and retry_report is not None:
@@ -1502,7 +1621,7 @@ class ASRVerifier:
             if pending:
                 fresh = self.dual_verifier.verify(
                     pending,
-                    wav_path=wav_path or vocal_wav_path,
+                    wav_path=wav_path or vocal_wav_path or secondary_media_path,
                     config=self.config,
                 )
                 for cand in pending:

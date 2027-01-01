@@ -58,6 +58,7 @@ def decode(model, manifest, output):
             if tagged:
                 lang, text = tagged.group(1), tagged.group(2).strip()
             result = result_with_readings(entry["index"], text, lang, entry["whisper"], converter)
+            result["backend"] = "qwen3_0.6b_cpu"
             results.write(json.dumps(result, ensure_ascii=False) + "\n")
             results.flush()
 

@@ -46,6 +46,10 @@ def _candidate_cli_paths(exe_name: str) -> List[Path]:
         return [
             local_app / "agy" / "bin" / "agy.exe",
             local_app / "agy" / "bin" / "agy.cmd",
+            home / ".gemini" / "antigravity" / "bin" / "agy.exe",
+            home / ".gemini" / "antigravity" / "bin" / "agy.cmd",
+            roaming_app / "Antigravity" / "bin" / "agy.exe",
+            roaming_app / "Antigravity" / "bin" / "agy.cmd",
             home / ".local" / "bin" / "agy.exe",
             home / ".local" / "bin" / "agy",
         ]
@@ -131,7 +135,7 @@ def _resolve_agent_cli_with_version(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=4,
+                timeout=12,
                 creationflags=HIDDEN,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired):

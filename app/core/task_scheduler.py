@@ -38,6 +38,9 @@ from app.core.entities import (
     TranscribeConfig,
     TranscribeModelEnum,
     TranslatorServiceEnum,
+    VOCAL_SEPARATION_AUTO,
+    VOCAL_SEPARATION_FULL,
+    effective_vocal_separation_mode,
 )
 from app.core.utils.logger import setup_logger
 from app.core.utils.video_utils import is_audio_only_media
@@ -111,6 +114,12 @@ def _current_llm_base_url(service: Optional[LLMServiceEnum]) -> str:
         return cfg.gemini_api_base.value
     if service == LLMServiceEnum.CHATGLM:
         return cfg.chatglm_api_base.value
+    if service == LLMServiceEnum.ANTIGRAVITY_CLI:
+        return "local-cli://agy"
+    if service == LLMServiceEnum.CODEX_CLI:
+        return "local-cli://codex"
+    if service == LLMServiceEnum.CLAUDE_CLI:
+        return "local-cli://claude"
     return ""
 
 
@@ -183,11 +192,17 @@ def classify_transcribe_lane(config: Optional[TranscribeConfig] = None) -> Resou
     if config is not None:
         model = config.transcribe_model
         device = str(config.faster_whisper_device or "").strip().lower()
-        separate_vocals = bool(config.faster_whisper_ff_mdx_kim2)
+        sep_mode = effective_vocal_separation_mode(config)
+        separate_vocals = sep_mode in (VOCAL_SEPARATION_FULL, VOCAL_SEPARATION_AUTO)
     else:
         model = cfg.transcribe_model.value
         device = str(cfg.faster_whisper_device.value or "").strip().lower()
-        separate_vocals = bool(cfg.faster_whisper_ff_mdx_kim2.value)
+        raw_mode = str(cfg.vocal_separation_mode.value or "").strip().lower()
+        separate_vocals = (
+            raw_mode in (VOCAL_SEPARATION_FULL, VOCAL_SEPARATION_AUTO)
+            if raw_mode
+            else bool(cfg.faster_whisper_ff_mdx_kim2.value)
+        )
 
     if model in _CLOUD_ASR_MODELS:
         return ResourceLane.NETWORK

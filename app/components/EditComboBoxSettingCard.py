@@ -1,6 +1,6 @@
 from typing import List, Union
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QIcon
 from qfluentwidgets import EditableComboBox, SettingCard
 from qfluentwidgets.common.config import ConfigItem, qconfig
@@ -61,7 +61,8 @@ class EditComboBoxSettingCard(SettingCard):
 
     def setItems(self, items: List[str]):
         """重新设置选项列表"""
-        self.comboBox.clear()
-        self.items = items
-        for item in items:
-            self.comboBox.addItem(item)
+        with QSignalBlocker(self.comboBox):
+            self.comboBox.clear()
+            self.items = list(items)
+            for item in self.items:
+                self.comboBox.addItem(item)

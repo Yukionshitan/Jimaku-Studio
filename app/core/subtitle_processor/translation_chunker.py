@@ -1,6 +1,8 @@
 """Parameterized semantic & timing boundary chunker for subtitle translation."""
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import accumulate
 import re
 from typing import Any, Dict, List, Sequence
 
@@ -27,6 +29,7 @@ class ChunkingConfig:
     weight_terminal_punct: float = 1.5
     penalty_overlap_gap: float = -3.0
     penalty_open_clause: float = -2.0
+    request_cost: float = 0.0
 
 
 @dataclass
@@ -117,6 +120,29 @@ def _collect_after(all_rows: Sequence[Any], end_idx: int, cfg: ChunkingConfig) -
     return collected
 
 
+def _plan_cuts(rows, tokens, cfg, min_items, max_items, max_tokens):
+    """Balance per-process cost and dialogue boundaries over the entire ordered track."""
+    n = len(rows)
+    prefix = list(accumulate(tokens, initial=0))
+    costs = [0.0] * (n + 1)
+    cuts = [n] * n
+    best_boundary = cfg.weight_scene_gap + cfg.weight_terminal_punct
+    losses = [0.0] + [max(0.0, best_boundary - _boundary_score(rows[i - 1], rows[i], cfg))
+                      for i in range(1, n)] + [0.0]
+    for start in range(n - 1, -1, -1):
+        limit = bisect_right(prefix, prefix[start] + max_tokens, lo=start + 1) - 1
+        # Preserve the single oversized row fallback and never exceed either cap otherwise.
+        end = max(start + 1, min(start + max_items, limit))
+        if end == n:
+            continue
+        first = min(start + min_items, end)
+        # Prefer the fuller request on ties. A high penalty still discourages splitting a clause.
+        cut = min(range(end, first - 1, -1), key=lambda j: losses[j] + costs[j])
+        cuts[start] = cut
+        costs[start] = cfg.request_cost + losses[cut] + costs[cut]
+    return cuts
+
+
 def chunk_subtitle_rows(
     subtitle_dict: Dict[str, Any],
     config: ChunkingConfig | None = None,
@@ -133,6 +159,8 @@ def chunk_subtitle_rows(
     min_items = max(1, min(int(cfg.min_items), max_items))
     max_tokens = max(100, int(cfg.max_input_tokens))
     row_tokens = [estimate_row_tokens(r) for r in rows]
+    cuts = (_plan_cuts(rows, row_tokens, cfg, min_items, max_items, max_tokens)
+            if cfg.request_cost > 0 else None)
 
     chunks: List[TranslationChunk] = []
     start = 0
@@ -140,14 +168,16 @@ def chunk_subtitle_rows(
         # Determine hard upper bound from both max_items and max_input_tokens
         token_sum = 0
         hard_end = start
-        while hard_end < min(n, start + max_items):
+        while cuts is None and hard_end < min(n, start + max_items):
             next_cost = row_tokens[hard_end]
             if hard_end > start and token_sum + next_cost > max_tokens:
                 break
             token_sum += next_cost
             hard_end += 1
 
-        if hard_end >= n:
+        if cuts is not None:
+            cut = cuts[start]
+        elif hard_end >= n:
             cut = n
         elif hard_end - start <= min_items:
             cut = hard_end
@@ -184,3 +214,63 @@ def chunk_subtitle_rows(
         start = cut
 
     return chunks
+
+
+def subsplit_chunk(
+    subtitle_chunk: Dict[str, Any],
+    max_sub_items: int,
+    *,
+    before: Sequence[Any] = (),
+    after: Sequence[Any] = (),
+    context_lines: int = 2,
+) -> List[TranslationChunk]:
+    """Split one deterministic parent chunk into bounded sub-chunks while preserving boundary neighbors."""
+    keys = list(subtitle_chunk)
+    rows = list(subtitle_chunk.values())
+    n = len(keys)
+    cap = max(1, int(max_sub_items))
+    if n == 0 or n <= cap:
+        return [
+            TranslationChunk(
+                keys=keys,
+                items=dict(subtitle_chunk),
+                before=list(before),
+                after=list(after),
+                estimated_tokens=sum(estimate_row_tokens(r) for r in rows),
+            )
+        ]
+
+    sub_cfg = ChunkingConfig(
+        min_items=max(1, min(cap // 2, cap)),
+        max_items=cap,
+        max_input_tokens=max(1800, cap * 120),
+        context_before_lines=0,
+        context_after_lines=0,
+    )
+    sub_chunks = chunk_subtitle_rows(subtitle_chunk, sub_cfg)
+    result: List[TranslationChunk] = []
+    offset = 0
+    for sc in sub_chunks:
+        count = len(sc.keys)
+        end = offset + count
+        sub_before = (
+            [*list(before)[-context_lines:], *rows[max(0, offset - context_lines):offset]][-context_lines:]
+            if context_lines > 0
+            else []
+        )
+        sub_after = (
+            [*rows[end:end + context_lines], *list(after)[:context_lines]][:context_lines]
+            if context_lines > 0
+            else []
+        )
+        result.append(
+            TranslationChunk(
+                keys=sc.keys,
+                items=sc.items,
+                before=sub_before,
+                after=sub_after,
+                estimated_tokens=sc.estimated_tokens,
+            )
+        )
+        offset = end
+    return result

@@ -83,6 +83,16 @@ class LLMServiceEnum(Enum):
     LM_STUDIO = "LM Studio"
     GEMINI = "Gemini"
     CHATGLM = "ChatGLM"
+    ANTIGRAVITY_CLI = "Antigravity CLI (agy)"
+    CODEX_CLI = "Codex CLI (codex)"
+    CLAUDE_CLI = "Claude Code CLI (claude)"
+
+
+LOCAL_CLI_LLM_SERVICES = (
+    LLMServiceEnum.ANTIGRAVITY_CLI,
+    LLMServiceEnum.CODEX_CLI,
+    LLMServiceEnum.CLAUDE_CLI,
+)
 
 
 class TranscribeModelEnum(Enum):
@@ -93,6 +103,7 @@ class TranscribeModelEnum(Enum):
     FASTER_WHISPER = "FasterWhisper ✨"
     WHISPER_CPP = "WhisperCpp"
     WHISPER_API = "Whisper [API]"
+    MOSS_ASR = "MOSS 0.9B (实验)"
 
 
 class TranslatorServiceEnum(Enum):
@@ -136,6 +147,39 @@ SEGMENTATION_BACKENDS = (
     SEGMENTATION_BACKEND_LEGACY,
     SEGMENTATION_BACKEND_DP_EXPERIMENTAL,
 )
+
+VOCAL_SEPARATION_AUTO = "auto"
+VOCAL_SEPARATION_RAW = "raw"
+VOCAL_SEPARATION_FULL = "full"
+VOCAL_SEPARATION_SUSPECT_ONLY = "suspect_only"
+VOCAL_SEPARATION_MODES = (
+    VOCAL_SEPARATION_AUTO,
+    VOCAL_SEPARATION_RAW,
+    VOCAL_SEPARATION_FULL,
+    VOCAL_SEPARATION_SUSPECT_ONLY,
+)
+
+WHISPER_DECODE_SEQUENTIAL = "sequential"
+WHISPER_DECODE_BATCHED = "batched"
+WHISPER_DECODE_MODES = (
+    WHISPER_DECODE_SEQUENTIAL,
+    WHISPER_DECODE_BATCHED,
+)
+
+MOSS_COMPILE_EAGER = "eager"
+MOSS_COMPILE_CUDA_GRAPH = "cuda_graph"
+MOSS_COMPILE_MODES = (
+    MOSS_COMPILE_EAGER,
+    MOSS_COMPILE_CUDA_GRAPH,
+)
+
+
+def effective_vocal_separation_mode(config) -> str:
+    """Resolve the active 4-mode vocal separation policy while staying 100% compatible with legacy bools."""
+    raw = str(getattr(config, "vocal_separation_mode", "") or "").strip().lower()
+    if raw in VOCAL_SEPARATION_MODES:
+        return raw
+    return VOCAL_SEPARATION_FULL if bool(getattr(config, "faster_whisper_ff_mdx_kim2", False)) else VOCAL_SEPARATION_RAW
 
 
 class TargetLanguageEnum(Enum):
@@ -532,6 +576,17 @@ class TranscribeConfig:
     faster_whisper_prompt: Optional[str] = None
     hallucination_filter: dict = field(default_factory=dict)
     faster_whisper_preserve_source_audio: bool = True
+    faster_whisper_decode_mode: str = WHISPER_DECODE_SEQUENTIAL
+    faster_whisper_batch_size: int = 8
+    faster_whisper_recover_weak_speech: bool = True
+    faster_whisper_persistent_worker: bool = False
+    vocal_separation_mode: str = ""
+    # MOSS 0.9B 独立实验后端配置
+    moss_model_dir: str = ""
+    moss_compile_mode: str = MOSS_COMPILE_EAGER
+    moss_aligner_dir: str = ""
+    moss_persistent_worker: bool = False
+    moss_auto_fallback: bool = False
     segmentation_backend: str = SEGMENTATION_BACKEND_LEGACY
     split_after_transcription: bool = False
 
@@ -552,6 +607,7 @@ class SubtitleConfig:
     need_reflect: bool = False
     thread_num: int = 10
     batch_size: int = 10
+    request_timeout: Optional[float] = None
     # 字幕布局和分割
     split_type: Optional[SplitTypeEnum] = None
     subtitle_layout: Optional[str] = None
@@ -670,6 +726,7 @@ class SubtitleTask:
     # Automatic publication was diverted to a working copy for a human decision.
     hallucination_review_target: Optional[str] = None
     hallucination_rows: List[str] = field(default_factory=list)
+    verification_pending: bool = False
     auto_review_after_translation: bool = False
     deferred_output: Optional[str] = None
     series_template: Optional[dict] = None

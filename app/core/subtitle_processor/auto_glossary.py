@@ -1077,8 +1077,10 @@ def build_auto_glossary(
         "prompt_hash": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16],
     }
 
+    from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+    effective_use_cache = bool(use_cache) and not (is_local_cli_url(resolved_base) and not (model or "").strip())
     cache_mgr = None
-    if use_cache and own_client:
+    if effective_use_cache and own_client:
         try:
             cache_mgr = CacheManager(CACHE_PATH)
             cached_raw = cache_mgr.get_llm_result(user_content, model, **cache_params)
@@ -1117,6 +1119,8 @@ def build_auto_glossary(
         check_cancelled()
         if own_client:
             client = OpenAI(base_url=resolved_base, api_key=resolved_key, timeout=timeout, max_retries=0)
+            if hasattr(client, "bind_stop_event"):
+                client.bind_stop_event(effective_stop)
             bucket = RateLimitRegistry.get_bucket(
                 resolved_base, resolved_key, max_concurrency=max(1, int(thread_num or 1))
             )

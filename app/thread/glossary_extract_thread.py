@@ -52,6 +52,7 @@ class AutoGlossaryExtractThread(CancellableThread):
                 base_url=sub_cfg.base_url,
                 api_key=sub_cfg.api_key,
                 thread_num=max(1, min(4, int(sub_cfg.thread_num or 2))),
+                timeout=max(25.0, float(sub_cfg.request_timeout)) if getattr(sub_cfg, "request_timeout", None) else 25.0,
                 use_cache=False,
                 stop_event=self.cancel_token.event,
                 allow_local_only=len(self.texts) < 40 and not self.extraction_prompt.strip(),

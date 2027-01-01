@@ -3,6 +3,7 @@ from typing import Optional
 from app.core.bk_asr.bcut import BcutASR
 from app.core.bk_asr.faster_whisper import FasterWhisperASR
 from app.core.bk_asr.jianying import JianYingASR
+from app.core.bk_asr.moss_asr import MossASR
 from app.core.bk_asr.whisper_api import WhisperAPI
 from app.core.bk_asr.whisper_cpp import WhisperCppASR
 from app.core.bk_asr.asr_data import ASRData
@@ -35,6 +36,7 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
         TranscribeModelEnum.WHISPER_CPP: WhisperCppASR,
         TranscribeModelEnum.WHISPER_API: WhisperAPI,
         TranscribeModelEnum.FASTER_WHISPER: FasterWhisperASR,
+        TranscribeModelEnum.MOSS_ASR: MossASR,
     }
 
     asr_class = ASR_MODELS.get(config.transcribe_model)
@@ -88,8 +90,30 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
                 ),
             }
         )
+        decode_mode = getattr(config, "faster_whisper_decode_mode", "sequential")
+        if decode_mode and decode_mode != "sequential":
+            asr_args["decode_mode"] = decode_mode
+            asr_args["batch_size"] = getattr(config, "faster_whisper_batch_size", 8)
+        if getattr(config, "faster_whisper_recover_weak_speech", False):
+            asr_args["recover_weak_speech"] = True
+        if getattr(config, "faster_whisper_persistent_worker", False):
+            asr_args["persistent_worker"] = True
         if prepared_dialogue:
             asr_args["prepared_dialogue"] = True
+    elif config.transcribe_model == TranscribeModelEnum.MOSS_ASR:
+        asr_args.update(
+            {
+                "language": config.transcribe_language or "ja",
+                "model_dir": getattr(config, "moss_model_dir", ""),
+                "compile_mode": getattr(config, "moss_compile_mode", "eager"),
+                "aligner_dir": getattr(config, "moss_aligner_dir", ""),
+                "prompt": getattr(config, "faster_whisper_prompt", "") or "",
+                "persistent_worker": bool(getattr(config, "moss_persistent_worker", False)),
+                "segmentation_backend": normalize_segmentation_backend(
+                    getattr(config, "segmentation_backend", "legacy")
+                ),
+            }
+        )
 
     # 创建ASR实例并运行
     asr = asr_class(audio_path, **asr_args)
@@ -97,7 +121,27 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
         getattr(config, "segmentation_backend", "legacy")
     )
 
-    asr_data = asr.run(callback=callback)
+    if config.transcribe_model == TranscribeModelEnum.MOSS_ASR and getattr(config, "moss_auto_fallback", False):
+        from dataclasses import replace
+        from app.core.utils.cancellation import check_cancelled, TaskCancelled
+        from app.core.utils.logger import setup_logger
+
+        try:
+            asr_data = asr.run(callback=callback)
+            if not asr_data.segments:
+                raise RuntimeError("MOSS 未返回有效字幕")
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            check_cancelled()
+            setup_logger("transcribe").warning("MOSS 自动识别失败，改用 Whisper large-v3：%s", exc)
+            callback(0, "MOSS 不可用，已回退到 Whisper large-v3 批量识别")
+            fallback = replace(config, transcribe_model=TranscribeModelEnum.FASTER_WHISPER,
+                               faster_whisper_model="large-v3", faster_whisper_decode_mode="batched",
+                               faster_whisper_ff_mdx_kim2=False, faster_whisper_batch_size=8)
+            return transcribe(audio_path, fallback, callback, source_name, prepared_dialogue=prepared_dialogue)
+    else:
+        asr_data = asr.run(callback=callback)
 
     # 优化字幕显示时间 #161（DP 实验后端已给出标定边界，不额外改写显示起止）
     if not config.need_word_time_stamp and not is_dp_segmented_track(

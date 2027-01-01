@@ -11,13 +11,26 @@ import time
 from app.config import APPDATA_PATH, BIN_PATH, CACHE_PATH, ROOT_PATH
 from app.core.utils.cancellation import check_cancelled, run_process
 from .qwen_session import gpu_session
+from .whisper_session import whisper_gpu_session
 
 _GPU_SLOT = RLock()
+_EXTRA_GPU_SESSIONS: dict[str, object] = {}
+
+
+def register_gpu_session(name: str, session) -> None:
+    """Register an optional warm GPU session (e.g., MOSS) for exclusive VRAM handoff."""
+    _EXTRA_GPU_SESSIONS[str(name)] = session
 
 
 @contextmanager
-def gpu_worker_slot(enabled: bool = True, *, keep_qwen: bool = False):
-    """Serialize local GPU work, including nested verification on the same task thread."""
+def gpu_worker_slot(
+    enabled: bool = True,
+    *,
+    keep_qwen: bool = False,
+    keep_whisper: bool = False,
+    keep_sessions: tuple[str, ...] = (),
+):
+    """Serialize local GPU work, releasing idle warm GPU sessions before switching engines."""
     if not enabled:
         yield
         return
@@ -26,8 +39,16 @@ def gpu_worker_slot(enabled: bool = True, *, keep_qwen: bool = False):
     try:
         check_cancelled()
         if not keep_qwen:
-            # Hand VRAM back before Whisper or the vocal separator allocates a model.
+            # Hand VRAM back before Whisper, MOSS, or the vocal separator allocates a model.
             gpu_session.close()
+        if not keep_whisper:
+            whisper_gpu_session.close()
+        keep_set = set(keep_sessions)
+        for name, session in list(_EXTRA_GPU_SESSIONS.items()):
+            if name not in keep_set:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    close_fn()
         yield
     finally:
         _GPU_SLOT.release()

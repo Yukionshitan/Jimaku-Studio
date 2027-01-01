@@ -121,10 +121,10 @@ class RelistenController(QObject):
 
     def gap_reading(self, start, end, signature):
         key = f"{QWEN_FAST_MODE}|{relisten_span_key(start, end, '')}"
-        if signature == self.persisted_relisten_audio and key in self.persisted_relisten_cache:
-            return self.persisted_relisten_cache[key]
         cached = self.auto_gap_cache.get(key)
-        return cached[1] if cached and cached[0] == signature else None
+        if cached and cached[0] == signature:
+            return cached[1]
+        return self.persisted_for_audio(signature).get(key)
 
     def cache_detection_results(self, valid, signature):
         for mp in valid:
@@ -646,6 +646,8 @@ class RelistenController(QObject):
             config = TaskFactory.create_transcribe_task(media).transcribe_config
             sub_cfg = TaskFactory.create_subtitle_config()
             audio = self.view.resolve_project_audio(self.workspace.subtitle_path, media)
+            from app.core.bk_asr.audio_clips import review_transcribe_config
+            config = review_transcribe_config(audio, config)
             audio_signature = self.project_service.relisten_audio_signature(media)
             worker = MultiPassRetranscribeThread(
                 audio.path if audio else media,
@@ -940,6 +942,7 @@ class RelistenController(QObject):
         row = self.model._data.get(str(row_index + 1))
         if row is None:
             return False, False
+        from app.core.bk_asr.relisten_cache import valid_fast_reading
         has_fast = False
         has_other = False
         if self.persisted_relisten_cache and self.persisted_relisten_audio == current_key[-1]:
@@ -949,9 +952,7 @@ class RelistenController(QObject):
                 str(row.get("original_subtitle") or ""),
                 is_merged=False,
             )
-            has_fast = bool(
-                getattr(self.persisted_relisten_cache.get(f"{QWEN_FAST_MODE}|{span_key}"), "decode_succeeded", False)
-            )
+            has_fast = valid_fast_reading(self.persisted_relisten_cache.get(f"{QWEN_FAST_MODE}|{span_key}"))
             has_other = any(
                 getattr(self.persisted_relisten_cache.get(f"{mode}|{span_key}"), "decode_succeeded", False)
                 for mode in RELISTEN_DISPLAY_MODES
@@ -960,7 +961,7 @@ class RelistenController(QObject):
         cached = self.multipass_cache.get(row_index)
         if cached is not None and cached[0] == current_key and cached[1].decode_succeeded:
             if not has_fast and not has_other:
-                has_fast = (not cached[1].whisper_text and
+                has_fast = (valid_fast_reading(cached[1]) and not cached[1].whisper_text and
                             not any("Whisper" in c.source_label for c in cached[1].candidates))
                 has_other = not has_fast
         return has_fast, (has_other and not has_fast)

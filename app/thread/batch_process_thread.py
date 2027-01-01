@@ -37,7 +37,7 @@ from app.core.subtitle_processor.translation_state import (
     _restore_srt_orientation,
     remember_translation_project,
 )
-from app.core.subtitle_processor.export_hallucinations import pending_hallucinations, saved_review_queue
+from app.core.subtitle_processor.export_hallucinations import VerificationPending, saved_hallucinations
 from app.core.utils.video_utils import is_audio_only_media
 from app.core.utils.atomic_io import restore_file, snapshot_file
 from app.thread.transcript_thread import TranscriptThread
@@ -134,6 +134,7 @@ class BatchTask:
         self.untranslated_rows = []
         self.stale_rows = []
         self.hallucination_rows = []
+        self.verification_pending = False
         self.source_subtitle_path = None
         self.subtitle_output_path = None
         self.video_output_path = None
@@ -538,6 +539,7 @@ class BatchProcessThread(QThread):
             if getattr(staged, "hallucination_review_target", None):
                 batch_task.source_subtitle_path = batch_task.file_path
                 batch_task.hallucination_rows = list(staged.hallucination_rows)
+                batch_task.verification_pending = getattr(staged, "verification_pending", False)
                 self._pause_for_translation_review(batch_task, list(prev_thread.untranslated_rows))
                 return
         elif result and isinstance(result[0], SynthesisTask):
@@ -733,7 +735,7 @@ class BatchProcessThread(QThread):
         remaining = self._find_remaining_untranslated_rows(
             batch_task, subtitle_path, include_missing=self._review_before_synthesis(batch_task),
         )
-        if remaining or batch_task.hallucination_rows:
+        if remaining or batch_task.hallucination_rows or batch_task.verification_pending:
             prev_thread = batch_task.current_thread
             if self._accept_stage_end(batch_task, generation):
                 self._merge_skipped_rows(batch_task, getattr(prev_thread, "skipped_items", ()) or ())
@@ -1043,8 +1045,7 @@ class BatchProcessThread(QThread):
             data = _read_reviewed_rows(source, state) or data
         rows = data.to_json()
         dismissed = state.agent_review_dismissals
-        queue = saved_review_queue(rows, str(source), media, dismissed)
-        return [str(r.row + 1) for r in pending_hallucinations(rows, queue, dismissed)]
+        return [str(r.row + 1) for r in saved_hallucinations(rows, str(source), media, dismissed)]
 
     @staticmethod
     def _find_remaining_untranslated_rows(
@@ -1059,6 +1060,7 @@ class BatchProcessThread(QThread):
         )
         batch_task.stale_rows = []
         batch_task.hallucination_rows = []
+        batch_task.verification_pending = False
         source = batch_task.source_subtitle_path or subtitle_path
         media = _project_media(batch_task)
         state, _ = ProjectTranslationState.load(source, media)
@@ -1072,9 +1074,12 @@ class BatchProcessThread(QThread):
         if Path(subtitle_path).suffix.lower() == ".srt" and asr_data.file_layout is None:
             _restore_srt_orientation(asr_data, state)
         state.restore_into_segments(asr_data.segments)
-        batch_task.hallucination_rows = BatchProcessThread._pending_hallucination_rows(
-            Path(source), media, state, Path(subtitle_path), asr_data,
-        )
+        try:
+            batch_task.hallucination_rows = BatchProcessThread._pending_hallucination_rows(
+                Path(source), media, state, Path(subtitle_path), asr_data,
+            )
+        except VerificationPending:
+            batch_task.verification_pending = True
         if not BatchProcessThread._exports_translated_output(batch_task, sub_cfg):
             return []
         batch_task.stale_rows = [str(i) for i, seg in enumerate(asr_data.segments, 1)
@@ -1149,7 +1154,7 @@ class BatchProcessThread(QThread):
             self.task_error.emit(task.file_path, task.error_message)
             return False
         task.error_message = ""
-        if remaining or task.hallucination_rows:
+        if remaining or task.hallucination_rows or task.verification_pending:
             self._pause_for_translation_review(task, remaining)
             return False
         task.cancelled = False
@@ -1177,7 +1182,7 @@ class BatchProcessThread(QThread):
             batch_task, latest_sub,
             include_missing=self._review_before_synthesis(batch_task) and not batch_task.force_synthesis,
         )
-        if remaining or batch_task.hallucination_rows:
+        if remaining or batch_task.hallucination_rows or batch_task.verification_pending:
             self._pause_for_translation_review(batch_task, remaining, generation=generation)
             return
         batch_task.review_rows = []
@@ -1321,7 +1326,7 @@ class BatchProcessThread(QThread):
             set(blocking_missing) | set(remaining),
             key=lambda k: (int(k) if k.isdigit() else 0, k),
         )
-        if blocking_rows or batch_task.hallucination_rows:
+        if blocking_rows or batch_task.hallucination_rows or batch_task.verification_pending:
             logger.info(
                 "批量任务 %s 有 %d 行缺译或过期译文、%d 行疑似幻觉，已暂停等待审校",
                 batch_task.file_path,
@@ -1345,7 +1350,7 @@ class BatchProcessThread(QThread):
 
         def _start_synthesis(stage_gen: Optional[int]):
             stale = self._find_remaining_untranslated_rows(batch_task, subtitle_path, include_missing=False)
-            if stale or batch_task.hallucination_rows:
+            if stale or batch_task.hallucination_rows or batch_task.verification_pending:
                 self._pause_for_translation_review(batch_task, stale, generation=stage_gen)
                 return
             self._start_full_process_synthesis(

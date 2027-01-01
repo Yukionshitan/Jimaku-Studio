@@ -264,8 +264,10 @@ class RetranslateRowsThread(CancellableThread):
                 if wait > MAX_RETRY_AFTER_SECONDS:
                     raise ValueError(f"翻译服务限流（HTTP {status or 429}），已暂停未发送的补翻请求"
                                      + retry_time_hint(wait))
+            from app.core.subtitle_processor.local_cli.spec import configured_model
+            extra = {"timeout": cfg.request_timeout} if getattr(cfg, "request_timeout", None) else {}
             return OpenAITranslator(
-                **common, model=(cfg.llm_model or "").strip() or "gpt-4o-mini",
+                **common, **extra, model=configured_model(base_url, cfg.llm_model, "gpt-4o-mini"),
                 custom_prompt=self.custom_prompt_text or "", is_reflect=cfg.need_reflect,
                 base_url=base_url, api_key=api_key,
                 verified_glossary=list(self.verified_glossary),

@@ -34,6 +34,7 @@ from app.core.subtitle_processor.rate_limit import (
     normalize_llm_credentials,
 )
 from app.core.subtitle_processor.segment_cache import normalize_provider_id
+from app.core.subtitle_processor.local_cli.spec import configured_model
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.json_repair import loads as repair_json_loads
 from app.core.utils.logger import setup_logger
@@ -222,8 +223,10 @@ def _is_unconfigured_or_public_aux_llm(subtitle_config: Optional[SubtitleConfig]
         "ddg.bkfeng.top" in base_url_raw.lower()
         or api_key_raw == "please-do-not-use-for-personal-purposes"
     )
+    from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+    has_endpoint_and_model = bool(base_url_raw and (subtitle_config.llm_model or is_local_cli_url(base_url_raw)))
     return service != TranslatorServiceEnum.OPENAI and (
-        not (base_url_raw and subtitle_config.llm_model) or is_public_endpoint
+        not has_endpoint_and_model or is_public_endpoint
     )
 
 
@@ -285,10 +288,10 @@ def compare_candidates_in_chinese(
             )
         except ValueError as exc:
             return _local_kana_fallback(a, b, warning=f"LLM 配置未就绪（{exc}），无法生成中文释义。")
-        model = (subtitle_config.llm_model or "").strip() or "gpt-4o-mini"
+        model = configured_model(base_url, subtitle_config.llm_model, "gpt-4o-mini")
         own_client = True
     elif subtitle_config is not None:
-        model = (subtitle_config.llm_model or "").strip() or model
+        model = configured_model(subtitle_config.base_url, subtitle_config.llm_model, model)
         base_url = str(subtitle_config.base_url or "")
 
     user_parts = [
@@ -316,6 +319,7 @@ def compare_candidates_in_chinese(
     else:
         should_cache = bool(getattr(subtitle_config, "use_cache", True))
 
+    should_cache = should_cache and bool(model)
     cache_params = {
         "op": "review_compare_zh",
         "version": COMPARE_CACHE_VERSION,
@@ -343,7 +347,11 @@ def compare_candidates_in_chinese(
             logger.debug("读取中文对比缓存失败，改为实时请求：%s", exc)
 
     if own_client:
-        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
+        req_timeout = getattr(subtitle_config, "request_timeout", None)
+        eff_timeout = max(float(timeout), float(req_timeout)) if req_timeout else float(timeout)
+        client = OpenAI(base_url=base_url, api_key=api_key, timeout=eff_timeout, max_retries=0)
+        if stop_event is not None and hasattr(client, "bind_stop_event"):
+            client.bind_stop_event(stop_event)
     try:
         check_cancelled()
 
@@ -653,9 +661,9 @@ def gloss_candidates_batch_in_chinese(
             base_url, api_key = normalize_llm_credentials(subtitle_config.base_url, subtitle_config.api_key)
         except ValueError:
             return {}
-        model = (subtitle_config.llm_model or "").strip() or "gpt-4o-mini"
+        model = configured_model(base_url, subtitle_config.llm_model, "gpt-4o-mini")
     elif subtitle_config is not None:
-        model = (subtitle_config.llm_model or "").strip() or model
+        model = configured_model(subtitle_config.base_url, subtitle_config.llm_model, model)
 
     payload_items = []
     for req in valid_reqs:
@@ -714,7 +722,11 @@ def gloss_candidates_batch_in_chinese(
     try:
         check_cancelled()
         if own_client:
-            client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
+            req_timeout = getattr(subtitle_config, "request_timeout", None)
+            eff_timeout = max(float(timeout), float(req_timeout)) if req_timeout else float(timeout)
+            client = OpenAI(base_url=base_url, api_key=api_key, timeout=eff_timeout, max_retries=0)
+            if stop_event is not None and hasattr(client, "bind_stop_event"):
+                client.bind_stop_event(stop_event)
             bucket = RateLimitRegistry.get_bucket(base_url, api_key, max_concurrency=subtitle_config.thread_num)
             runner = LLMRequestRunner(
                 bucket, stop_event or threading.Event(), logger, stage="review", cancel_message="中文参考已取消",

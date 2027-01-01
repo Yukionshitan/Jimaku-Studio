@@ -323,9 +323,8 @@ class SubtitleRowActions(QObject):
         self.view._commit_subtitle_editor()
         rows_list = list(rows)
         skip_high_risk = skip_high_risk or len(rows_list) > 1
-        skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
         with self.view._batch_queue_refresh():
-            updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
+            updated, skipped = self.review_service.adopt_with_counts(rows_list, skip_high_risk=skip_high_risk)
         if updated and skipped:
             self.view.notifications.warning(
                 self.view.tr("已采用安全校正原文"),

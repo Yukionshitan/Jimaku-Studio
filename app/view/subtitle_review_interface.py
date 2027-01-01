@@ -49,6 +49,7 @@ from app.core.bk_asr.row_retranscriber import MultiPassRowResult
 from app.core.entities import SupportedSubtitleFormats
 from app.core.subtitle_processor.agent_reviewer import AgentReviewPackInfo
 from app.core.subtitle_processor.review_assistant import ReviewQueueItem
+from app.core.subtitle_processor.review_policy import classify_review_tier
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory, is_ocr_source
 from app.core.utils.video_utils import is_audio_only_media
@@ -304,7 +305,7 @@ class SubtitleReviewInterface(QWidget):
         for r, item in enumerate(self._visible_items):
             cell = self.queue_table.item(r, 0)
             if cell is not None:
-                self.inspector.apply_priority_colors(cell, item.priority)
+                self.inspector.apply_priority_colors(cell, classify_review_tier(item))
         self.subtitle_table.viewport().update()
 
     def _setup_signals(self) -> None:
@@ -322,6 +323,8 @@ class SubtitleReviewInterface(QWidget):
         self.workspace.gap_scan_changed.connect(self.relisten.on_gap_review_changed)
         self.workspace.review_state_changed.connect(self._refresh_queue)
         self.workspace.relisten_cache_changed.connect(self.relisten.reload_persisted_relisten_cache)
+        if self._review_scope == "all":
+            self.workspace.corrections_adopted.connect(self.agent.recheck_adopted)
         self.workspace.gap_scan_changed.connect(self.agent.invalidate_agent_undo)
         self.workspace.review_state_changed.connect(self.agent.invalidate_agent_undo)
         self.workspace.shadow_report_changed.connect(self.agent.invalidate_agent_undo)
@@ -407,6 +410,11 @@ class SubtitleReviewInterface(QWidget):
         self.queue_table.clearSelection()
         self._clear_persistent_error()
         self.relisten.reset_for_project()
+        if hasattr(self, "waveform_timeline"):
+            self.waveform_timeline.clear_cue()
+            self.waveform_timeline.hide()
+        self.inspector._waveform_binding = None
+        self.inspector._waveform_audio_cache = None
         self.semantic_scan_btn.setToolTip(self._scan_tooltip)
         self.audition_controller.set_use_original_audio(False)
         self.stop_audition()
@@ -612,6 +620,7 @@ class SubtitleReviewInterface(QWidget):
             self.detail_actions_widget,
             self.compact_review_bar,
             self.multipass_panel,
+            self.waveform_timeline,
         ):
             widget.setEnabled(not busy)
         self.subtitle_table.setEditTriggers(
@@ -760,6 +769,39 @@ class SubtitleReviewInterface(QWidget):
             self.audition_span(item.start_ms, item.end_ms, row=item.row_index)
         else:
             self.audition_row()
+
+    def _on_waveform_timing_changed(self, start_ms: int, end_ms: int) -> None:
+        if self.workspace.is_processing:
+            return
+        binding = getattr(self.inspector, "_waveform_binding", None)
+        if binding is None:
+            return
+        bound_gen, row, bound_sid = binding
+        if bound_gen != self.workspace.project_generation:
+            return
+        if row is None or row < 0 or row >= self.model.rowCount():
+            return
+        cur_seg = self.model._data.get(str(row + 1))
+        if isinstance(cur_seg, dict) and bound_sid and str(cur_seg.get("segment_id") or "") != bound_sid:
+            return
+        new_start = max(0, int(start_ms))
+        new_end = int(end_ms)
+        if isinstance(cur_seg, dict):
+            cur_s = int(cur_seg.get("start_time", new_start))
+            cur_e = int(cur_seg.get("end_time", new_end))
+            if row > 0:
+                prev_seg = self.model._data.get(str(row))
+                if isinstance(prev_seg, dict) and int(prev_seg.get("end_time", 0)) <= cur_s:
+                    new_start = max(new_start, int(prev_seg["end_time"]))
+            if row < self.model.rowCount() - 1:
+                next_seg = self.model._data.get(str(row + 2))
+                if isinstance(next_seg, dict) and int(next_seg.get("start_time", new_end)) >= cur_e:
+                    new_end = min(new_end, int(next_seg["start_time"]))
+        if new_end <= new_start:
+            return
+        with self.edit_service.record_edit():
+            if self.edit_service.update_timing(row, new_start, new_end):
+                self.edit_service._sync_gap_records_if_present()
 
     def audition_row(self, row: Optional[int] = None, *, toggle: bool = True) -> bool:
         if self.subtitle_table.currentIndex().column() in (0, 1):
@@ -919,6 +961,8 @@ class SubtitleReviewInterface(QWidget):
         self.agent.cancel_pending_auto_review()
         self._shadow_jobs.stop()
         self.relisten.stop_comparison()
+        if hasattr(self, "waveform_timeline"):
+            self.waveform_timeline.stop()
         if self._local_worker is not None:
             self._local_worker.stop()
             self._local_worker = None

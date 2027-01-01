@@ -6,7 +6,13 @@ from pathlib import Path
 import isolated_app_data  # noqa: F401
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
-from scripts.eval_baseline import evaluate_run, main, render_comparison_markdown, to_kana
+from scripts.eval_baseline import (
+    check_release_gate,
+    evaluate_run,
+    main,
+    render_comparison_markdown,
+    to_kana,
+)
 
 
 def _write_srt(path: Path, rows):
@@ -203,6 +209,101 @@ class EvalBaselineTests(unittest.TestCase):
         self.assertEqual(report["coverage"]["half_covered"], 53)
         self.assertEqual(report["segmentation"]["total_cues"], 64)
         self.assertEqual(report["hallucinations"]["single_kana_loop_count"], 0)
+
+    def test_gate_rejects_collapsed_timing_missing_scene_and_false_pass(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from scripts import benchmark_asr_matrix as matrix
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _make_mini_baseline(root)
+            reference = evaluate_run(base, base / "ref.ja.srt")
+            candidate = root / "tiny.srt"
+            _write_srt(candidate, [
+                (2950, 3050, "天神さん、こちらをご覧ください。"),
+                (8950, 9050, "タブレットをテストしようと思ってて。"),
+                (25950, 26050, "天神羽衣の洗脳を開始します。"),
+            ])
+            tiny = evaluate_run(base, candidate)
+            self.assertEqual(tiny["coverage"]["no_overlap"], 0)
+            self.assertEqual(tiny["coverage"]["half_covered"], 0)
+            gate = check_release_gate(tiny, reference)
+            self.assertFalse(gate["passed"])
+            self.assertTrue(any("boundary_mae_ms" in f for f in gate["failures"]))
+            missing = deepcopy(reference)
+            missing["asr_accuracy"]["by_style"].pop("normal")
+            self.assertFalse(check_release_gate(missing, reference)["passed"])
+            rows = json.loads((base / "reference.json").read_text(encoding="utf-8"))["cues"]
+            shifted = root / "shifted.srt"
+            _write_srt(shifted, [(r["start_ms"] + 800, r["end_ms"] + 800, r["ja"]) for r in rows])
+            shifted_report = evaluate_run(base, shifted)
+            self.assertEqual(shifted_report["coverage"]["half_covered"], len(rows))
+            shifted_gate = check_release_gate(shifted_report, reference)
+            self.assertTrue(any("boundary_mae_ms" in f for f in shifted_gate["failures"]))
+            extra = root / "extra.srt"
+            _write_srt(extra, [(r["start_ms"], r["end_ms"], r["ja"]) for r in rows]
+                       + [(35000, 37000, "参考にない挿入です。")])
+            extra_gate = check_release_gate(evaluate_run(base, extra), reference)
+            self.assertTrue(any("outside_reference_count" in f for f in extra_gate["failures"]))
+            with patch.object(matrix, "run_benchmark_matrix", return_value={"gates": {"bad": gate}}):
+                self.assertNotEqual(matrix.main(["--baseline", str(base)]), 0)
+
+    def test_per_scene_accuracy_and_release_gate_blocks_scene_regression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _make_mini_baseline(root)
+            ja_base = root / "base.ja.srt"
+            ja_cand_ok = root / "cand_ok.ja.srt"
+            ja_cand_bad_scene = root / "cand_bad_scene.ja.srt"
+
+            _write_srt(ja_base, [
+                (1000, 5000, "天神さん、こちらをご覧ください。"),
+                (6000, 12000, "タブレットをテストしようと思ってて。"),
+                (20000, 32000, "天神羽衣の洗脳を開始します。"),
+            ])
+            _write_srt(ja_cand_ok, [
+                (1000, 5000, "天神さん、こちらをご覧ください。"),
+                (6000, 12000, "タブレットをテストしようと思ってて。"),
+                (20000, 32000, "天神羽衣の洗脳を開始します。"),
+            ])
+            # Candidate keeps normal dialogue perfect, but degrades the robotic_reverb scene badly.
+            _write_srt(ja_cand_bad_scene, [
+                (1000, 5000, "天神さん、こちらをご覧ください。"),
+                (6000, 12000, "タブレットをテストしようと思ってて。"),
+                (20000, 32000, "天神羽衣の洗脳をあああああ。"),
+            ])
+
+            r_base = evaluate_run(base, ja_base, run_id="base")
+            r_ok = evaluate_run(base, ja_cand_ok, run_id="cand-ok")
+            r_bad = evaluate_run(base, ja_cand_bad_scene, run_id="cand-bad")
+
+            self.assertIn("normal", r_base["asr_accuracy"]["by_style"])
+            self.assertIn("robotic_reverb", r_base["asr_accuracy"]["by_style"])
+            self.assertEqual(r_base["asr_accuracy"]["by_style"]["robotic_reverb"]["written_cer"], 0.0)
+
+            gate_ok = check_release_gate(r_ok, r_base)
+            self.assertTrue(gate_ok["passed"], gate_ok["failures"])
+
+            gate_bad = check_release_gate(r_bad, r_base)
+            self.assertFalse(gate_bad["passed"])
+            self.assertTrue(any("scene_cer[robotic_reverb]" in f for f in gate_bad["failures"]))
+
+            base_json = root / "base.json"
+            bad_json = root / "bad.json"
+            out_md = root / "cmp.md"
+            base_json.write_text(json.dumps(r_base, ensure_ascii=False), encoding="utf-8")
+            bad_json.write_text(json.dumps(r_bad, ensure_ascii=False), encoding="utf-8")
+            rc = main([
+                "compare",
+                "--reports", str(base_json), str(bad_json),
+                "--gate-baseline", str(base_json),
+                "--enforce-gate",
+                "--out-md", str(out_md),
+            ])
+            self.assertEqual(rc, 3)
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("上线门槛校验", md_text)
+            self.assertIn("scene_cer[robotic_reverb]", md_text)
 
 
 if __name__ == "__main__":

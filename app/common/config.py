@@ -27,11 +27,16 @@ from app.core.utils.faster_whisper_runtime import PRESETS as FASTER_WHISPER_PRES
 from app.core.utils.logger import setup_logger
 from ..core.entities import (
     LLMServiceEnum,
+    MOSS_COMPILE_EAGER,
+    MOSS_COMPILE_MODES,
     SplitTypeEnum,
     TargetLanguageEnum,
     TranscribeModelEnum,
     TranscribeLanguageEnum,
     TranslatorServiceEnum,
+    VOCAL_SEPARATION_MODES,
+    WHISPER_DECODE_MODES,
+    WHISPER_DECODE_SEQUENTIAL,
     WhisperModelEnum,
     FasterWhisperModelEnum,
     VadMethodEnum,
@@ -132,6 +137,29 @@ class Config(QConfig):
         "LLM", "ChatGLM_API_Base", "https://open.bigmodel.cn/api/paas/v4"
     )
 
+    # 本地 CLI Agent 翻译配置（与 Gemini / HTTP API 策略完全隔离）
+    agy_cli_path = ConfigItem("LocalCLI", "AgyPath", "")
+    agy_cli_model = ConfigItem("LocalCLI", "AgyModel", "")
+    agy_cli_effort = OptionsConfigItem(
+        "LocalCLI", "AgyEffort", "", OptionsValidator(["", "low", "medium", "high"])
+    )
+
+    codex_cli_path = ConfigItem("LocalCLI", "CodexPath", "")
+    codex_cli_model = ConfigItem("LocalCLI", "CodexModel", "")
+    codex_cli_effort = OptionsConfigItem(
+        "LocalCLI", "CodexEffort", "", OptionsValidator(["", "low", "medium", "high"])
+    )
+
+    claude_cli_path = ConfigItem("LocalCLI", "ClaudePath", "")
+    claude_cli_model = ConfigItem("LocalCLI", "ClaudeModel", "")
+    claude_cli_effort = OptionsConfigItem(
+        "LocalCLI", "ClaudeEffort", "", OptionsValidator(["", "low", "medium", "high"])
+    )
+
+    cli_batch_size = RangeConfigItem("LocalCLI", "BatchSize", 40, RangeValidator(10, 100))
+    cli_thread_num = RangeConfigItem("LocalCLI", "ThreadNum", 2, RangeValidator(1, 4))
+    cli_timeout_seconds = RangeConfigItem("LocalCLI", "TimeoutSeconds", 180, RangeValidator(60, 600))
+
     # ------------------- 翻译配置 -------------------
     translator_service = OptionsConfigItem(
         "Translate",
@@ -222,6 +250,35 @@ class Config(QConfig):
     )
     faster_whisper_preserve_source_audio = ConfigItem(
         "FasterWhisper", "PreserveSourceAudio", True, BoolValidator()
+    )
+    faster_whisper_decode_mode = OptionsConfigItem(
+        "FasterWhisper",
+        "DecodeMode",
+        WHISPER_DECODE_SEQUENTIAL,
+        OptionsValidator(list(WHISPER_DECODE_MODES)),
+    )
+    faster_whisper_batch_size = RangeConfigItem(
+        "FasterWhisper", "Ct2BatchSize", 8, RangeValidator(1, 32)
+    )
+    faster_whisper_persistent_worker = ConfigItem(
+        "FasterWhisper", "PersistentWorker", True, BoolValidator()
+    )
+    # 四档人声分离策略："" 表示兼容沿用旧版 FfMdxKim2 布尔开关
+    vocal_separation_mode = OptionsConfigItem(
+        "FasterWhisper",
+        "VocalSeparationMode",
+        "",
+        OptionsValidator(["", *VOCAL_SEPARATION_MODES]),
+    )
+    # MOSS 0.9B 独立实验后端配置
+    moss_auto_fallback = ConfigItem("MossASR", "AutoFallback", False, BoolValidator())
+    moss_model_dir = ConfigItem("MossASR", "ModelDir", "")
+    moss_compile_mode = OptionsConfigItem(
+        "MossASR", "CompileMode", MOSS_COMPILE_EAGER, OptionsValidator(list(MOSS_COMPILE_MODES))
+    )
+    moss_aligner_dir = ConfigItem("MossASR", "AlignerDir", "")
+    moss_persistent_worker = ConfigItem(
+        "MossASR", "PersistentWorker", True, BoolValidator()
     )
     # 文本处理参数
     faster_whisper_one_word = ConfigItem(

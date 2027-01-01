@@ -97,9 +97,12 @@ class SubtitleThread(CancellableThread):
         requested = self.task.subtitle_config
         base_url, api_key = normalize_llm_credentials(requested.base_url, requested.api_key)
         llm_model = (requested.llm_model or "").strip()
-        if not llm_model:
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+        implicit_cli = not llm_model and is_local_cli_url(base_url)
+        if not llm_model and not implicit_cli:
             raise ValueError(self.tr("未配置 LLM 模型名称，请在设置中选择或填写模型"))
-        return replace(requested, base_url=base_url, api_key=api_key, llm_model=llm_model)
+        return replace(requested, base_url=base_url, api_key=api_key, llm_model=llm_model,
+                       use_cache=requested.use_cache and not implicit_cli)
 
     def _set_stage_count(self, count: int) -> None:
         self._stage_count = max(1, int(count))

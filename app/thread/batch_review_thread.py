@@ -7,7 +7,7 @@ from PyQt5.QtCore import pyqtSignal
 
 from app.application.project_service import ProjectService
 from app.components.subtitle_table_model import SubtitleTableModel
-from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
+from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio, review_transcribe_config
 from app.core.bk_asr.row_retranscriber import (
     QWEN_FAST_MODE, apply_multipass_context_ranking, extract_glossary_source_terms,
     multipass_retranscribe_rows, relisten_span_key,
@@ -135,7 +135,7 @@ class BatchReviewJob:
             raise StateConflictError("原声已改变，请重新快听")
         progress(0, f"千问快听 {len(self.payload)} 段")
         results = multipass_retranscribe_rows(
-            audio.path, self.payload, self.transcribe_config, progress=progress,
+            audio.path, self.payload, review_transcribe_config(audio, self.transcribe_config), progress=progress,
             include_merged=False, include_wide=False, qwen_only=True,
         )
         check_cancelled()

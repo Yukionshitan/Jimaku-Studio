@@ -44,6 +44,8 @@ from app.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
 from app.components.hallucination_setting_group import HallucinationSettingGroup
 from app.config import BIN_PATH, CACHE_PATH, MODEL_PATH
 from app.core.entities import (
+    VOCAL_SEPARATION_AUTO, VOCAL_SEPARATION_FULL, VOCAL_SEPARATION_RAW, VOCAL_SEPARATION_SUSPECT_ONLY,
+    WHISPER_DECODE_SEQUENTIAL,
     FasterWhisperModelEnum,
     TranscribeLanguageEnum,
     VadMethodEnum,
@@ -740,6 +742,8 @@ class FasterWhisperSettingWidget(QWidget):
              self.tr("优先用 BS-RoFormer 分离人声，供转录和复听")),
             ("mono_mdx", self.tr("单声道降采样分离（兼容）"),
              self.tr("先转 16 kHz 单声道再分离，可能损失轻声")),
+            ("auto", self.tr("自动判断"), self.tr("根据声学场景决定是否分离，无法判断时使用原声")),
+            ("suspect_only", self.tr("仅疑点分离"), self.tr("用原声识别，复听疑点时同时比较人声和原声")),
         ]
         self.vocal_separation_card = MyComboBoxSettingCard(
             FIF.MUSIC,
@@ -848,7 +852,8 @@ class FasterWhisperSettingWidget(QWidget):
         self.manage_model_card.linkButton.clicked.connect(self._show_model_manager)
         self.vad_filter_card.checkedChanged.connect(self._on_vad_filter_changed)
         self.vocal_separation_card.currentIndexChanged.connect(self._on_vocal_mode_changed)
-        cfg.faster_whisper_ff_mdx_kim2.valueChanged.connect(self._sync_vocal_mode_from_cfg)
+        cfg.vocal_separation_mode.valueChanged.connect(self._sync_vocal_mode_from_cfg)
+        cfg.faster_whisper_ff_mdx_kim2.valueChanged.connect(self._sync_legacy_vocal_mode)
         cfg.faster_whisper_preserve_source_audio.valueChanged.connect(self._sync_vocal_mode_from_cfg)
         self.preset_card.currentTextChanged.connect(lambda name: cfg.set(cfg.faster_whisper_preset, name))
         cfg.faster_whisper_preset.valueChanged.connect(self._apply_preset)
@@ -862,12 +867,23 @@ class FasterWhisperSettingWidget(QWidget):
         self._on_vad_filter_changed(cfg.faster_whisper_vad_filter.value)
         self._sync_vocal_mode_from_cfg()
 
+    def _sync_legacy_vocal_mode(self, *_):
+        if not self._syncing_vocal_mode and cfg.vocal_separation_mode.value in (
+            VOCAL_SEPARATION_RAW, VOCAL_SEPARATION_FULL,
+        ):
+            cfg.set(cfg.vocal_separation_mode, VOCAL_SEPARATION_FULL if cfg.faster_whisper_ff_mdx_kim2.value
+                    else VOCAL_SEPARATION_RAW, save=False)
+        self._sync_vocal_mode_from_cfg()
+
     def _sync_vocal_mode_from_cfg(self, *_):
         if self._syncing_vocal_mode:
             return
         self._syncing_vocal_mode = True
         try:
-            if not cfg.faster_whisper_ff_mdx_kim2.value:
+            mode = cfg.vocal_separation_mode.value
+            if mode in (VOCAL_SEPARATION_AUTO, VOCAL_SEPARATION_SUSPECT_ONLY):
+                index = 3 if mode == VOCAL_SEPARATION_AUTO else 4
+            elif mode == VOCAL_SEPARATION_RAW or (not mode and not cfg.faster_whisper_ff_mdx_kim2.value):
                 index = 0
             elif cfg.faster_whisper_preserve_source_audio.value:
                 index = 1
@@ -885,18 +901,14 @@ class FasterWhisperSettingWidget(QWidget):
         try:
             mode, _label, desc = self._vocal_modes[index]
             self.vocal_separation_card.setContent(desc)
-            if mode == "off":
-                cfg.set(cfg.faster_whisper_ff_mdx_kim2, False)
-            elif mode == "source_mdx":
-                cfg.set(cfg.faster_whisper_preserve_source_audio, True)
-                cfg.set(cfg.faster_whisper_ff_mdx_kim2, True)
-            else:
-                cfg.set(cfg.faster_whisper_preserve_source_audio, False)
-                cfg.set(cfg.faster_whisper_ff_mdx_kim2, True)
+            policy = {"off": VOCAL_SEPARATION_RAW, "source_mdx": VOCAL_SEPARATION_FULL,
+                      "mono_mdx": VOCAL_SEPARATION_FULL}.get(mode, mode)
+            cfg.set(cfg.vocal_separation_mode, policy)
+            cfg.set(cfg.faster_whisper_preserve_source_audio, mode != "mono_mdx")
+            cfg.set(cfg.faster_whisper_ff_mdx_kim2, policy == VOCAL_SEPARATION_FULL)
         finally:
             self._syncing_vocal_mode = False
-        if not self._applying_preset and cfg.faster_whisper_preset.value == "轻声对白":
-            cfg.set(cfg.faster_whisper_preset, "自定义")
+        self._mark_custom()
 
     def _mark_custom(self, *_):
         if not self._applying_preset:
@@ -917,8 +929,11 @@ class FasterWhisperSettingWidget(QWidget):
             return
         FasterWhisperSettingWidget._applying_preset = True
         try:
+            cfg.set(cfg.vocal_separation_mode, "")
             cfg.set(cfg.faster_whisper_model, FasterWhisperModelEnum(preset["model"]))
             cfg.set(cfg.faster_whisper_device, "cuda")
+            cfg.set(cfg.faster_whisper_decode_mode, WHISPER_DECODE_SEQUENTIAL)
+            cfg.set(cfg.faster_whisper_batch_size, 1)
             cfg.set(cfg.faster_whisper_vad_filter, True)
             cfg.set(cfg.faster_whisper_vad_method, VadMethodEnum.SILERO_V4)
             cfg.set(cfg.faster_whisper_vad_threshold, preset.get("vad_threshold", 0.4))

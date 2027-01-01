@@ -88,6 +88,7 @@ class SubtitleWorkspace(QObject):
     gap_scan_changed = pyqtSignal()
     review_state_changed = pyqtSignal()
     relisten_cache_changed = pyqtSignal()
+    corrections_adopted = pyqtSignal()
     revisions_changed = pyqtSignal()
     source_revisions_changed = pyqtSignal()
     stale_write_rejected = pyqtSignal(object)  # StaleWriteRejection
@@ -110,6 +111,7 @@ class SubtitleWorkspace(QObject):
         self.gap_scan_rows: List[Any] = []
         self.gap_review_revision = 0
         self.shadow_report: Any = None
+        self.shadow_verification_running = False
         self.dismissed_review_ids: Set[str] = set()
         self.pending_synthesis: Optional[Tuple[str, str]] = None
         self.work_output_path: Optional[str] = None

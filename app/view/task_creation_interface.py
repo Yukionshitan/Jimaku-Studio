@@ -71,6 +71,13 @@ from app.core.entities import (
     TranslatorServiceEnum,
 )
 from app.core.utils.faster_whisper_runtime import PRESETS as FASTER_WHISPER_PRESETS
+from app.core.workflow_modes import (
+    WORKFLOW_MODE_CUSTOM,
+    WORKFLOW_MODE_ORDER,
+    WORKFLOW_MODES,
+    apply_workflow_mode,
+    detect_active_workflow_mode,
+)
 from app.core.subtitle_processor.translation_state import atomic_write_json
 from app.thread.video_download_thread import VideoDownloadThread
 from app.view.log_window import LogWindow
@@ -200,6 +207,9 @@ def _current_llm_model_label(service: LLMServiceEnum) -> str:
         LLMServiceEnum.LM_STUDIO: cfg.lm_studio_model.value,
         LLMServiceEnum.GEMINI: cfg.gemini_model.value,
         LLMServiceEnum.CHATGLM: cfg.chatglm_model.value,
+        LLMServiceEnum.ANTIGRAVITY_CLI: cfg.agy_cli_model.value or "agy",
+        LLMServiceEnum.CODEX_CLI: cfg.codex_cli_model.value or "codex",
+        LLMServiceEnum.CLAUDE_CLI: cfg.claude_cli_model.value or "claude",
     }
     return str(mapping.get(service, "")).strip()
 
@@ -760,9 +770,18 @@ class TaskCreationInterface(QWidget):
         self.search_input.textChanged.connect(self.on_search_input_changed)
         self.log_button.clicked.connect(self.show_log_window)
 
+        self._suppress_preset_refresh = False
+
         self._cfg_listeners = [
             cfg.transcribe_model,
+            cfg.moss_auto_fallback,
             cfg.faster_whisper_preset,
+            cfg.vocal_separation_mode, cfg.faster_whisper_preserve_source_audio,
+            cfg.faster_whisper_ff_mdx_kim2,
+            cfg.faster_whisper_decode_mode, cfg.faster_whisper_batch_size,
+            cfg.faster_whisper_vad_filter, cfg.faster_whisper_vad_method,
+            cfg.faster_whisper_device, cfg.faster_whisper_ff_speechnorm,
+            cfg.faster_whisper_persistent_worker,
             cfg.faster_whisper_model,
             cfg.llm_service,
             cfg.translator_service,
@@ -776,9 +795,16 @@ class TaskCreationInterface(QWidget):
             cfg.ollama_model,
             cfg.lm_studio_model,
             cfg.chatglm_model,
+            cfg.agy_cli_model,
+            cfg.codex_cli_model,
+            cfg.claude_cli_model,
         ]
         for item in self._cfg_listeners:
-            item.valueChanged.connect(self._refresh_preset_bar)
+            item.valueChanged.connect(self._on_cfg_preset_changed)
+
+    def _on_cfg_preset_changed(self, *_):
+        if not getattr(self, "_suppress_preset_refresh", False):
+            self._refresh_preset_bar()
 
     def closeEvent(self, event):
         self.cancel_downloads()
@@ -786,7 +812,7 @@ class TaskCreationInterface(QWidget):
             self.log_window.close()
         for item in getattr(self, "_cfg_listeners", ()):
             try:
-                item.valueChanged.disconnect(self._refresh_preset_bar)
+                item.valueChanged.disconnect(self._on_cfg_preset_changed)
             except (TypeError, RuntimeError):
                 pass
         super().closeEvent(event)
@@ -802,7 +828,10 @@ class TaskCreationInterface(QWidget):
     def _refresh_preset_bar(self, *_):
         # 1. ASR preset & engine summary + dropdown menu
         model_enum = cfg.transcribe_model.value
-        if model_enum == TranscribeModelEnum.FASTER_WHISPER:
+        active_workflow_mode = detect_active_workflow_mode(cfg)
+        if not self.ocr_selected and active_workflow_mode != WORKFLOW_MODE_CUSTOM:
+            asr_label = f"模式 · {active_workflow_mode}"
+        elif model_enum == TranscribeModelEnum.FASTER_WHISPER:
             preset_name = cfg.faster_whisper_preset.value
             if preset_name == "自定义":
                 asr_label = f"ASR · {cfg.faster_whisper_model.value.value}"
@@ -814,6 +843,14 @@ class TaskCreationInterface(QWidget):
         self.asr_preset_button.adjustSize()
 
         asr_menu = RoundMenu(parent=self)
+        for mode_id in WORKFLOW_MODE_ORDER:
+            spec = WORKFLOW_MODES[mode_id]
+            is_active = not self.ocr_selected and active_workflow_mode == mode_id
+            prefix = "✓ " if is_active else "    "
+            action = Action(text=f"{prefix}处理模式 · {spec.badge}")
+            action.triggered.connect(lambda _checked=False, m=mode_id: self.select_workflow_mode(m))
+            asr_menu.addAction(action)
+        asr_menu.addSeparator()
         for preset_name in FASTER_WHISPER_PRESETS:
             is_active = (
                 not self.ocr_selected and model_enum == TranscribeModelEnum.FASTER_WHISPER
@@ -913,19 +950,41 @@ class TaskCreationInterface(QWidget):
         self.ocr_selected = selected
         self._refresh_preset_bar()
 
+    def select_workflow_mode(self, mode_id: str):
+        if mode_id not in WORKFLOW_MODES:
+            return
+        self.ocr_selected = False
+        self._suppress_preset_refresh = True
+        try:
+            apply_workflow_mode(mode_id, cfg)
+            signalBus.transcription_model_changed.emit(cfg.transcribe_model.value.value)
+        finally:
+            self._suppress_preset_refresh = False
+        self._refresh_preset_bar()
+
     def select_asr_preset(self, preset_name: str):
         if preset_name not in FASTER_WHISPER_PRESETS:
             return
         self.ocr_selected = False
-        cfg.set(cfg.transcribe_model, TranscribeModelEnum.FASTER_WHISPER)
-        signalBus.transcription_model_changed.emit(TranscribeModelEnum.FASTER_WHISPER.value)
-        cfg.set(cfg.faster_whisper_preset, preset_name)
+        self._suppress_preset_refresh = True
+        try:
+            cfg.set(cfg.transcribe_model, TranscribeModelEnum.FASTER_WHISPER)
+            signalBus.transcription_model_changed.emit(TranscribeModelEnum.FASTER_WHISPER.value)
+            cfg.set(cfg.vocal_separation_mode, "")
+            cfg.set(cfg.faster_whisper_preset, preset_name)
+        finally:
+            self._suppress_preset_refresh = False
         self._refresh_preset_bar()
 
     def select_asr_model(self, model: TranscribeModelEnum):
-        self.ocr_selected = False
-        cfg.set(cfg.transcribe_model, model)
-        signalBus.transcription_model_changed.emit(model.value)
+        self._suppress_preset_refresh = True
+        try:
+            cfg.set(cfg.moss_auto_fallback, False)
+            self.ocr_selected = False
+            cfg.set(cfg.transcribe_model, model)
+            signalBus.transcription_model_changed.emit(model.value)
+        finally:
+            self._suppress_preset_refresh = False
         self._refresh_preset_bar()
 
     def select_llm_service(self, service: LLMServiceEnum):
@@ -1401,6 +1460,7 @@ class TaskCreationInterface(QWidget):
             TranscribeModelEnum.WHISPER_CPP,
             TranscribeModelEnum.WHISPER_API,
             TranscribeModelEnum.FASTER_WHISPER,
+            TranscribeModelEnum.MOSS_ASR,
         ]
         if not self.ocr_selected and need_language_settings and not self.show_language_settings():
             return

@@ -1,3 +1,4 @@
+from dataclasses import replace
 import datetime
 import os
 import tempfile
@@ -7,14 +8,28 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from app.core.bk_asr import transcribe
 from app.core.bk_asr.asr_evidence import project_evidence_path
+from app.core.bk_asr.audio_clips import build_peaks_sidecar
+from app.core.bk_asr.audio_scene_analyzer import (
+    analyze_audio_scene,
+    write_scene_analysis_sidecar,
+)
 from app.core.bk_asr.gpu_runtime import app_temp_dir
-from app.core.bk_asr.vocal_separator import prepare_dialogue_track
+from app.core.bk_asr.vocal_separator import _project_audio, prepare_dialogue_track, save_review_audio_policy
 from app.core.bk_asr.segmentation_router import (
     extract_protected_segment_ids,
     is_dp_segmented_track,
     normalize_segmentation_backend,
 )
-from app.core.entities import SEGMENTATION_BACKEND_DP_EXPERIMENTAL, TranscribeTask, TranscribeModelEnum
+from app.core.entities import (
+    SEGMENTATION_BACKEND_DP_EXPERIMENTAL,
+    TranscribeModelEnum,
+    TranscribeTask,
+    VOCAL_SEPARATION_AUTO,
+    VOCAL_SEPARATION_FULL,
+    VOCAL_SEPARATION_RAW,
+    VOCAL_SEPARATION_SUSPECT_ONLY,
+    effective_vocal_separation_mode,
+)
 from app.core.subtitle_processor.translation_state import ProjectTranslationState
 from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
@@ -154,29 +169,69 @@ class TranscriptThread(CancellableThread):
             self.progress.emit(0, self.tr("提取音频中"))
             logger.info(f"开始转换音频")
 
-            use_separation = (config.transcribe_model == TranscribeModelEnum.FASTER_WHISPER
-                              and config.faster_whisper_ff_mdx_kim2)
+            effective_config = config
+            is_faster_whisper = config.transcribe_model == TranscribeModelEnum.FASTER_WHISPER
+            sep_mode = effective_vocal_separation_mode(config) if is_faster_whisper else VOCAL_SEPARATION_RAW
+            use_separation = False
+            use_raw_boost = False
+            if is_faster_whisper:
+                if sep_mode == VOCAL_SEPARATION_FULL:
+                    use_separation = True
+                    effective_config = replace(config, faster_whisper_ff_mdx_kim2=True)
+                elif sep_mode == VOCAL_SEPARATION_RAW:
+                    use_separation = False
+                    if effective_config.faster_whisper_ff_mdx_kim2:
+                        effective_config = replace(effective_config, faster_whisper_ff_mdx_kim2=False)
+                elif sep_mode == VOCAL_SEPARATION_SUSPECT_ONLY:
+                    use_separation = False
+                    if effective_config.faster_whisper_ff_mdx_kim2:
+                        effective_config = replace(effective_config, faster_whisper_ff_mdx_kim2=False)
+                elif sep_mode == VOCAL_SEPARATION_AUTO:
+                    self.progress.emit(0, self.tr("分析音频声学场景中"))
+                    with measure_stage(logger, "audio_scene_analysis"):
+                        scene_analysis = analyze_audio_scene(str(video_path))
+                    try:
+                        audio_folder, media_fp = _project_audio(str(output_path), str(video_path))
+                        write_scene_analysis_sidecar(audio_folder, media_fp, scene_analysis)
+                    except Exception:
+                        pass
+                    use_separation, use_raw_boost = scene_analysis.resolved_strategy(
+                        legacy_separate=bool(config.faster_whisper_ff_mdx_kim2)
+                    )
+                    effective_config = replace(
+                        effective_config,
+                        faster_whisper_ff_mdx_kim2=use_separation,
+                        faster_whisper_ff_speechnorm=(
+                            True if use_raw_boost else effective_config.faster_whisper_ff_speechnorm
+                        ),
+                    )
+
             with measure_stage(logger, "audio_extraction"):
                 dialogue = (
                     prepare_dialogue_track(str(output_path), str(video_path),
                                            progress=lambda message: self.progress_callback(0, message))
-                    if use_separation and config.faster_whisper_preserve_source_audio else None
+                    if use_separation and effective_config.faster_whisper_preserve_source_audio else None
                 )
                 if dialogue is None:
                     temp_file = tempfile.NamedTemporaryFile(suffix=".wav", dir=app_temp_dir(), delete=False)
                     temp_file.close()
                     if not video2audio(str(video_path), output=temp_file.name, preserve_source_audio=(
-                        use_separation and config.faster_whisper_preserve_source_audio
+                        use_separation and effective_config.faster_whisper_preserve_source_audio
                     )):
                         raise RuntimeError(self.tr("音频转换失败"))
+                    try:
+                        audio_folder, _media_fp = _project_audio(str(output_path), str(video_path))
+                        build_peaks_sidecar(temp_file.name, audio_folder / "peaks.json", media_fingerprint=_media_fp)
+                    except Exception:
+                        pass
             self.progress.emit(0, self.tr("准备识别引擎"))
             logger.info("开始语音转录")
 
-            # 进行转录，并回调进度。 （传入 transcribe_config）
+            # 进行转录，并回调进度。 （传入 effective_config）
             with measure_stage(logger, "transcription"):
                 asr_data = transcribe(
                     str(dialogue) if dialogue else temp_file.name,
-                    self.task.transcribe_config,
+                    effective_config,
                     callback=self.progress_callback,
                     source_name=video_path.name,
                     **({"prepared_dialogue": True} if dialogue else {}),
@@ -201,6 +256,7 @@ class TranscriptThread(CancellableThread):
                     output_path, video_path, config, existing_state, evidence_track=evidence_track
                 )
                 asr_data.to_srt(save_path=str(output_path))
+                save_review_audio_policy(str(output_path), str(video_path), sep_mode, dialogue=bool(dialogue))
                 if evidence_track is not None:
                     try:
                         ev_path, _pid, _label, _fp = project_evidence_path(str(output_path), str(video_path))

@@ -245,6 +245,36 @@ class ReviewService:
             ws.agent_undo_snapshot["metadata_dirty"] = True
         return count
 
+    def _conflicting_proposals(self, rows):
+        """Do not silently resolve a live name warning or overwrite corroborated speech."""
+        from app.core.bk_asr.hallucination_phrases import normalize
+        from app.core.bk_asr.row_retranscriber import (
+            QWEN_FAST_MODE, _is_spelling_variant_same_reading, relisten_span_key,
+        )
+        ws = self.workspace
+        proposals = {i: row for i in rows if (row := self.model._data.get(str(i + 1))) and row.get("corrected_text")}
+        if not proposals:
+            return set()
+        conflicts = set()
+        if ws.semantic_report:
+            from app.components.review_delivery_filters import NAME_WARNING_TITLE_TOKENS
+            for item in semantic_items(ws.semantic_report, self.model._data, self.target_language(),
+                                       ws.dismissed_review_ids, context=ws.active_project_context):
+                if (not item.is_dismissed and item.row_index in proposals
+                        and any(tok in item.title for tok in NAME_WARNING_TITLE_TOKENS)):
+                    conflicts.add(item.row_index)
+        cache = ws.project_service.load_relisten_cache(read_only=True) if ws.subtitle_path else {}
+        for i, row in proposals.items() if cache else ():
+            source = row["original_subtitle"]
+            span = relisten_span_key(row["start_time"], row["end_time"], source)
+            hit = cache.get(f"{QWEN_FAST_MODE}|{span}")
+            if (hit and hit.decode_succeeded and not hit.is_merged and hit.qwen_text
+                    and relisten_span_key(hit.start_ms, hit.end_ms, hit.current_text) == span
+                    and normalize(hit.qwen_text) == normalize(source) != normalize(row["corrected_text"])):
+                conflicts.add(i)
+        return {i for i in conflicts if not _is_spelling_variant_same_reading(
+            proposals[i]["original_subtitle"], proposals[i]["corrected_text"])}
+
     def _bulk_rows(self, rows: Sequence[int]) -> Tuple[List[int], int]:
         """Bulk adoption must not invalidate a pending audio verdict on the same proposal."""
         pending = dict(self.workspace.pending_audio_review)
@@ -252,12 +282,16 @@ class ReviewService:
             entry = advice.get("manifest_item") or {}
             if entry.get("review_with_audio") and entry.get("segment_id"):
                 pending.setdefault(entry["segment_id"], entry)
-        if not pending:
+        conflicts = self._conflicting_proposals(rows)
+        if not pending and not conflicts:
             return list(rows), 0
         context_hash = review_context_hash(self.workspace.active_project_context)
         allowed = []
         skipped = 0
         for index in sorted(set(rows)):
+            if index in conflicts:
+                skipped += 1
+                continue
             key = str(index + 1)
             row = self.model._data.get(key, {})
             sid = row.get("segment_id")
@@ -277,7 +311,18 @@ class ReviewService:
         updated = int(self.model.adopt_corrected_text(rows, skip_high_risk=skip_high_risk))
         if updated:
             self.workspace.dirty = True
+            if self.workspace.semantic_report is not None:
+                self.workspace.corrections_adopted.emit()
         return updated
+
+    def adopt_with_counts(self, rows: Sequence[int], *, skip_high_risk: bool) -> Tuple[int, int]:
+        """Count pending proposals once and reuse the same evidence snapshot for the action."""
+        if self.workspace.is_processing or self.model is None:
+            return 0, 0
+        total = sum(bool(self.model._data.get(str(i + 1), {}).get("corrected_text"))
+                    for i in set(rows)) if skip_high_risk else 0
+        updated = self.adopt_corrected_rows(rows, skip_high_risk=skip_high_risk)
+        return updated, total - updated if skip_high_risk else 0
 
     def count_bulk_adopt_skipped(self, rows: Sequence[int]) -> int:
         if self.model is None:

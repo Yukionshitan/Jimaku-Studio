@@ -24,6 +24,7 @@ from app.core.subtitle_processor.translation_alignment import (
 )
 
 SEGMENT_CACHE_PROMPT_VERSION = "v2.3-ordered-window"
+CLI_SEGMENT_CACHE_PROMPT_VERSION = "v2.4-compact-window"
 
 
 def _gap_bucket(row: Any) -> str:
@@ -49,6 +50,10 @@ def _row_norm_text(row: Any) -> str:
 
 def normalize_provider_id(base_url: str) -> str:
     raw = (base_url or "").strip().rstrip("/").lower()
+    from app.core.subtitle_processor.local_cli.spec import is_local_cli_url, local_cli_provider_id
+
+    if is_local_cli_url(raw):
+        return local_cli_provider_id(raw)
     parsed = urlparse(raw)
     return f"{parsed.netloc}{parsed.path}" if parsed.netloc else raw
 
@@ -105,6 +110,8 @@ class BatchContextSnapshot:
         window_hash = hashlib.sha256(
             json.dumps(window_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+        version = CLI_SEGMENT_CACHE_PROMPT_VERSION if is_local_cli_url(base_url) else SEGMENT_CACHE_PROMPT_VERSION
         return cls(
             window_context_hash=window_hash,
             source_language=(source_language or "").strip().lower(),
@@ -112,7 +119,7 @@ class BatchContextSnapshot:
             provider_id=normalize_provider_id(base_url),
             model_name=(model_name or "").strip(),
             generation_params={"temperature": round(float(temperature), 3), "is_reflect": bool(is_reflect)},
-            prompt_version=f"{SEGMENT_CACHE_PROMPT_VERSION}:{prompt_hash[:16]}",
+            prompt_version=f"{version}:{prompt_hash[:16]}",
             glossary_version=(glossary_version or "").strip(),
             mode=mode,
             exact_dnt_spans_by_slot=dnt_slots if any(dnt_slots) else (),

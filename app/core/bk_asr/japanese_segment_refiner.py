@@ -21,7 +21,7 @@ from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
 # v9: heal mid-word kanji compound chops (関|係, 反|応) and geminate adverb chops (ゆっく|り).
-REFINER_VERSION = "ja-refiner-v9"
+REFINER_VERSION = "ja-refiner-v10"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -203,12 +203,26 @@ def _map_cues_to_words(
     return mapped
 
 
+def _split_inflection(left: str, right: str) -> bool:
+    # The decoder's width cap can fall inside an auxiliary or conjugated verb.
+    return bool(
+        (left.endswith(("てく", "でく")) and right.startswith(("ださ", "だし", "れる", "れた")))
+        or (left.endswith(("てくだ", "でくだ")) and right.startswith(("さ", "し")))
+        or (left.endswith(("ない", "だ", "です")) and right.startswith(("よって", "なって")))
+        or (left.endswith(("にな", "とな")) and right.startswith(("って", "った", "ります")))
+        or (left.endswith("読") and right.startswith(("み取", "んで", "み込", "み上")))
+        or (left.endswith("じゃない") and right.startswith("とダメ"))
+    )
+
+
 def _is_midword_chop(prev_text: str, cur_text: str) -> bool:
     """True when ASR chopped a katakana/ASCII word, 2-kanji compound, or geminate adverb mid-word."""
     p = prev_text.strip()
     c = cur_text.strip()
     if not p or not c:
         return False
+    if _split_inflection(p, c):
+        return True
     if (
         (re.search(r"[ァ-ヺー]$", p) and re.match(r"^[ァ-ヺー]", c))
         or (re.search(r"[A-Za-z0-9]$", p) and re.match(r"^[A-Za-z0-9]", c))
@@ -248,6 +262,9 @@ def _is_orphaned_fragment(
     if not prev_text or not cur_text:
         return False
     same_segment = bool(prev_words and cur_words and prev_words[-1].seg_index == cur_words[0].seg_index)
+    if (same_segment and group_len == 1 and len(prev_text) >= max_chars - 2
+            and _split_inflection(prev_text, cur_text)):
+        return True
     if (same_segment and cur.end_time - cur.start_time < 300 and prev_text == cur_text
             and len(normalize(cur_text)) >= 2 and prev_text.endswith(("?", "？"))):
         return True
@@ -419,6 +436,8 @@ def _score_split(words: list[_TimedWord], k: int) -> tuple[float, int, bool] | N
     right_norm = normalize(right_text)
 
     if not left_norm or not right_norm:
+        return None
+    if _split_inflection(left_text, right_text):
         return None
 
     prev_w = left_words[-1]
@@ -763,7 +782,8 @@ class JapaneseSegmentRefiner:
             attached = (len(group) > 1 and _attached_tail(orig_cues[-1].text)
                         and orig_cues[-1].end_time - orig_cues[-1].start_time < 700
                         and group[-2][1][-1].seg_index == group[-1][1][0].seg_index)
-            if attached and len(parts) == 1 and len(normalize(original_text)) > self.max_chars:
+            inflection = len(orig_cues) == 2 and _split_inflection(orig_cues[0].text, orig_cues[1].text)
+            if (inflection or (attached and len(parts) == 1)) and len(normalize(original_text)) > self.max_chars:
                 # Rebalance at an earlier safe boundary rather than restoring an orphan.
                 cuts = []
                 for k in range(1, len(combined_words)):
@@ -771,9 +791,10 @@ class JapaneseSegmentRefiner:
                     if not scored or scored[0] < .5:
                         continue
                     halves = (combined_words[:k], combined_words[k:])
-                    if all(len("".join(w.norm for w in part)) <= self.max_chars
+                    if all(len("".join(w.norm for w in part)) <= self.max_chars + (4 if inflection else 0)
                            and part[-1].end_ms - part[0].start_ms >= 700 for part in halves):
-                        cuts.append((scored[0], k))
+                        quote = "".join(w.text for w in halves[0]).endswith(("よって", "なって"))
+                        cuts.append((scored[0] + (1 if inflection and quote else 0), k))
                 if cuts:
                     k = max(cuts)[1]
                     parts = [(combined_words[:k], False), (combined_words[k:], False)]

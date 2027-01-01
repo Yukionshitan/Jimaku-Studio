@@ -22,7 +22,11 @@ def _client_options(options, transport):
     return dict(options, http_client=transport(proxies=proxies, **settings))
 
 
-def OpenAI(**options) -> openai.OpenAI:
+def OpenAI(**options):
+    from app.core.subtitle_processor.local_cli import LocalCLITranslationClient, is_local_cli_url
+
+    if is_local_cli_url(options.get("base_url")):
+        return LocalCLITranslationClient(**options)
     return openai.OpenAI(**_client_options(options, openai.DefaultHttpxClient))
 
 

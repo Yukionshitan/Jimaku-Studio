@@ -37,7 +37,6 @@ from app.core.subtitle_processor.agent_reviewer import (
     validate_agent_manifest_items,
 )
 from app.core.subtitle_processor.review_assistant import (
-    CATEGORY_MISSING,
     PRIORITY_HIGH,
     PRIORITY_LOW,
     PRIORITY_MEDIUM,
@@ -247,7 +246,21 @@ class AgentReviewController(QObject):
         self.workspace.set_processing(self.view, True)
         self.view.task_progress.begin(self.view.tr("正在核查原声证据，随后自动体检并快听…"))
 
-    def start_semantic_scan(self, *, auto_listen=False, config=None) -> None:
+    def recheck_adopted(self):
+        from app.core.subtitle_processor.semantic_review import changed_review_ids
+        ws = self.workspace
+        enabled = getattr(ws.task, "auto_review_after_translation", None)
+        if enabled is None:
+            enabled = cfg.auto_review_after_translation.value
+        if self.view.is_processing or self.view._is_tab_sleeping() or not enabled or not ws.semantic_report:
+            return
+        config = ws.batch_review_config or getattr(ws.task, "subtitle_config", None) or TaskFactory.create_subtitle_config()
+        ids = changed_review_ids(ws.semantic_report, self.model._data.values(), self.review_service.target_language(),
+                                 ws.active_project_context, config, ws.subtitle_path or ws.agent_session_id)
+        if ids:
+            self.start_semantic_scan(config=config, recheck_only=ids)
+
+    def start_semantic_scan(self, *, auto_listen=False, config=None, recheck_only=None) -> None:
         if self.view.is_processing:
             return
         self.view._commit_subtitle_editor()
@@ -255,7 +268,8 @@ class AgentReviewController(QObject):
             self.view.task_progress.reset(self.view.tr("没有可审校的字幕行"))
             self.view.notifications.info(self.view.tr("AI 语义体检"), self.view.tr("请先加载有可审校行的字幕。"), parent=self.view)
             return
-        self.view.task_progress.begin(self.view.tr("正在检查低频术语、假名残留和重听候选…"))
+        note = f"正在补检校正及关联的 {len(recheck_only)} 行…" if recheck_only else "正在检查低频术语、假名残留和重听候选…"
+        self.view.task_progress.begin(self.view.tr(note))
         try:
             for row in self.model._data.values():
                 self.workspace.ensure_row_segment_id(row)
@@ -263,7 +277,7 @@ class AgentReviewController(QObject):
             stretched, boundary = timing_evidence(rows, getattr(self.workspace.shadow_report, "evidence", ()))
             worker = SemanticScanThread(
                 previous=self.workspace.semantic_report, stretched_words=stretched,
-                boundary_words=boundary, auto_listen=auto_listen,
+                boundary_words=boundary, auto_listen=auto_listen, recheck_only=recheck_only,
                 cache_scope=self.workspace.subtitle_path or self.workspace.agent_session_id,
                 rows=rows, language=self.review_service.target_language(),
                 context=deepcopy(self.workspace.active_project_context),
@@ -292,13 +306,15 @@ class AgentReviewController(QObject):
             return
         self.workspace.semantic_report = report
         self.workspace.review_metadata_dirty = True
-        with QSignalBlocker(self.view.high_priority_only_checkbox):
-            self.view.high_priority_only_checkbox.setChecked(False)
+        if not getattr(worker, "recheck_only", None):
+            with QSignalBlocker(self.view.high_priority_only_checkbox):
+                self.view.high_priority_only_checkbox.setChecked(False)
         self.view._refresh_queue()
         live = self.review_service.build_queue(scope="all") if self.view._queue_refresh_pending else self.view._all_items
         pending = sum(it.source == "semantic" and not it.is_dismissed for it in live)
         auto_listen = getattr(worker, "auto_listen", False)
-        desired_filter = "semantic" if pending and not auto_listen else "all"
+        desired_filter = (self.view._queue_filter if getattr(worker, "recheck_only", None) else
+                          "semantic" if pending and not auto_listen else "all")
         if self.view._queue_filter != desired_filter:
             if self.view._queue_refresh_pending:
                 self.view._queue_filter = desired_filter
@@ -318,29 +334,12 @@ class AgentReviewController(QObject):
             self.view._start_detection_listen(brief, partial=report.scanned < report.total)
 
     def attach_gap_readings(self, items):
+        from app.core.subtitle_processor.review_detection import attach_gap_readings
         if not self.relisten.has_gap_readings():
             return
-        gaps = [it for it in items if it.category == CATEGORY_MISSING and it.row_index < 0 and it.source == "verifier"]
-        if not gaps:
-            return
         signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
-        upgraded = False
-        for it in gaps:
-            result = self.relisten.gap_reading(it.start_ms, it.end_ms, signature)
-            if not result or not result.decode_succeeded:
-                continue
-            text = next((c.text for c in getattr(result, "candidates", ()) if c.text and not c.risky), "")
-            if text and not it.candidate_b_text:
-                it.candidate_b_label, it.candidate_b_text = "千问空档候选（待试听）", text
-                if it.priority != PRIORITY_HIGH:
-                    it.priority = PRIORITY_HIGH
-                    upgraded = True
-            if text:
-                it.plain_reason += f" 千问听到「{text}」，请确认是否属于邻句。"
-            else:
-                it.plain_reason += " 千问未提取到可靠对白，请按需试听。"
-        if upgraded:
-            items.sort(key=review_sort_key)
+        if signature:
+            attach_gap_readings(items, lambda start, end: self.relisten.gap_reading(start, end, signature))
 
     def finish_detection(self, note, partial):
         if partial:
@@ -381,9 +380,11 @@ class AgentReviewController(QObject):
                 self.finish_detection(brief + f" · 已复用全部 {len(planned)} 段千问结果", partial)
                 return
             self.view.stop_audition()
+            from app.core.bk_asr.audio_clips import review_transcribe_config
             audio = self.view.resolve_project_audio(ws.subtitle_path, media)
             worker = MultiPassRetranscribeThread(
-                audio.path if audio else media, payload, TaskFactory.create_transcribe_task(media).transcribe_config,
+                audio.path if audio else media, payload,
+                review_transcribe_config(audio, TaskFactory.create_transcribe_task(media).transcribe_config),
                 subtitle_rows=deepcopy(self.model._data), custom_prompt=ws.custom_prompt_text or cfg.custom_prompt_text.value,
                 include_merged=False, include_wide=False, auto_chinese_gloss=False, qwen_only=True,
                 target_language=self.review_service.target_language(),
@@ -428,6 +429,8 @@ class AgentReviewController(QObject):
         if signature != self.project_service.relisten_audio_signature(media):
             self.view.task_progress.fail(self.view.tr("原声已变化，已丢弃过期重听结果"))
             return
+        if saved < len(valid):
+            self.project_service.remember_unsaved_fast(valid, signature)
         self.relisten.cache_detection_results(valid, signature)
         self.view._refresh_queue()
         note = worker.detection_brief + f" · 新听 {len(valid)} 段 · 未完成 {missing} 段"

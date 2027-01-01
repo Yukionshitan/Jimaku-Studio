@@ -21,14 +21,14 @@ Whenever derived logic changes in any of these pipelines, bump the corresponding
 
 | Subsystem | Constant | Current | File |
 |---|---|---|---|
-| Shadow gap/anomaly detector | `DETECTOR_POLICY_VERSION` | `"v8"` | `app/core/bk_asr/asr_verifier.py` |
+| Shadow gap/anomaly detector | `DETECTOR_POLICY_VERSION` | `"v10"` | `app/core/bk_asr/asr_verifier.py` |
 | Hallucination filter | `FILTER_VERSION` | `"whisper-evidence-v16"` | `app/core/bk_asr/hallucination_filter.py` |
-| Japanese boundary refiner | `REFINER_VERSION` | `"ja-refiner-v9"` | `app/core/bk_asr/japanese_segment_refiner.py` |
-| Relisten context scoring | `RELISTEN_SCORING_VERSION` | `"relisten-scoring-v6"` | `app/core/bk_asr/row_retranscriber.py` |
+| Japanese boundary refiner | `REFINER_VERSION` | `"ja-refiner-v10"` | `app/core/bk_asr/japanese_segment_refiner.py` |
+| Relisten context scoring | `RELISTEN_SCORING_VERSION` | `"relisten-scoring-v8"` | `app/core/bk_asr/row_retranscriber.py` |
 | Auto-glossary LLM cache | `AUTO_GLOSSARY_CACHE_VERSION` | `"auto-glossary-v10"` | `app/core/subtitle_processor/auto_glossary.py` |
 | Pre-translation web research | `WEB_RESEARCH_VERSION` | `"web-research-v3"` | `app/core/subtitle_processor/web_research.py` |
-| Semantic review checkpoints | `SEMANTIC_REVIEW_VERSION` | `"semantic-v19"` | `app/core/subtitle_processor/semantic_review.py` |
-| Segment translation prompt | `SEGMENT_CACHE_PROMPT_VERSION` | `"v2.3-ordered-window"` | `app/core/subtitle_processor/segment_cache.py` |
+| Semantic review checkpoints | `SEMANTIC_REVIEW_VERSION` | `"semantic-v22"` | `app/core/subtitle_processor/semantic_review.py` |
+| Segment translation prompt | `SEGMENT_CACHE_PROMPT_VERSION` / `CLI_SEGMENT_CACHE_PROMPT_VERSION` | `"v2.3-ordered-window"` / `"v2.4-compact-window"` | `app/core/subtitle_processor/segment_cache.py` |
 | State / Context schema | `STATE_SCHEMA_VERSION` / `CONTEXT_SCHEMA_VERSION` | `1` / `2` | `translation_state.py` / `translation_context.py` |
 
 - `FasterWhisperASR._read_cache_entry` explicitly validates `derived_verification.hallucination_filter_version` and `refiner_version` (in addition to cache keys) so fallback key reads reject outdated entries.

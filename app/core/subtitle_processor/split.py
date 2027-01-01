@@ -218,6 +218,7 @@ class SubtitleSplitter:
             raise ValueError(f"无效的分段类型: {split_type}，必须是 'semantic' 或 'sentence'")
         self._base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
+        self.timeout = timeout
         self._init_client()
         self._stop_event = threading.Event()
         bucket = RateLimitRegistry.get_bucket(self._base_url, self._api_key, max_concurrency=thread_num)
@@ -233,15 +234,23 @@ class SubtitleSplitter:
         self.max_word_count_cjk = max_word_count_cjk
         self.max_word_count_english = max_word_count_english
         self.progress_callback = progress_callback
-        self.use_cache = use_cache
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+        self.use_cache = bool(use_cache) and not (
+            is_local_cli_url(self._base_url) and not str(model or "").strip()
+        )
         self.is_running = True
         self._init_thread_pool()
         self.cache_manager = CacheManager(str(CACHE_PATH))
 
     def _init_client(self):
         """初始化OpenAI客户端"""
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+
         self._base_url, self._api_key = normalize_llm_credentials(self._base_url, self._api_key)
-        self.client = OpenAI(base_url=self._base_url, api_key=self._api_key, max_retries=0)
+        client_kwargs = dict(base_url=self._base_url, api_key=self._api_key, max_retries=0)
+        if is_local_cli_url(self._base_url) and getattr(self, "timeout", None):
+            client_kwargs["timeout"] = self.timeout
+        self.client = OpenAI(**client_kwargs)
 
     def _init_thread_pool(self):
         """初始化线程池"""

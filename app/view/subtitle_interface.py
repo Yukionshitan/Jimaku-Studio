@@ -1581,7 +1581,8 @@ class SubtitleInterface(QWidget):
             )
         )
         if review_target:
-            notes.insert(0, f"{len(self.task.hallucination_rows)} 行疑似幻觉待确认，已暂存草稿")
+            notes.insert(0, "原声待重新核验，已暂存草稿" if self.task.verification_pending else
+                         f"{len(self.task.hallucination_rows)} 行疑似幻觉待确认，已暂存草稿")
         if should_pause_for_review or review_target or getattr(self.task, "auto_review_after_translation", False):
             self._pending_synthesis = (video_path or "", output_path)
             if self._delegate_review_to_parent:
@@ -2353,8 +2354,7 @@ class SubtitleInterface(QWidget):
         self._commit_subtitle_editor()
         rows_list = list(rows)
         skip_high_risk = skip_high_risk or len(rows_list) > 1
-        skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
-        updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
+        updated, skipped = self.review_service.adopt_with_counts(rows_list, skip_high_risk=skip_high_risk)
         if updated and skipped:
             InfoBar.warning(
                 self.tr("已采用安全校正原文"),

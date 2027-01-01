@@ -24,7 +24,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition
 from app.application.project_service import ProjectSwitchCancelled
 from app.common.config import cfg
 from app.components.audition_controller import AuditionController
-from app.core.bk_asr.audio_clips import resolve_project_audio
+from app.core.bk_asr.audio_clips import resolve_project_audio, review_transcribe_config
 from app.core.bk_asr.asr_data import ASRData, trim_subtitle_ending
 from app.core.bk_asr.gap_review import replace_gap_scan_records
 from app.core.subtitle_media import MEDIA_SUFFIXES
@@ -185,6 +185,7 @@ class ReviewDialogCoordinator(QObject):
         config = TaskFactory.create_transcribe_task(media).transcribe_config
         sub_cfg = TaskFactory.create_subtitle_config()
         audio = resolve_project_audio(source_path, media)
+        config = review_transcribe_config(audio, config)
         audio_context = self._audio_context(media)
         verification_spans = self.workspace.project_service.relisten_verification_spans(media)
         cached_results = {} if force_fresh else self.workspace.project_service.load_relisten_cache(

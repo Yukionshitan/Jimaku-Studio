@@ -236,7 +236,7 @@ class OutputReviewSummary:
         )
 
 
-def output_review_summary(view, *, queue=None):
+def output_review_summary(view, *, queue=None, stamps=None):
     data, ws = view.model._data, view.workspace
     missing, stale, unverified = [], [], []
     for key, row in data.items():
@@ -260,6 +260,10 @@ def output_review_summary(view, *, queue=None):
     risks = []
     if queue is not None or service is not None:
         items = queue if queue is not None else service.build_queue(scope="all")
+        if queue is None and getattr(ws, "project_service", None):
+            from app.core.subtitle_processor.review_detection import attach_saved_gap_readings
+            attach_saved_gap_readings(items, ws.project_service)
+        starts = None
         for item in items:
             if item.is_dismissed or item.priority != "high":
                 continue
@@ -272,14 +276,16 @@ def output_review_summary(view, *, queue=None):
                 index = item.row_index
             if index < 0:
                 # The source queue may be hidden in the translation-only editor.
-                index = min((int(k) - 1 for k, r in data.items() if r.get("review_status") != "ignored"),
-                            default=-1, key=lambda n: abs(data[str(n + 1)]["start_time"] - item.start_ms))
+                if starts is None:
+                    starts = [(r["start_time"], int(k) - 1) for k, r in data.items()
+                              if r.get("review_status") != "ignored"]
+                index = min(starts, default=(0, -1), key=lambda pair: abs(pair[0] - item.start_ms))[1]
             risks.append((index, item.item_id))
     else:
         risks = [(i, "") for i in _unresolved_high_risk_rows(view)]
     lang = ws.effective_target_language() if hasattr(ws, "effective_target_language") else ""
     covered, total = semantic_coverage(getattr(ws, "semantic_report", None), data.values(),
-                                       lang or "简体中文", getattr(ws, "active_project_context", None))
+                                       lang or "简体中文", getattr(ws, "active_project_context", None), stamps=stamps)
     return OutputReviewSummary(tuple(missing), tuple(stale), tuple(unverified), tuple(risks), covered, total)
 
 
@@ -436,6 +442,17 @@ def confirm_export_path(view, file_path, fmt):
 
 
 def confirm_export_hallucinations(view):
+    from app.core.subtitle_processor.export_hallucinations import VerificationPending
+    try:
+        return _confirm_export_hallucinations(view)
+    except VerificationPending as error:
+        from app.thread.review_threads import ShadowVerifierJobs
+        ShadowVerifierJobs.for_workspace(view.workspace).request(force=True)
+        InfoBar.warning(view.tr("等待原声核验"), str(error), duration=5000, parent=view)
+        return False
+
+
+def _confirm_export_hallucinations(view):
     ws = view.workspace
     service = getattr(ws, "project_service", None)
     if service is None:

@@ -17,6 +17,16 @@ from urllib.parse import urlparse
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 
 from app.core.subtitle_processor.daily_quota import is_daily_quota
+from app.core.subtitle_processor.local_cli.errors import (
+    LocalCLIQuotaError,
+    LocalCLITimeoutError,
+    LocalCLITransientError,
+    LocalCLIUnavailableError,
+)
+from app.core.subtitle_processor.local_cli.spec import (
+    is_local_cli_url,
+    parse_local_cli_url,
+)
 from app.core.utils.cancellation import current_batch_quota, current_cancel_event
 
 
@@ -36,6 +46,9 @@ def retry_time_hint(seconds: float) -> str:
 def normalize_llm_credentials(base_url: Optional[str], api_key: Optional[str]) -> tuple[str, str]:
     base_url = (base_url or "").strip()
     api_key = (api_key or "").strip()
+    if is_local_cli_url(base_url):
+        parse_local_cli_url(base_url)
+        return base_url, api_key or "local-cli"
     parsed = urlparse(base_url)
     if not base_url:
         raise ValueError("未配置 LLM Base URL")
@@ -118,6 +131,10 @@ def classify_fatal_api_error(error: Any) -> Optional[FatalAPIError]:
     """Return a FatalAPIError for non-retryable global API failures, preserving format/single-input 400s."""
     if isinstance(error, FatalAPIError):
         return error
+    if isinstance(error, LocalCLIQuotaError):
+        return FatalAPIError(str(error), status_code=429)
+    if isinstance(error, LocalCLIUnavailableError):
+        return FatalAPIError(str(error), status_code=400)
     status = getattr(error, "status_code", None)
     if isinstance(error, RateLimitError) or status is None:
         return None
@@ -874,9 +891,9 @@ class LLMRequestRunner:
                             # Provider exceptions can echo credentials or the submitted text.
                             # Do not let logger.exception reattach them to the safe message.
                             raise fatal from None
-                        timed_out = isinstance(error, (TimeoutError, APITimeoutError))
+                        timed_out = isinstance(error, (TimeoutError, APITimeoutError, LocalCLITimeoutError))
                         if status not in (408, 409, 429, 500, 502, 503, 504) and not (
-                            timed_out or isinstance(error, APIConnectionError)
+                            timed_out or isinstance(error, (APIConnectionError, LocalCLITransientError))
                         ):
                             raise
                         if timed_out and metrics is not None:
@@ -998,23 +1015,49 @@ def _usage_int(obj: Any, attr: str) -> int:
         return 0
 
 
-def extract_cached_prompt_tokens(usage: Any) -> int:
-    """Extract server-side prompt-cache hit tokens across OpenAI, DeepSeek, Claude, and Gemini gateways."""
+def _usage_int_optional(obj: Any, attr: str) -> Optional[int]:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        if attr not in obj or obj[attr] is None:
+            return None
+        val = obj[attr]
+    else:
+        val = getattr(obj, attr, None)
+        if val is None:
+            return None
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        return None
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_cached_prompt_tokens_optional(usage: Any) -> Optional[int]:
+    """Return cached prompt tokens when explicitly reported by the server, or None when unreported."""
     if usage is None:
-        return 0
+        return None
+    found: List[int] = []
     details = (
         usage.get("prompt_tokens_details")
         if isinstance(usage, dict)
         else getattr(usage, "prompt_tokens_details", None)
     )
-    cached = _usage_int(details, "cached_tokens")
-    if cached > 0:
-        return cached
+    cached = _usage_int_optional(details, "cached_tokens")
+    if cached is not None:
+        found.append(cached)
     for field_name in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
-        cached = _usage_int(usage, field_name)
-        if cached > 0:
-            return cached
-    return 0
+        cached = _usage_int_optional(usage, field_name)
+        if cached is not None:
+            found.append(cached)
+    return max(found) if found else None
+
+
+def extract_cached_prompt_tokens(usage: Any) -> int:
+    """Extract server-side prompt-cache hit tokens across OpenAI, DeepSeek, Claude, and Gemini gateways."""
+    cached = extract_cached_prompt_tokens_optional(usage)
+    return int(cached) if cached is not None else 0
 
 
 @dataclass
@@ -1038,6 +1081,11 @@ class TranslationMetrics:
     frozen_skips: int = 0
     prompt_tokens: int = 0
     cached_prompt_tokens: int = 0
+    prompt_cache_reported_requests: int = 0
+    prompt_cache_unreported_requests: int = 0
+    prompt_cache_hit_requests: int = 0
+    prompt_cache_miss_requests: int = 0
+    prompt_cache_reported_prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     elapsed_seconds: float = 0.0
@@ -1061,12 +1109,20 @@ class TranslationMetrics:
         pt = _usage_int(usage, "prompt_tokens")
         ct = _usage_int(usage, "completion_tokens")
         tt = _usage_int(usage, "total_tokens") or (pt + ct)
-        cached_pt = extract_cached_prompt_tokens(usage)
-        if pt > 0:
-            cached_pt = min(pt, cached_pt)
+        raw_cached_pt = extract_cached_prompt_tokens_optional(usage)
+        cached_pt = min(pt, raw_cached_pt) if (raw_cached_pt is not None and pt > 0) else (raw_cached_pt or 0)
         with self._lock:
             self.prompt_tokens += pt
             self.cached_prompt_tokens += cached_pt
+            if raw_cached_pt is None:
+                self.prompt_cache_unreported_requests += 1
+            else:
+                self.prompt_cache_reported_requests += 1
+                self.prompt_cache_reported_prompt_tokens += pt
+                if cached_pt > 0:
+                    self.prompt_cache_hit_requests += 1
+                else:
+                    self.prompt_cache_miss_requests += 1
             self.completion_tokens += ct
             self.total_tokens += tt
 
@@ -1076,5 +1132,11 @@ class TranslationMetrics:
         data.pop("_lock", None)
         pt = int(data.get("prompt_tokens", 0) or 0)
         cached_pt = int(data.get("cached_prompt_tokens", 0) or 0)
+        reported_reqs = int(data.get("prompt_cache_reported_requests", 0) or 0)
+        reported_pt = int(data.get("prompt_cache_reported_prompt_tokens", 0) or 0)
         data["prompt_cache_hit_ratio"] = round(cached_pt / pt, 4) if pt > 0 else 0.0
+        data["prompt_cache_status"] = "reported" if reported_reqs > 0 else "unreported"
+        data["reported_prompt_cache_hit_ratio"] = (
+            round(cached_pt / reported_pt, 4) if reported_reqs > 0 and reported_pt > 0 else None
+        )
         return data

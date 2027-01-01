@@ -356,6 +356,7 @@ def evaluate_run(
     by_style: dict[str, dict[str, int]] = {}
     half_covered_ids = []
     no_overlap_ids = []
+    boundary_errors_ms = []
     semantically_covered_ids = []
 
     # Entity tracking
@@ -374,6 +375,12 @@ def evaluate_run(
 
         cov = _union_coverage(st, en, ja_segs)
         ov_segs = _overlapping_segments(st, en, ja_segs)
+        # Compare outer boundaries of the overlapping cues; a missing cue pays its full duration.
+        if ov_segs:
+            boundary_errors_ms.extend((abs(min(s.start_time for _, s in ov_segs) - st),
+                                       abs(max(s.end_time for _, s in ov_segs) - en)))
+        else:
+            boundary_errors_ms.extend((en - st, en - st))
         ov_text = "".join(s.text for _, s in ov_segs)
         has_loop = any(bool(_SINGLE_KANA_LOOP.search(norm_text(s.text))) for _, s in ov_segs)
 
@@ -558,6 +565,30 @@ def evaluate_run(
                     resolved_wav = candidate_wav
         evidence_diagnostics = analyze_evidence_diagnostics(track, wav_path=resolved_wav)
 
+    # Per-acoustic-scene accuracy breakdown (prevent normal dialogue from masking whisper/BGM regressions)
+    accuracy_by_style: dict[str, dict[str, Any]] = {}
+    for style in sorted({item["style"] for item in per_ref}):
+        items = [item for item in per_ref if item["style"] == style]
+        ref_joined = "".join(item["ja_ref"] for item in items)
+        hyp_joined = "".join(item["ja_hyp"] for item in items)
+        style_written_cer = round(character_error_rate(ref_joined, hyp_joined), 4) if norm_text(ref_joined) else 0.0
+        ref_k = to_kana(ref_joined, glossary)
+        hyp_k = to_kana(hyp_joined, glossary)
+        style_kana_cer = (
+            round(character_error_rate(ref_k, hyp_k), 4)
+            if (ref_k is not None and hyp_k is not None and ref_k)
+            else None
+        )
+        accuracy_by_style[style] = {
+            "total": len(items),
+            "half_covered": sum(1 for item in items if item["half_covered"]),
+            "semantically_covered": sum(1 for item in items if item["semantically_covered"]),
+            "no_overlap": sum(1 for item in items if not item["overlapping_cue_indices"]),
+            "written_cer": style_written_cer,
+            "kana_cer": style_kana_cer,
+            "mean_cue_kana_recall": round(sum(item["kana_recall"] for item in items) / len(items), 4),
+        }
+
     total_refs = len(ref_cues)
     return {
         "schema_version": "baseline-eval-v1",
@@ -576,6 +607,7 @@ def evaluate_run(
         "consistency": consistency,
         "coverage": {
             "total_refs": total_refs,
+            "boundary_mae_ms": round(sum(boundary_errors_ms) / max(1, len(boundary_errors_ms)), 2),
             "half_covered": len(half_covered_ids),
             "half_coverage_rate": round(len(half_covered_ids) / total_refs, 4),
             "semantically_covered": len(semantically_covered_ids),
@@ -590,6 +622,7 @@ def evaluate_run(
             "ref_chars": len(norm_text(full_ref_ja)),
             "hyp_chars": len(norm_text(full_hyp_ja)),
             "mean_cue_kana_recall": round(sum(x["kana_recall"] for x in per_ref) / total_refs, 4),
+            "by_style": accuracy_by_style,
         },
         "entities": {
             "total_occurrences": entity_total,
@@ -631,11 +664,103 @@ def evaluate_run(
     }
 
 
+def check_release_gate(
+    candidate: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    max_cer_regression: float = 0.005,
+) -> dict[str, Any]:
+    """Verify candidate meets per-scene accuracy, missed-line, entity, and hallucination gates."""
+    failures: list[str] = []
+    checks: list[dict[str, Any]] = []
+
+    def _record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "passed": ok, "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    _record(
+        "consistency",
+        bool(candidate.get("consistency", {}).get("passed")),
+        "PASS" if candidate.get("consistency", {}).get("passed") else "; ".join(candidate.get("consistency", {}).get("errors") or ()),
+    )
+
+    ref_hash = baseline.get("reference_sha256")
+    same_ref = bool(ref_hash and candidate.get("reference_sha256") == ref_hash
+                    and candidate["coverage"]["total_refs"] == baseline["coverage"]["total_refs"])
+    _record("reference", same_ref, "参考字幕及行数一致" if same_ref else "参考字幕标识或行数不匹配")
+    _record("baseline_consistency", bool(baseline.get("consistency", {}).get("passed")), "基线一致性")
+    for section, key, higher in (
+        ("coverage", "half_covered", True), ("coverage", "semantically_covered", True),
+        ("coverage", "boundary_mae_ms", False), ("segmentation", "short_under_350ms", False),
+        ("hallucinations", "outside_reference_count", False),
+        ("hallucinations", "known_phrase_count", False),
+        ("hallucinations", "adjacent_repeat_count", False),
+    ):
+        c = candidate.get(section, {}).get(key)
+        b = baseline.get(section, {}).get(key)
+        ok = c is not None and b is not None and (c >= b if higher else c <= b)
+        _record(key, ok, f"{c} vs {b}" if c is not None and b is not None else "缺少指标，请重新评测")
+
+    cand_cer = float(candidate["asr_accuracy"]["written_cer"])
+    base_cer = float(baseline["asr_accuracy"]["written_cer"])
+    cer_delta = round(cand_cer - base_cer, 6)
+    _record(
+        "overall_written_cer",
+        cer_delta <= max_cer_regression + 1e-9,
+        f"{cand_cer:.4f} vs {base_cer:.4f} (delta {cer_delta:+.4f}, limit +{max_cer_regression:.4f})",
+    )
+
+    cand_missed = int(candidate["coverage"]["no_overlap"])
+    base_missed = int(baseline["coverage"]["no_overlap"])
+    _record("overall_no_overlap", cand_missed <= base_missed, f"{cand_missed} vs {base_missed}")
+
+    cand_ent = float(candidate["entities"]["exact_rate"])
+    base_ent = float(baseline["entities"]["exact_rate"])
+    _record("entity_exact_rate", cand_ent >= base_ent - 1e-6, f"{cand_ent:.4f} vs {base_ent:.4f}")
+
+    cand_loops = int(candidate["hallucinations"]["single_kana_loop_count"])
+    base_loops = int(baseline["hallucinations"]["single_kana_loop_count"])
+    _record("single_kana_loops", cand_loops <= base_loops, f"{cand_loops} vs {base_loops}")
+
+    cand_styles = candidate.get("asr_accuracy", {}).get("by_style") or {}
+    base_styles = baseline.get("asr_accuracy", {}).get("by_style") or {}
+    _record("scene_set", bool(base_styles) and set(cand_styles) == set(base_styles),
+            f"{sorted(cand_styles)} vs {sorted(base_styles)}")
+    for style in sorted(set(cand_styles) & set(base_styles)):
+        c_st = cand_styles[style]
+        b_st = base_styles[style]
+        _record(f"scene_size[{style}]", c_st["total"] == b_st["total"] and c_st["total"] > 0,
+                f"{c_st['total']} vs {b_st['total']}")
+        _record(f"scene_detected[{style}]", c_st["no_overlap"] < c_st["total"], "该场景必须有识别覆盖")
+        for key in ("half_covered", "semantically_covered"):
+            _record(f"scene_{key}[{style}]", c_st[key] >= b_st[key], f"{c_st[key]} vs {b_st[key]}")
+        st_delta = round(float(c_st["written_cer"]) - float(b_st["written_cer"]), 6)
+        _record(
+            f"scene_cer[{style}]",
+            st_delta <= max_cer_regression + 1e-9,
+            f"{c_st['written_cer']:.4f} vs {b_st['written_cer']:.4f} (delta {st_delta:+.4f})",
+        )
+        _record(
+            f"scene_no_overlap[{style}]",
+            int(c_st["no_overlap"]) <= int(b_st["no_overlap"]),
+            f"{c_st['no_overlap']} vs {b_st['no_overlap']}",
+        )
+
+    return {"passed": not failures, "checks": checks, "failures": failures}
+
+
 def _pct(val: float | None) -> str:
     return "—" if val is None else f"{val * 100:.1f}%"
 
 
-def render_comparison_markdown(reports: list[dict[str, Any]], title: str = "基线多维评测对照") -> str:
+def render_comparison_markdown(
+    reports: list[dict[str, Any]],
+    title: str = "基线多维评测对照",
+    *,
+    gate_baseline: dict[str, Any] | None = None,
+    max_cer_regression: float = 0.005,
+) -> str:
     lines = [
         f"# {title}",
         "",
@@ -667,15 +792,17 @@ def render_comparison_markdown(reports: list[dict[str, Any]], title: str = "基�
             f"{seg['overlong_ge_10s']} / {seg['multi_ref_merges_ge_3']} |"
         )
 
-    lines.extend(["", "## 按声学场景拆解（语义可用 / 时段覆盖 / 总数）", ""])
+    lines.extend(["", "## 按声学场景拆解（语义可用 / 时段覆盖 / 总数 · 日文 CER）", ""])
     styles = sorted({s for r in reports for s in r["coverage"]["by_style"]})
     lines.append("| 运行标识 | " + " | ".join(styles) + " |")
     lines.append("|---|" + "|".join("---:" for _ in styles) + "|")
     for r in reports:
         cells = []
+        acc_styles = r.get("asr_accuracy", {}).get("by_style") or {}
         for st in styles:
             b = r["coverage"]["by_style"].get(st, {"semantically_covered": 0, "half_covered": 0, "total": 0})
-            cells.append(f"{b['semantically_covered']} / {b['half_covered']} / {b['total']}")
+            cer_str = _pct(acc_styles[st]["written_cer"]) if st in acc_styles else "—"
+            cells.append(f"{b['semantically_covered']}/{b['half_covered']}/{b['total']} · CER {cer_str}")
         lines.append(f"| `{r['run_id']}` | " + " | ".join(cells) + " |")
 
     lines.extend(["", "## 主要问题明细", ""])
@@ -753,6 +880,22 @@ def render_comparison_markdown(reports: list[dict[str, Any]], title: str = "基�
                 f"{wc_rate} | {wc_gaps} | {aa_total} | {aa_dist} |"
             )
         lines.append("")
+
+    if gate_baseline is not None:
+        lines.extend([
+            f"## 上线门槛校验（对照基线：`{gate_baseline['run_id']}`，CER 容差 `+{max_cer_regression * 100:.2f}pp`）",
+            "",
+            "| 候选运行 | 结论 | 未通过项 |",
+            "|---|---|---|",
+        ])
+        for r in reports:
+            if r["run_id"] == gate_baseline["run_id"]:
+                continue
+            gate = check_release_gate(r, gate_baseline, max_cer_regression=max_cer_regression)
+            verdict = "PASS" if gate["passed"] else "FAIL"
+            detail = "无" if gate["passed"] else "；".join(gate["failures"])
+            lines.append(f"| `{r['run_id']}` | {verdict} | {detail} |")
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -778,6 +921,9 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--reports", type=Path, nargs="+", required=True)
     p_cmp.add_argument("--title", default="基线多维评测对照")
     p_cmp.add_argument("--out-md", type=Path)
+    p_cmp.add_argument("--gate-baseline", type=Path, help="可选：作为精度门槛对照的基线评测 JSON")
+    p_cmp.add_argument("--max-cer-regression", type=float, default=0.005, help="允许的最大日文 CER 恶化幅度（默认 0.005 = 0.5pp）")
+    p_cmp.add_argument("--enforce-gate", action="store_true", help="若有候选未通过门槛校验则返回非零退出码")
 
     args = parser.parse_args(argv)
     if args.command == "evaluate":
@@ -837,17 +983,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     reports = [json.loads(p.read_text(encoding="utf-8")) for p in args.reports]
-    versions = {(r["baseline_id"], r.get("reference_sha256"), r["entities"]["total_occurrences"]) for r in reports}
+    gate_baseline = json.loads(args.gate_baseline.read_text(encoding="utf-8")) if args.gate_baseline else None
+    if args.enforce_gate and (not gate_baseline or not any(
+        r["run_id"] != gate_baseline["run_id"] for r in reports
+    )):
+        print("强制验收需要明确的基线和至少一份不同的候选结果。", file=sys.stderr)
+        return 2
+    all_for_version = reports + ([gate_baseline] if gate_baseline is not None else [])
+    versions = {(r["baseline_id"], r.get("reference_sha256"), r["entities"]["total_occurrences"]) for r in all_for_version}
     if len(versions) > 1:
         print("报告使用了不同的参考稿或词表，请使用同一版本重新评测。", file=sys.stderr)
         return 2
-    md = render_comparison_markdown(reports, title=args.title)
+    md = render_comparison_markdown(
+        reports,
+        title=args.title,
+        gate_baseline=gate_baseline,
+        max_cer_regression=args.max_cer_regression,
+    )
     if args.out_md:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
         args.out_md.write_text(md, encoding="utf-8")
     else:
         print(md)
-    return 0 if all(r["consistency"]["passed"] for r in reports) else 2
+    if not all(r["consistency"]["passed"] for r in reports):
+        return 2
+    if gate_baseline is not None and args.enforce_gate:
+        for r in reports:
+            if r["run_id"] == gate_baseline["run_id"]:
+                continue
+            if not check_release_gate(r, gate_baseline, max_cer_regression=args.max_cer_regression)["passed"]:
+                return 3
+    return 0
 
 
 if __name__ == "__main__":

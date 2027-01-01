@@ -45,12 +45,13 @@ from app.core.bk_asr.relisten_groups import relisten_targets
 from app.core.entities import TranscribeConfig
 from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
+from app.core.utils.performance import measure_stage
 
 logger = setup_logger("row_retranscriber")
 # Cached relisten entries keep two layers. Model readings are acoustic evidence and
 # stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
 # on what context was sent, so they are reused only under the same signature.
-RELISTEN_SCORING_VERSION = "relisten-scoring-v6"
+RELISTEN_SCORING_VERSION = "relisten-scoring-v8"
 # Read legacy results for inspection only. Never satisfy a fast request with a dual-model result.
 QWEN_FAST_MODE = "qwen_fast_v1"
 QWEN_SINGLE_MODE = "qwen_single_v1"
@@ -65,13 +66,16 @@ def relisten_scoring_signature(
 ) -> str:
     """Bind scores to the review context and scoring backend, not to API credentials."""
     prompt_slice = str(custom_prompt or "").strip()[:1200]
-    model = str(getattr(subtitle_config, "llm_model", "") or "").strip() or "gpt-4o-mini"
+    from app.core.subtitle_processor.local_cli.spec import configured_model, is_local_cli_url, local_cli_provider_id
     raw_endpoint = str(getattr(subtitle_config, "base_url", "") or "").strip()
+    model = configured_model(raw_endpoint, getattr(subtitle_config, "llm_model", ""), "gpt-4o-mini")
     try:
         parsed = urlsplit(raw_endpoint)
         endpoint = (parsed.scheme.lower(), parsed.netloc.rsplit("@", 1)[-1].lower(), parsed.path.rstrip("/"))
     except ValueError:
         endpoint = ()
+    if is_local_cli_url(raw_endpoint):
+        endpoint = local_cli_provider_id(raw_endpoint)
     basis = {
         "v": RELISTEN_SCORING_VERSION,
         "scorer": [model, endpoint],
@@ -86,7 +90,9 @@ def relisten_scoring_signature(
         "source_confirmed": bool(request.get("source_confirmed")),
     }
     digest = hashlib.sha256(json.dumps(basis, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    return f"{RELISTEN_SCORING_VERSION}:{digest[:20]}"
+    # Implicit CLI defaults can change between sessions. Only volatile scores are safe.
+    prefix = RELISTEN_SCORING_VERSION if model else "implicit-cli"
+    return f"{prefix}:{digest[:20]}"
 
 
 def has_current_scoring(signature: str) -> bool:
@@ -276,12 +282,14 @@ class RowRetranscribeResult:
     unresolved_verification: bool = False
     scoring_signature: str = ""
     stale_scoring: bool = False
+    acoustic_backend: str = ""
 
     def to_dict(self) -> dict:
         return {
             "kind": "row",
             "scoring_signature": self.scoring_signature,
             "stale_scoring": self.stale_scoring,
+            "acoustic_backend": self.acoustic_backend,
             "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "decode_succeeded": self.decode_succeeded,
@@ -319,6 +327,7 @@ class RowRetranscribeResult:
         result = cls(
             scoring_signature=signature,
             stale_scoring=stale,
+            acoustic_backend=str(data.get("acoustic_backend") or ""),
             unresolved_verification=data.get("unresolved_verification") is True,
             baseline_text=_sanitize_trailing_kana_loop(data.get("baseline_text") or data.get("recommended_text") or recommended),
             row_index=int(data.get("row_index", -1)),
@@ -393,6 +402,7 @@ class RowRetranscribeResult:
             source_rows=self.source_rows,
             member_spans=self.member_spans,
             audio_metrics=self.audio_metrics,
+            acoustic_backend=self.acoustic_backend,
         ))
         if (self.status_note and not self.status_note.startswith("需试听") and not ranked.needs_audition
                 and ranked.recommended_text == self.recommended_text
@@ -411,6 +421,16 @@ def relisten_span_key(
     """Stable content-bound key for caching re-listen results across dialog/app restarts."""
     tag = "merged" if is_merged else "row"
     return f"{tag}|{int(start_ms)}|{int(end_ms)}|{str(current_text or '').strip()}"
+
+
+def acoustic_cache_compatible(entry, expected_backend: str = "") -> bool:
+    """Ensure cached acoustic readings from distinct Qwen models never cross-contaminate."""
+    want = str(expected_backend or "").strip()
+    if not want:
+        return True
+    actual = str(getattr(entry, "acoustic_backend", "") or "").strip()
+    # Unknown and mixed backends cannot certify a reading for a specific model.
+    return actual == want
 
 
 def _row_clip_bounds(start_ms: int, end_ms: int, pad_ms: int) -> Tuple[int, int]:
@@ -696,9 +716,11 @@ def retranscribe_subtitle_rows(
         if qwen_model is not None:
             if progress:
                 progress(70 if engine is not None else 45, f"Qwen3-ASR 正在独立复听 {total} 段原声…")
-            qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
+            with measure_stage(logger, "qwen_relisten") as details:
+                details["clips"] = len(clips)
+                qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
         logger.info(
-            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs",
+            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs stage_recorded=1",
             len(targets), len(clips), decode_start - extraction_start,
             len(clips) if engine is not None and engine.repair_model else 0, qwen_start - decode_start,
             len(clips) if qwen_model is not None else 0, perf_counter() - qwen_start,
@@ -749,6 +771,7 @@ def retranscribe_subtitle_rows(
                     source_rows=target["source_rows"],
                     member_spans=tuple(target.get("member_spans", ())),
                     audio_metrics=clip.get("metrics"),
+                    acoustic_backend=str(q_entry.get("backend") or "") if isinstance(q_entry, dict) else "",
                 )
             )
 
@@ -852,12 +875,14 @@ class MultiPassRowResult:
     scoring_signature: str = ""
     # Saved context scores were dropped as outdated; recommend nothing unheard until re-scored.
     stale_scoring: bool = False
+    acoustic_backend: str = ""
 
     def to_dict(self) -> dict:
         return {
             "kind": "multipass",
             "scoring_signature": self.scoring_signature,
             "stale_scoring": self.stale_scoring,
+            "acoustic_backend": self.acoustic_backend,
             "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "needs_audition": self.needs_audition,
@@ -919,6 +944,7 @@ class MultiPassRowResult:
         return apply_multipass_context_ranking(cls(
             scoring_signature=signature,
             stale_scoring=stale or (data.get("stale_scoring") is True and not keep_scores),
+            acoustic_backend=str(data.get("acoustic_backend") or ""),
             unresolved_verification=data.get("unresolved_verification") is True,
             row_index=int(data.get("row_index", -1)),
             member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
@@ -969,6 +995,7 @@ class MultiPassRowResult:
         return RowRetranscribeResult(
             scoring_signature=self.scoring_signature,
             stale_scoring=self.stale_scoring,
+            acoustic_backend=self.acoustic_backend,
             unresolved_verification=self.unresolved_verification,
             row_index=self.row_index,
             row_key=self.row_key,
@@ -1099,7 +1126,8 @@ def _general_audition_reason(
         len(cur_norm) >= 5
         and not is_nonverbal(result.current_text)
         and not _is_corrupted_or_non_dialogue_original(result.current_text)
-        and (is_nonverbal(best.text) or len(best_norm) <= 2)
+        and (is_nonverbal(best.text) or len(best_norm) <= 2
+             or bool(re.fullmatch(r"(うん|はい|ええ|ああ|そう|いく)\1{1,3}", best_norm)))
     ):
         return "候选将完整对白压缩为极短拟声或单字"
 
@@ -1217,8 +1245,35 @@ def long_span_dialogue(result):
     ]
 
 
+def _track_families(sources: Sequence[str]) -> set[str]:
+    tracks: set[str] = set()
+    for src in sources:
+        if "局部分离" in str(src):
+            tracks.add("separated")
+        else:
+            tracks.add("raw")
+    return tracks
+
+
+def _dual_track_disagreement(ranked: Sequence["MultiPassCandidate"]) -> tuple[bool, bool]:
+    """Return `(has_disagreement, raw_supports_original)` when both raw and localized-separated tracks ran."""
+    non_loop = [c for c in ranked if not c.is_looping]
+    raw_cands = [c for c in non_loop if "raw" in _track_families(c.sources)]
+    sep_cands = [c for c in non_loop if "separated" in _track_families(c.sources)]
+    if not raw_cands or not sep_cands:
+        return False, False
+    # If any candidate is corroborated by both tracks, there is no hard cross-track split.
+    if any(_track_families(c.sources) == {"raw", "separated"} for c in non_loop):
+        return False, False
+    raw_supports_orig = any(c.matches_rejected for c in raw_cands)
+    return True, raw_supports_orig
+
+
 def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = ()):
     """Apply the same recommendation policy to live results and restored evidence."""
+    if (result.audio_metrics or {}).get("review_windows"):
+        # A partial window or neighbouring sentence is never a replacement for the whole cue.
+        return replace(result, recommended_text="", candidates=[], needs_audition=True)
     normalized_cands = []
     for c in result.candidates:
         if not c.matches_rejected and _is_spelling_variant_same_reading(result.current_text, c.text):
@@ -1240,6 +1295,7 @@ def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = 
         eligible = []
     best = next((c for c in eligible if not withdrawn or c.context_fit == "good"), None)
     dual_support = best is not None and best.both_models
+    track_disagree, raw_supports_orig = _dual_track_disagreement(ranked)
     audition = best is None or (withdrawn and not dual_support)
     note = result.status_note
     if best and result.stale_scoring:
@@ -1248,6 +1304,19 @@ def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = 
         best = None
         audition = True
         note = "需试听：保存的语境评分已过期（评分规则或上下文已变），读数仍可用，请重新评分或试听确认"
+    elif track_disagree:
+        audition = True
+        if raw_supports_orig or (dialogue and best not in dialogue):
+            # Never auto-overwrite a trusted original when raw audio still corroborates it,
+            # or allow a short filler candidate to win over a long-span dialogue candidate.
+            best = None
+            note = (
+                "需试听：原声轨与局部分离轨分歧，已保留双轨候选供人工试听确认，未自动覆盖原文"
+                if raw_supports_orig
+                else "需试听：双轨结果不同且长时段存在完整对白候选，请听完整片段"
+            )
+        else:
+            note = "需试听：原声轨与局部分离轨结果不同，已保留双轨候选供试听选择"
     elif dialogue:
         audition = True
         note = "需试听：长时段内短音与完整对白候选冲突，请听完整片段"
@@ -1359,6 +1428,33 @@ def _rank_multipass_candidates(
     return candidates, "", "多路重听未找到可推荐的新候选，疑似复读，请试听原声确认"
 
 
+def _timing_windows(media_path, target):
+    """Bound each diagnostic decode and retain the parent cue for cache validation."""
+    start, end = target["start_ms"], target["end_ms"]
+    duration = end - start
+    if target["row_index"] < 0 or target["is_merged"] or not 0 < duration <= 120000:
+        return []
+    if duration < 300:
+        return [(max(0, start - 1000), end + 1000)]
+    if duration < 10000:
+        return []
+    from app.core.bk_asr.cue_splitter import detect_speech_islands
+    pcm = read_mono16_clip(media_path, start, end)
+    islands = detect_speech_islands(pcm) if pcm else []
+    # Prefer silence between islands, but retain weak speech outside the detector's islands.
+    pauses = [(a[1] + b[0]) // 2 for a, b in zip(islands, islands[1:])]
+    windows = []
+    left = 0
+    while duration - left > 7000:
+        goal = left + min(6000, (duration - left) // 2)
+        cuts = [cut for cut in pauses if left + 3200 <= cut <= min(left + 7000, duration - 1400)]
+        right = min(cuts, key=lambda cut: abs(cut - goal), default=goal)
+        windows.append((start + left, start + right))
+        left = right
+    windows.append((start + left, end))
+    return windows
+
+
 def multipass_retranscribe_rows(
     media_path: str,
     rows_payload: Sequence[Tuple[int, str, int, int, str]],
@@ -1369,10 +1465,11 @@ def multipass_retranscribe_rows(
     include_wide: bool = True,
     targets_override=None,
     qwen_only: bool = True,
+    include_separated_track: Optional[bool] = None,
 ) -> List[MultiPassRowResult]:
     """Run local re-transcription: fast single-pass warm Qwen3-ASR (`qwen_only=True`) or full dual-model multi-pass.
 
-    In `qwen_only=True` mode (recommended default for Japanese projects), only 1 clip per target is
+    In `qwen_only=True` mode (recommended default for Japanese projects), one clip per ordinary target is
     sliced in-memory (auto-boosted when quiet) and decoded by warm persistent Qwen3-ASR without
     loading Whisper. A missing or unsupported Qwen model never changes modes implicitly.
     """
@@ -1408,13 +1505,27 @@ def multipass_retranscribe_rows(
         extraction_start = perf_counter()
         clips: List[dict] = []
         clip_meta: List[Tuple[int, str, str]] = []
-        total_clips = len(targets) * len(pass_specs)
+        windows = {i: spans for i, t in enumerate(targets)
+                   if use_qwen_fast and (spans := _timing_windows(media_path, t))}
+        review_clips = {}
+        total_clips = len(targets) * len(pass_specs) + sum(len(parts) - 1 for parts in windows.values())
         clip_idx = 0
         row_metrics: dict[int, dict] = {}
         engine = None
         qwen_model = pre_qwen_model if use_qwen_fast else None
 
         for t_idx, target in enumerate(targets):
+            if t_idx in windows:
+                review_clips[t_idx] = []
+                for left, right in windows[t_idx]:
+                    check_cancelled()
+                    wav_path = folder / f"timing-{clip_idx}.wav"
+                    _extract_fast_qwen_clip(media_path, left, right, wav_path, pad_ms=0)
+                    review_clips[t_idx].append((clip_idx, left, right))
+                    clips.append({"index": clip_idx, "path": str(wav_path), "whisper": ""})
+                    clip_meta.append((t_idx, "timing", "时间轴复听"))
+                    clip_idx += 1
+                continue
             for pass_id, pass_label, pad_ms, boost in pass_specs:
                 check_cancelled()
                 if progress:
@@ -1464,6 +1575,35 @@ def multipass_retranscribe_rows(
                     engine, qwen_model = _resolve_clip_engines(clips[0]["path"], transcribe_config)
                 clip_idx += 1
 
+        from app.core.entities import VOCAL_SEPARATION_SUSPECT_ONLY, effective_vocal_separation_mode
+        from app.core.bk_asr.vocal_separator import separate_clips_batch
+
+        auto_sep_track = (
+            effective_vocal_separation_mode(transcribe_config) == VOCAL_SEPARATION_SUSPECT_ONLY
+            if transcribe_config is not None
+            else False
+        )
+        want_sep_track = auto_sep_track if include_separated_track is None else bool(include_separated_track)
+        already_separated_file = Path(media_path).name.lower() == "dialogue_16k.wav"
+        if want_sep_track and not already_separated_file:
+            sep_requests = []
+            for t_idx, target in enumerate(targets):
+                if t_idx in windows:
+                    continue
+                s_ms, e_ms = _row_clip_bounds(target["start_ms"], target["end_ms"], 300)
+                sep_wav = folder / f"t{t_idx:03d}-local-sep.wav"
+                sep_requests.append((t_idx, s_ms, e_ms, sep_wav))
+            sep_outputs = separate_clips_batch(
+                media_path,
+                sep_requests,
+                pad_ms=500,
+                progress=(lambda msg: progress(30, msg)) if progress else None,
+            )
+            for t_idx, sep_wav in sorted(sep_outputs.items()):
+                clips.append({"index": clip_idx, "path": str(sep_wav), "whisper": ""})
+                clip_meta.append((t_idx, "local_sep", "局部分离"))
+                clip_idx += 1
+
         decode_start = perf_counter()
         if engine is not None and engine.repair_model:
             if progress:
@@ -1482,9 +1622,11 @@ def multipass_retranscribe_rows(
                         else f"Qwen3-ASR 正在独立批量多路复听 {len(targets)} 项…"
                     ),
                 )
-            qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
+            with measure_stage(logger, "qwen_relisten") as details:
+                details["clips"] = len(clips)
+                qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
         logger.info(
-            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs",
+            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs stage_recorded=1",
             len(targets), len(clips), decode_start - extraction_start,
             len(clips) if engine is not None and engine.repair_model else 0, qwen_start - decode_start,
             len(clips) if qwen_model is not None else 0, perf_counter() - qwen_start,
@@ -1493,12 +1635,15 @@ def multipass_retranscribe_rows(
         per_target_entries: dict[int, List[Tuple[str, str]]] = {i: [] for i in range(len(targets))}
         decoded_targets = set()
 
+        per_target_backends: dict[int, set[str]] = {}
         for c_idx, (t_idx, pass_id, pass_label) in enumerate(clip_meta):
             clip = clips[c_idx]
             w_txt = (clip.get("whisper") or "").strip()
             q_entry = qwen_map.get(c_idx)
             q_decoded = isinstance(q_entry, dict) and isinstance(q_entry.get("text"), str)
             q_txt = q_entry["text"].strip() if q_decoded else ""
+            if q_decoded:
+                per_target_backends.setdefault(t_idx, set()).add(str(q_entry.get("backend") or ""))
             # Only a time-bounded reading can recover a row when both narrow
             # passes failed. The widened clip alone cannot establish silence.
             if w_txt or (pass_id != "wide" and (clip.get("whisper_decoded") or q_decoded)):
@@ -1515,6 +1660,29 @@ def multipass_retranscribe_rows(
             raise RuntimeError("本地模型未完成重听，请检查日志和模型配置后重试")
 
         for t_idx, target in enumerate(targets):
+            if t_idx in review_clips:
+                parts = [(left, right, qwen_map[index]["text"].strip())
+                         for index, left, right in review_clips[t_idx]
+                         if isinstance(qwen_map.get(index), dict) and isinstance(qwen_map[index].get("text"), str)]
+                complete = len(parts) == len(review_clips[t_idx])
+                detail = " · ".join(f"{left // 60000}:{left % 60000 / 1000:04.1f} {text[:80]}"
+                                    for left, right, text in parts if text)
+                results.append(MultiPassRowResult(
+                    row_index=target["row_index"],
+                    row_key=target["row_key"],
+                    start_ms=target["start_ms"],
+                    end_ms=target["end_ms"],
+                    current_text=target["current_text"],
+                    is_merged=bool(target.get("is_merged", False)),
+                    source_rows=tuple(target.get("source_rows", ())),
+                    member_spans=tuple(target.get("member_spans", ())),
+                    needs_audition=True, decode_succeeded=complete,
+                    status_note=("需试听：分窗复听，禁止整行替换。 " if complete else "分窗复听未完成，请重试。 ")
+                                + (detail or "未获得可靠对白"),
+                    audio_metrics={"review_windows": parts},
+                    acoustic_backend="+".join(sorted(per_target_backends.get(t_idx, ()))),
+                ))
+                continue
             cands, best_text, note = _rank_multipass_candidates(
                 per_target_entries[t_idx],
                 target["current_text"],
@@ -1538,6 +1706,7 @@ def multipass_retranscribe_rows(
                     source_rows=target["source_rows"],
                     member_spans=tuple(target.get("member_spans", ())),
                     audio_metrics=row_metrics.get(t_idx),
+                    acoustic_backend="+".join(sorted(per_target_backends.get(t_idx, ()))),
                 )
             ))
 

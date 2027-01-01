@@ -34,7 +34,7 @@ class SemanticScanThread(CancellableThread):
     error = pyqtSignal(str)
 
     def __init__(self, rows, *, language, context, readings, config, previous=None,
-                 cache_scope=None, stretched_words=None, boundary_words=None, auto_listen=False):
+                 cache_scope=None, stretched_words=None, boundary_words=None, auto_listen=False, recheck_only=None):
         super().__init__()
         self.rows = rows
         self.language = language
@@ -45,6 +45,7 @@ class SemanticScanThread(CancellableThread):
         self.stretched_words = stretched_words
         self.boundary_words = boundary_words
         self.auto_listen = auto_listen
+        self.recheck_only = recheck_only
         self.config = config
 
     @cancellable_run
@@ -53,7 +54,7 @@ class SemanticScanThread(CancellableThread):
             report = scan_subtitles(
                 self.rows, language=self.language, context=self.context, readings=self.readings,
                 previous=self.previous, cache_scope=self.cache_scope, stretched_words=self.stretched_words,
-                boundary_words=self.boundary_words,
+                boundary_words=self.boundary_words, recheck_only=self.recheck_only,
                 config=self.config, stop_event=self.cancel_token.event, progress=self.progress.emit,
             )
             check_cancelled()
@@ -604,6 +605,7 @@ class ShadowVerifierJobs(QObject):
     @pyqtSlot()
     def stop(self):
         worker, self.worker = self.worker, None
+        self.workspace.shadow_verification_running = False
         self._requested = self._loaded = None
         if worker is not None:
             worker.stop()
@@ -624,6 +626,7 @@ class ShadowVerifierJobs(QObject):
             self.stop()
             self._requested = key
             self.worker = ShadowVerifierThread(key[1], key[2], ws.gap_records)
+            ws.shadow_verification_running = True
             self.worker.ready.connect(self._ready)
             self.worker.error.connect(self._error)
             self.worker.start()
@@ -636,6 +639,7 @@ class ShadowVerifierJobs(QObject):
             return
         ws = self.workspace
         worker, self.worker = self.worker, None
+        ws.shadow_verification_running = False
         if (ws.project_generation, ws.subtitle_path) != self._requested[:2]:
             return
         try:
@@ -659,6 +663,7 @@ class ShadowVerifierJobs(QObject):
             self._failed(message)
 
     def _failed(self, message):
+        self.workspace.shadow_verification_running = False
         self.stop()
         logger.warning("后台异常诊断未完成：%s", message)
         self.completed.emit(None, message)

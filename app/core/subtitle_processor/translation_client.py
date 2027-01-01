@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import anyio
 from anyio.from_thread import start_blocking_portal
+from app.core.subtitle_processor.local_cli import LocalCLITranslationClient, is_local_cli_url
 from app.core.utils.openai_compat import AsyncOpenAI
 
 
@@ -16,6 +17,14 @@ class TranslationClient:
     """
 
     def __init__(self, **kwargs):
+        self._local_cli = None
+        if is_local_cli_url(kwargs.get("base_url")):
+            self._local_cli = LocalCLITranslationClient(**kwargs)
+            self._resources = ExitStack()
+            self._active = set()
+            self._closed = False
+            self.chat = self._local_cli.chat
+            return
         self._client = AsyncOpenAI(**kwargs)
         self._resources = ExitStack()
         self._portal = self._resources.enter_context(start_blocking_portal())
@@ -51,4 +60,8 @@ class TranslationClient:
         await self._client.close()
 
     def close(self):
+        if self._local_cli is not None:
+            self._closed = True
+            self._local_cli.close()
+            return
         self._resources.close()

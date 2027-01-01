@@ -7,6 +7,7 @@ import json
 from app.core.subtitle_processor.errors import RowFailure, SubtitleValidationError, truncate_preview
 from app.core.subtitle_processor.rate_limit import BatchTransportError, FatalAPIError
 from app.core.subtitle_processor.segment_cache import BatchContextSnapshot, TranslationRequest, build_translation_request
+from app.core.subtitle_processor.translation_chunker import subsplit_chunk
 from app.core.subtitle_processor.cast_validator import validate_self_intro
 from app.core.subtitle_processor.term_rules import (
     BatchDntMaskResult,
@@ -67,12 +68,24 @@ class BatchProcessor:
 
     def run(
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
+        _skip_segment_cache: bool = False,
     ):
         self.translator._check_running()
-        plan = self._prepare_chunk(subtitle_chunk, before, after, _known_rows, _validated)
+        plan = self._prepare_chunk(
+            subtitle_chunk, before, after, _known_rows, _validated,
+            _skip_segment_cache=_skip_segment_cache,
+        )
         active_keys = [key for key in subtitle_chunk if key not in plan.cached_partial_rows]
         if not active_keys:
             return plan.cached_partial_rows
+
+        subsplit_cap = (
+            self.translator._current_cli_subsplit_cap()
+            if _bisect_depth == 0 and getattr(self.translator, "_is_local_cli", False)
+            else None
+        )
+        if subsplit_cap is not None and len(active_keys) > subsplit_cap:
+            return self._run_cli_subsplits(plan, subsplit_cap, _validated)
 
         request = self._build_active_request(plan, active_keys)
         reply = self._request_batch_reply(plan, request, _bisect_depth)
@@ -91,7 +104,9 @@ class BatchProcessor:
             plan, request, rows, refresh_cache, skipped, remaining, risks, locked,
         )
 
-    def _prepare_chunk(self, subtitle_chunk, before, after, _known_rows, _validated) -> ChunkPlan:
+    def _prepare_chunk(
+        self, subtitle_chunk, before, after, _known_rows, _validated, *, _skip_segment_cache: bool = False,
+    ) -> ChunkPlan:
         all_keys = list(subtitle_chunk)
         raw_texts_by_key = {k: self.translator._source_text(subtitle_chunk[k]) for k in all_keys}
         neighbor_texts = [self.translator._source_text(r) for r in (*before, *after)]
@@ -130,8 +145,11 @@ class BatchProcessor:
 
         # Phase 2B two-layer per-segment cache: freeze BatchContextSnapshot BEFORE lookup
         use_segment_cache = (
-            isinstance(self.translator.cache_manager, CacheManager)
-            or getattr(self.translator.cache_manager, "_use_segment_cache", False) is True
+            not _skip_segment_cache
+            and (
+                isinstance(self.translator.cache_manager, CacheManager)
+                or getattr(self.translator.cache_manager, "_use_segment_cache", False) is True
+            )
         )
         seg_request = None
         known_rows = _known_rows or {}
@@ -217,7 +235,8 @@ class BatchProcessor:
                 {"id": key_to_req_id[k]} if k in active_chunk else self.translator._sanitize_neighbor(plan.subtitle_chunk[k])
                 for k in all_keys[first_pos:last_pos + 1]
             ]
-        content = json.dumps(payload, ensure_ascii=False)
+        separators = (",", ":") if self.translator._is_local_cli else None
+        content = json.dumps(payload, ensure_ascii=False, separators=separators)
         sources = [self.translator._source_text(row) for row in (*plan.before, *plan.subtitle_chunk.values(), *plan.after)]
         offset = len(plan.before)
         key_at_pos = {i: k for i, k in enumerate(all_keys, offset) if k in active_chunk}
@@ -242,9 +261,27 @@ class BatchProcessor:
         draft = cached or ""
         finish_reason = None
         if not draft:
-            draft, finish_reason = self.translator._invoke_api(
-                plan.prompt, request.content, target_req_ids, metric_field="batch_requests"
+            can_cli_timeout_bisect = (
+                getattr(self.translator, "_is_local_cli", False)
+                and len(keys) > 12
+                and _bisect_depth < min(2, self.translator.max_bisect_depth)
             )
+            try:
+                invoke_kwargs = {"metric_field": "batch_requests"}
+                if can_cli_timeout_bisect:
+                    invoke_kwargs["max_timeout_retries"] = 0
+                draft, finish_reason = self.translator._invoke_api(
+                    plan.prompt, request.content, target_req_ids, **invoke_kwargs
+                )
+            except BatchTransportError as exc:
+                if (
+                    can_cli_timeout_bisect
+                    and exc.status_code is None
+                    and "超时" in str(exc)
+                ):
+                    self.translator._shrink_cli_subsplit(len(keys))
+                    return None
+                raise
 
         self.translator._check_running()
 
@@ -253,6 +290,8 @@ class BatchProcessor:
             not cached and bool(draft) and self.translator._looks_truncated_json(draft)
         )
         if is_truncated and len(keys) >= 2 and _bisect_depth < self.translator.max_bisect_depth:
+            if getattr(self.translator, "_is_local_cli", False):
+                self.translator._shrink_cli_subsplit(len(keys))
             return None
 
         raw_by_req_id: Dict[str, Any] = {}
@@ -297,6 +336,44 @@ class BatchProcessor:
             if rid in request.req_id_to_key
         }
         return BatchReply(raw, draft, cached, parse_failed)
+
+    def _run_cli_subsplits(self, plan: ChunkPlan, max_sub_items: int, validated):
+        """Split a large CLI parent chunk locally while persisting healthy rows to the parent snapshot."""
+        sub_chunks = subsplit_chunk(
+            plan.subtitle_chunk,
+            max_sub_items,
+            before=plan.before,
+            after=plan.after,
+            context_lines=self.translator.context_lines,
+        )
+        merged = dict(plan.cached_partial_rows)
+        for sub in sub_chunks:
+            self.translator._check_running()
+            sub_known = {k: merged[k] for k in sub.items if k in merged}
+            sub_res = self.translator._translate_chunk(
+                sub.items,
+                before=sub.before,
+                after=sub.after,
+                _bisect_depth=1,
+                _known_rows=sub_known,
+                _validated=validated,
+                _skip_segment_cache=True,
+            )
+            merged.update(sub_res)
+            if validated is not None:
+                validated.update({
+                    k: row
+                    for k, row in sub_res.items()
+                    if k not in sub_known and row and row.translation and not (row.review_note or "").strip()
+                })
+        if plan.seg_request is not None and self.translator.use_cache:
+            self.persist_healthy_segment_cache(
+                request=plan.seg_request,
+                subtitle_chunk=plan.subtitle_chunk,
+                rows=merged,
+                cache_manager=self.translator.cache_manager,
+            )
+        return merged
 
     def _bisect_and_cache(self, plan: ChunkPlan, depth, validated):
         bisected = self.translator._bisect_chunk(

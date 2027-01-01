@@ -1,21 +1,20 @@
 from app.core.utils import openai_compat as openai
 
+from app.core.subtitle_processor.local_cli import (
+    is_local_cli_url,
+    list_local_cli_models,
+    test_local_cli_connection,
+)
 from app.core.subtitle_processor.rate_limit import normalize_llm_credentials
 
 
 def test_openai(base_url, api_key, model):
     """
-    这是一个测试OpenAI API的函数。
-    它使用指定的API设置与OpenAI的GPT模型进行对话。
-
-    参数:
-    user_message (str): 用户输入的消息
-
-    返回:
-    bool: 是否成功
-    str: 错误信息或者AI助手的回复
+    这是一个测试OpenAI API或本地 CLI 后端的函数。
     """
     try:
+        if is_local_cli_url(base_url):
+            return test_local_cli_connection(base_url, model)
         base_url, api_key = normalize_llm_credentials(base_url, api_key)
         with openai.OpenAI(base_url=base_url, api_key=api_key, timeout=10, max_retries=0) as client:
             response = client.chat.completions.create(
@@ -28,6 +27,8 @@ def test_openai(base_url, api_key, model):
 
 
 def get_openai_models(base_url, api_key):
+    if is_local_cli_url(base_url):
+        return list_local_cli_models(base_url)
     try:
         base_url, api_key = normalize_llm_credentials(base_url, api_key)
         with openai.OpenAI(base_url=base_url, api_key=api_key, timeout=5, max_retries=0) as client:

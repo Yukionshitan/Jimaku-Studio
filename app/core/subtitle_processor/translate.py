@@ -7,6 +7,7 @@ import json
 import requests
 import re
 from app.core.bk_asr.asr_data import ASRDataSeg
+from app.core.subtitle_processor.local_cli import is_local_cli_url
 from app.core.subtitle_processor.rate_limit import (
     BatchTransportError,
     FatalAPIError,
@@ -139,6 +140,11 @@ class OpenAITranslator(BaseTranslator):
 
         self._base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
+        self._is_local_cli = is_local_cli_url(self._base_url)
+        if self._is_local_cli and not (model or "").strip():
+            self.use_cache = False
+        self._cli_subsplit_cap: Optional[int] = None
+        self._cli_subsplit_lock = threading.Lock()
         self.chunking_config = chunking_config
         self.verified_glossary = list(verified_glossary or ())
         self.enable_l3_review = bool(enable_l3_review)
@@ -157,13 +163,34 @@ class OpenAITranslator(BaseTranslator):
         self._request_runner = LLMRequestRunner(
             self._rate_limiter, self._stop_event, logger, stage="translate", cancel_message="翻译已取消",
         )
-        self._format_level = 0
-        self._format_ready = False
+        self._format_level = 1 if self._is_local_cli else 0
+        self._format_ready = bool(self._is_local_cli)
         self._format_lock = threading.Lock()
         self.model = model
         self.custom_prompt = custom_prompt
         self.is_reflect = is_reflect
         self.temperature = temperature
+
+    def _effective_timeout(self, target_ids: Optional[Sequence[str]] = None) -> float:
+        if not self._is_local_cli:
+            return float(self.timeout)
+        count = len(target_ids) if target_ids is not None else int(self.batch_num)
+        return max(float(self.timeout), min(300.0, 60.0 + 2.5 * max(1, count)))
+
+    def _shrink_cli_subsplit(self, failed_size: int) -> None:
+        if not self._is_local_cli or failed_size <= 12:
+            return
+        new_cap = max(12, failed_size // 2)
+        with self._cli_subsplit_lock:
+            if self._cli_subsplit_cap is None or new_cap < self._cli_subsplit_cap:
+                self._cli_subsplit_cap = new_cap
+                logger.warning("本地 CLI 翻译触发运行期子窗收缩：后续父窗内子批上限调为 %d 行", new_cap)
+
+    def _current_cli_subsplit_cap(self) -> Optional[int]:
+        if not self._is_local_cli:
+            return None
+        with self._cli_subsplit_lock:
+            return self._cli_subsplit_cap
 
     def _prepare_cast_pairs(self, segments: List[ASRDataSeg]) -> None:
         sample_sources = [seg.text for seg in segments if seg.review_status != "ignored"]
@@ -226,18 +253,49 @@ class OpenAITranslator(BaseTranslator):
 
     def _split_chunks(self, subtitle_dict):
         """Semantic + timing boundary chunker with parameterized ChunkingConfig."""
-        cfg = self.chunking_config or ChunkingConfig(
-            min_items=min(6, max(1, int(self.batch_num))),
-            max_items=max(1, int(self.batch_num)),
-            context_before_lines=self.context_lines,
-            context_after_lines=self.context_lines,
-        )
+        if self.chunking_config is not None:
+            cfg = self.chunking_config
+        elif self._is_local_cli:
+            max_items = max(1, int(self.batch_num))
+            cfg = ChunkingConfig(
+                min_items=min(12, max_items),
+                max_items=max_items,
+                max_input_tokens=max(4000, max_items * 120),
+                request_cost=2.0,
+                context_before_lines=self.context_lines,
+                context_after_lines=self.context_lines,
+            )
+        else:
+            cfg = ChunkingConfig(
+                min_items=min(6, max(1, int(self.batch_num))),
+                max_items=max(1, int(self.batch_num)),
+                context_before_lines=self.context_lines,
+                context_after_lines=self.context_lines,
+            )
         return chunk_subtitle_rows(subtitle_dict, cfg)
+
+    def _split_selected_chunks(self, rows, selected_keys):
+        if not self._is_local_cli:
+            return super()._split_selected_chunks(rows, selected_keys)
+        # Local re-translation uses compact windows even when CLI batch size is large.
+        original_batch = self.batch_num
+        self.batch_num = min(int(self.batch_num), 20)
+        try:
+            return super()._split_selected_chunks(rows, selected_keys)
+        finally:
+            self.batch_num = original_batch
 
     def _init_client(self):
         """初始化OpenAI客户端"""
         self._base_url, self._api_key = normalize_llm_credentials(self._base_url, self._api_key)
-        self.client = OpenAI(base_url=self._base_url, api_key=self._api_key, max_retries=0)
+        client_kwargs: Dict[str, Any] = dict(
+            base_url=self._base_url,
+            api_key=self._api_key,
+            max_retries=0,
+        )
+        if self._is_local_cli:
+            client_kwargs["timeout"] = self.timeout
+        self.client = OpenAI(**client_kwargs)
 
     def set_retry_callback(self, callback: Callable[[str], None]) -> None:
         self._request_runner.on_retry = callback
@@ -464,6 +522,7 @@ class OpenAITranslator(BaseTranslator):
         reference=None,
         history=(),
         metric_field: str = "batch_requests",
+        max_timeout_retries: Optional[int] = None,
     ):
         """Apply the same transport policy to batch, patch, review and single requests."""
         call_kwargs: Dict[str, Any] = {}
@@ -473,6 +532,9 @@ class OpenAITranslator(BaseTranslator):
             call_kwargs["target_ids"] = target_ids
         if reference is not None:
             call_kwargs["reference"] = reference
+        eff_timeout_retries = (
+            self.max_timeout_retries if max_timeout_retries is None else max_timeout_retries
+        )
 
         def request():
             return self._request_runner.invoke(
@@ -481,7 +543,7 @@ class OpenAITranslator(BaseTranslator):
                 metric_field=metric_field,
                 max_rate_limit_retries=self.max_rate_limit_retries,
                 max_transient_retries=self.max_transient_retries,
-                max_timeout_retries=self.max_timeout_retries,
+                max_timeout_retries=eff_timeout_retries,
             )
 
         response = request() if target_ids is None else self._request_structured(request)
@@ -641,6 +703,7 @@ class OpenAITranslator(BaseTranslator):
 
     def _translate_chunk(
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
+        _skip_segment_cache: bool = False,
     ):
         pipeline = BatchProcessor(
             self, alignment_issues, assess_content_risks, persist_healthy_segment_cache,
@@ -648,6 +711,7 @@ class OpenAITranslator(BaseTranslator):
         return pipeline.run(
             subtitle_chunk, before, after, _bisect_depth=_bisect_depth,
             _known_rows=_known_rows, _validated=_validated,
+            _skip_segment_cache=_skip_segment_cache,
         )
 
     @staticmethod
@@ -735,13 +799,13 @@ class OpenAITranslator(BaseTranslator):
         right_before = [*before, *left_chunk.values()]
         left_res = self._translate_chunk(
             left_chunk, before=before, after=left_after, _bisect_depth=depth + 1, _known_rows=known_rows,
-            _validated=validated,
+            _validated=validated, _skip_segment_cache=True,
         )
         if validated is not None:
             validated.update({k: row for k, row in left_res.items() if k not in known_rows and row and row.translation})
         right_res = self._translate_chunk(
             right_chunk, before=right_before, after=after, _bisect_depth=depth + 1, _known_rows=known_rows,
-            _validated=validated,
+            _validated=validated, _skip_segment_cache=True,
         )
         merged = {}
         merged.update(left_res)
@@ -971,7 +1035,10 @@ class OpenAITranslator(BaseTranslator):
             user_content = f"将下面的原文翻译成{self.target_language}：\n{user_content}"
         messages.append({"role": "user", "content": user_content})
         options = dict(
-            model=self.model, messages=messages, temperature=self.temperature, timeout=self.timeout
+            model=self.model,
+            messages=messages,
+            temperature=self.temperature,
+            timeout=self._effective_timeout(target_ids),
         )
         if target_ids is None:
             return self.client.chat.completions.create(**options)
@@ -1028,11 +1095,12 @@ class TranslatorFactory:
         enable_l3_review: bool = False,
         cast_pairs: Optional[Iterable[CastPair]] = None,
         project_hint: str = "",
+        timeout: Optional[float] = None,
     ) -> BaseTranslator:
         """创建翻译器实例"""
         try:
             if translator_type == TranslatorType.OPENAI:
-                return OpenAITranslator(
+                openai_kwargs: Dict[str, Any] = dict(
                     thread_num=thread_num,
                     batch_num=batch_num,
                     target_language=target_language,
@@ -1057,6 +1125,9 @@ class TranslatorFactory:
                     cast_pairs=cast_pairs,
                     project_hint=project_hint,
                 )
+                if timeout is not None:
+                    openai_kwargs["timeout"] = timeout
+                return OpenAITranslator(**openai_kwargs)
             elif translator_type == TranslatorType.GOOGLE:
                 batch_num = 5
                 return GoogleTranslator(

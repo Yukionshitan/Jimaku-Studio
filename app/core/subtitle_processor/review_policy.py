@@ -25,6 +25,23 @@ PRIORITY_ORDER = {
     PRIORITY_LOW: 2,
 }
 
+# 审校三色分层（🔴 必须处理 / 🟠 建议复核 / 🟢 普通提示）
+TIER_MUST_FIX = "must_fix"
+TIER_SUGGEST_REVIEW = "suggest_review"
+TIER_INFO = "info"
+
+REVIEW_TIER_LABELS = {
+    TIER_MUST_FIX: "🔴 必须处理",
+    TIER_SUGGEST_REVIEW: "🟠 建议复核",
+    TIER_INFO: "🟢 普通提示",
+}
+
+REVIEW_TIER_ORDER = {
+    TIER_MUST_FIX: 0,
+    TIER_SUGGEST_REVIEW: 1,
+    TIER_INFO: 2,
+}
+
 CATEGORY_TRANSLATION = "translation_review"
 CATEGORY_MISSING = "missing_speech"
 CATEGORY_RECOGNITION = "recognition_error"
@@ -125,6 +142,8 @@ def humanize_verifier_evidence(
                 f"空档持续 {dur_s:.1f} 秒且检测到语音。不用懂日语：点试听听一下是不是真有人在说话，或点「用中文对比」看候选意思是否贴合前后剧情。",
             )
         if "secondary_not_run" in codes:
+            if "filtered_speech_review" in codes:
+                return (PRIORITY_MEDIUM, "过滤后仍有语音活动", "原读数已过滤，请单独复听空档并核对是否需要补句。")
             if "quiet_vocal_gap" in codes:
                 return (
                     PRIORITY_LOW, f"轻声空档（未复听 · {dur_s:.1f}s）",
@@ -556,3 +575,68 @@ def filter_review_items(
             continue
         result.append(item)
     return result
+
+
+def classify_review_tier(item: ReviewQueueItem) -> str:
+    """Classify any review item into the 3-color action tier: 🔴 must_fix / 🟠 suggest_review / 🟢 info."""
+    if item.source == "receipt" or item.is_dismissed:
+        return TIER_INFO
+    title = str(item.title or "")
+    reason = str(item.plain_reason or "")
+    item_id = str(item.item_id or "")
+    if (item.source == "verifier" and item.category == CATEGORY_RECOGNITION
+            and item.row_index < 0 and not item.region_members):
+        return TIER_INFO
+
+    # 🔴 必须处理：阻断安全交付的明确高风险项（高风险幻觉/复读/异语种、过期译文、缺译、翻译失败、未决核验区间）
+    if (
+        item_id.startswith(("tr-empty:", "tr-fail:", "tr-stale:", "delivery_translation:"))
+        or "译文过期" in title
+        or "缺译" in title
+        or "原文已修改" in reason
+        or "译文依据不同" in reason
+        or item.is_verification_region
+        or "核验未决" in title
+        or (
+            item.priority == PRIORITY_HIGH
+            and (
+                "幻觉" in title
+                or "复读" in title
+                or "乱码" in title
+                or "错语种" in title
+                or "复核未完成" in reason
+                or "未完成复核" in reason
+            )
+        )
+    ):
+        return TIER_MUST_FIX
+
+    # 🟠 建议复核：高优先或中优先的疑似漏句、双模型/双轨分歧、专名错听、原文校正建议
+    if (
+        item.priority in (PRIORITY_HIGH, PRIORITY_MEDIUM)
+        or "分歧" in title
+        or "漏句" in title
+        or "漏听" in title
+        or "专名" in reason
+        or "人名" in title
+    ):
+        return TIER_SUGGEST_REVIEW
+
+    # 🟢 普通提示：低风险、轻微措辞、无需强制逐条试听
+    return TIER_INFO
+
+
+def summarize_review_tiers(items: Sequence[ReviewQueueItem]) -> dict[str, int]:
+    """Count active items across 🔴 must_fix, 🟠 suggest_review, and 🟢 info."""
+    counts = {TIER_MUST_FIX: 0, TIER_SUGGEST_REVIEW: 0, TIER_INFO: 0}
+    for item in items:
+        if item.is_dismissed:
+            continue
+        counts[classify_review_tier(item)] += 1
+    return counts
+
+
+def filter_items_by_tier(items: Sequence[ReviewQueueItem], tier: str) -> List[ReviewQueueItem]:
+    if tier not in REVIEW_TIER_ORDER:
+        return list(items)
+    return [item for item in items if classify_review_tier(item) == tier]

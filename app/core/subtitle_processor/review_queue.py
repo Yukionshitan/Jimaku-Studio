@@ -387,7 +387,7 @@ def _fuse_row_review_items(
                     axes["acoustic"] = max(axes["acoustic"], 2)
 
             if (
-                (it.item_id.startswith(("heur-dense:", "heur-sparse:")) and it.priority == PRIORITY_HIGH)
+                (it.item_id.startswith(("heur-dense:", "heur-sparse:", "heur-duration:")) and it.priority == PRIORITY_HIGH)
                 or ("stretched_short_word" in codes and dur_ms >= OVERLONG_DISPLAY_MS)
                 or ("collapsed_word_timing" in codes)
                 or ("intra_cue_word_gap" in codes)
@@ -1069,6 +1069,31 @@ def build_review_queue(
                     meta_badges=["音文反差"],
                 )
             )
+
+    # Failed or unavailable automatic splits still need a visible, row-bound review action.
+    timing_rows = {it.row_index for it in items if it.category == CATEGORY_ALIGNMENT and it.row_index >= 0}
+    for key, seg in (model_data or {}).items():
+        if not key.isdigit() or seg.get("review_status") in ("ignored", "reviewed"):
+            continue
+        start, end = seg.get("start_time", 0), seg.get("end_time", 0)
+        duration = end - start
+        src = (seg.get("original_subtitle") or "").strip()
+        if not src or not (0 < duration < 300 or duration >= OVERLONG_DISPLAY_MS):
+            continue
+        if int(key) - 1 in timing_rows:
+            continue
+        label = "极短字幕" if duration < 300 else "超长字幕"
+        sid = seg.get("segment_id") or ""
+        iid = f"heur-duration:{sid or key}"
+        items.append(ReviewQueueItem(
+            item_id=iid, source="heuristic", category=CATEGORY_ALIGNMENT,
+            priority=PRIORITY_HIGH, title=f"第 {key} 行 · {label}",
+            plain_reason=f"显示 {duration / 1000:.3f} 秒，请结合邻句和分窗读数核对时间轴。",
+            start_ms=start, end_ms=end, row_index=int(key) - 1, segment_id=sid,
+            official_text=src, translated_text=seg.get("translated_subtitle") or "",
+            is_dismissed=iid in dismissed,
+            meta_badges=[label],
+        ))
 
     region_rows = set()
     region_items = list(verification_region_items(

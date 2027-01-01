@@ -34,9 +34,13 @@ from app.core.subtitle_processor.term_rules import (
 from app.core.subtitle_processor.translation_context import review_context_hash
 from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
+from app.core.utils.performance import measure_stage
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v19"
+SEMANTIC_REVIEW_VERSION = "semantic-v22"
+# Only signed project reports with the same row stamps and review policy may
+# seed a scoped recheck. Never import old global disk checkpoints.
+_PROJECT_VERSIONS = (SEMANTIC_REVIEW_VERSION, "semantic-v21", "semantic-v20")
 _UNCERTAIN = "unconfirmed_attribution"  # internal only, never a model response kind
 _UNCERTAIN_LABEL = "疑点归属未确认"
 RARE_HITS = 3
@@ -138,6 +142,8 @@ class SemanticReport:
     estimated: bool = False
     cache_hits: int = 0
     no_response: int = 0
+    # Invalidated formerly covered rows, never counted as successful results.
+    pending_ids: tuple[str, ...] = ()
 
     @property
     def uncertain_count(self):
@@ -194,13 +200,15 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def semantic_coverage(report, rows, language, context=None):
+def semantic_coverage(report, rows, language, context=None, *, stamps=None):
     rows_list = list(rows)
     total = sum(r.get("review_status") != "ignored" for r in rows_list)
     if not report or report.language != language or report.context_hash != review_context_hash(context):
         return 0, total
     done = {sid: stamp for sid, stamp, *_ in report.results}
-    return sum(done.get(sid) == stamp for sid, stamp in semantic_stamps(rows_list).items()), total
+    if stamps is None:
+        stamps = semantic_stamps(rows_list)
+    return sum(done.get(sid) == stamp for sid, stamp in stamps.items()), total
 
 
 def reconcile_audio_review(report, before, after, reviewed_ids, dismissed_ids, language, context):
@@ -221,7 +229,10 @@ def reconcile_audio_review(report, before, after, reviewed_ids, dismissed_ids, l
             results.append((sid, current[sid], "", ""))
     updated_rows = list(after.values())
     findings = tuple(_live_findings(report.findings, updated_rows, current))
-    return replace(report, findings=findings, total=len(current), scanned=len(results), results=tuple(results))
+    covered = {v[0] for v in results}
+    pending = _invalidated_ids(report, current) - covered
+    return replace(report, findings=findings, total=len(current), scanned=len(results), results=tuple(results),
+                   pending_ids=tuple(s for s in current if s in pending))
 
 
 def serialize_semantic_report(report):
@@ -230,30 +241,36 @@ def serialize_semantic_report(report):
     return {
         "version": SEMANTIC_REVIEW_VERSION, "language": report.language,
         "context_hash": report.context_hash, "signature": report.signature,
+        "pending_ids": list(report.pending_ids),
         "results": list(report.results), "findings": [asdict(f) for f in report.findings],
     }
 
 
 def restore_semantic_report(payload, rows, language, context):
     """A saved report is advisory. Ignore corrupt, stale or foreign records on load."""
-    if (not isinstance(payload, dict) or payload.get("version") != SEMANTIC_REVIEW_VERSION
+    if (not isinstance(payload, dict) or payload.get("version") not in _PROJECT_VERSIONS
             or payload.get("language") != language or payload.get("context_hash") != review_context_hash(context)
             or not isinstance(payload.get("signature"), str)):
         return None
     rows = list(rows)
     stamps = semantic_stamps(rows)
     try:
-        results = tuple(tuple(v) for v in payload["results"]
-                        if _valid_result(v) and stamps.get(v[0]) == v[1])
+        records = [tuple(v) for v in payload["results"] if _valid_result(v) and v[0] in stamps]
+        if len({v[0] for v in records}) != len(records):
+            return None
+        results = tuple(v for v in records if stamps[v[0]] == v[1])
+        pending = payload.get("pending_ids", ())
+        if not isinstance(pending, (list, tuple)) or not all(isinstance(s, str) for s in pending):
+            return None
+        due = (set(pending) | {v[0] for v in records}) - {v[0] for v in results}
         findings = tuple(Finding(**f) for f in payload["findings"]
                          if isinstance(f, dict) and all(isinstance(v, str) for v in f.values())
                          and stamps.get(f["segment_id"]) == f["stamp"])
     except (KeyError, TypeError):
         return None
-    if len({v[0] for v in results}) != len(results):
-        return None
     return SemanticReport(language, findings, len(stamps), len(results), context_hash=payload["context_hash"],
-                          signature=payload["signature"], results=results)
+                          signature=payload["signature"], results=results,
+                          pending_ids=tuple(s for s in stamps if s in due))
 
 
 def _valid_result(v):
@@ -472,9 +489,84 @@ def _attribution_error(lines, index, kind, quote, reason, *, check_neighbours=Tr
     return ""
 
 
+def scan_signature(language, context_hash, config, cache_scope, *, version=SEMANTIC_REVIEW_VERSION):
+    model = str(getattr(config, "llm_model", "") or "").strip()
+    endpoint = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
+    from app.core.subtitle_processor.local_cli.spec import is_local_cli_url, local_cli_provider_id
+    normalized_endpoint = local_cli_provider_id(endpoint) if is_local_cli_url(endpoint) else endpoint
+    return (_digest([version, language, context_hash, model, normalized_endpoint, str(cache_scope or "")]),
+            bool(is_local_cli_url(endpoint) and not model))
+
+
+def _compatible_project_report(report, language, context_hash, config, cache_scope):
+    if not report or report.language != language or report.context_hash != context_hash:
+        return False
+    for version in _PROJECT_VERSIONS:
+        signature, implicit_cli = scan_signature(language, context_hash, config, cache_scope, version=version)
+        if not implicit_cli and signature == report.signature:
+            return True
+    return False
+
+
+def changed_review_ids(report, rows, language, context, config, cache_scope):
+    """Recheck only previously covered rows whose text, timing or linked context changed."""
+    if not _compatible_project_report(report, language, review_context_hash(context), config, cache_scope):
+        return set()
+    return _invalidated_ids(report, semantic_stamps(rows))
+
+
+def _invalidated_ids(report, stamps):
+    changed = set(report.pending_ids).intersection(stamps)
+    changed.update(sid for sid, stamp, *_ in report.results if sid in stamps and stamps[sid] != stamp)
+    return changed
+
+
+def _recheck_batches(lines, positions):
+    """Budget target windows by actual union row/char coverage (no 7x inflation on contiguous runs)."""
+    if not positions:
+        return
+    start = 0
+    covered: set[int] = set()
+    size = 0
+    n_lines = len(lines)
+    for i, pos in enumerate(positions):
+        lo = max(0, pos - CONTEXT_ROWS)
+        hi = min(n_lines, pos + CONTEXT_ROWS + 1)
+        added = [idx for idx in range(lo, hi) if idx not in covered]
+        add_chars = sum(len(lines[idx][2]) + len(lines[idx][3]) + 20 for idx in added)
+        if i > start and (len(covered) + len(added) > BATCH_ROWS or size + add_chars > BATCH_CHARS):
+            yield start, i
+            start = i
+            covered = set(range(lo, hi))
+            size = sum(len(lines[idx][2]) + len(lines[idx][3]) + 20 for idx in covered)
+        else:
+            covered.update(added)
+            size += add_chars
+    if start < len(positions):
+        yield start, len(positions)
+
+
+def _review_windows(lines, positions):
+    windows = []
+    start = 0
+    while start < len(positions):
+        end = start + 1
+        while end < len(positions) and positions[end] == positions[end - 1] + 1:
+            end += 1
+        first, last = positions[start], positions[end - 1] + 1
+        windows.append(dict(
+            ids=[line[0] for line in lines[first:last]],
+            before=[line[2:] for line in lines[max(0, first - CONTEXT_ROWS):first]],
+            after=[line[2:] for line in lines[last:last + CONTEXT_ROWS]],
+        ))
+        start = end
+    return windows
+
+
+@measure_stage(logger, "semantic_review")
 def scan_subtitles(rows, *, language, context=None, readings=None, config=None, client=None,
                    stop_event=None, progress=None, previous=None, cache_scope=None,
-                   stretched_words=None, boundary_words=None):
+                   stretched_words=None, boundary_words=None, recheck_only=None):
     """Scan active rows in order. Preserve original table numbers across ignored rows."""
     stop = stop_event or current_cancel_event() or threading.Event()
 
@@ -557,32 +649,48 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     context_hash = review_context_hash(context)
     # Glossary definitions belong to the context. Hit counts are derived from individual
     # rows and a single edit must not invalidate other rows in the project.
-    endpoint = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
-    signature = _digest([SEMANTIC_REVIEW_VERSION, language, context_hash,
-                         model, endpoint, str(cache_scope or "")])
-    path = Path(app_config.CACHE_PATH) / "semantic_review" / (signature + ".json") if cache_scope else None
+    signature, implicit_cli = scan_signature(language, context_hash, config, cache_scope)
+    path = Path(app_config.CACHE_PATH) / "semantic_review" / (signature + ".json") if cache_scope and not implicit_cli else None
     stamps = semantic_stamps(rows)
     cached = {s: (s, stamp, kind, why) for s, stamp, kind, why in _load_results(path)
               if stamps.get(s) == stamp}
-    if previous and previous.signature == signature and previous.language == language:
+    compatible = _compatible_project_report(previous, language, context_hash, config, cache_scope)
+    invalidated = _invalidated_ids(previous, stamps) if compatible else set()
+    if compatible and (previous.signature == signature or recheck_only is not None or invalidated):
         cached.update({v[0]: v for v in previous.results if stamps.get(v[0]) == v[1]})
+    if recheck_only is None and invalidated and cached:
+        uncovered = stamps.keys() - cached.keys()
+        # Only pack into multi-window recheck batches when all remaining rows are
+        # previously covered invalidated rows; partial-scan resumes with unscanned/failed
+        # rows stay on standard contiguous batches.
+        if uncovered and uncovered <= invalidated:
+            recheck_only = uncovered
     hits = len(cached)
     usage = []
     no_response = 0
     usage_lock = threading.Lock()
     format_level = 0
     pending = []
-    # Keep adjacent context in original order even when resuming a sparse subset.
-    for start, end in _batches(lines):
-        pos = start
-        while pos < end:
-            if rows[lines[pos][0] - 1]["segment_id"] in cached:
-                pos += 1
-                continue
-            a = pos
-            while pos < end and rows[lines[pos][0] - 1]["segment_id"] not in cached:
-                pos += 1
-            pending.append((a, pos, 0, None))
+    def needs_request(pos):
+        sid = rows[lines[pos][0] - 1]["segment_id"]
+        return sid not in cached and (recheck_only is None or sid in recheck_only)
+
+    # Dispatch ranges index positions. Attribution always uses the full original timeline.
+    positions = range(len(lines))
+    if recheck_only is not None:
+        positions = [i for i in positions if needs_request(i)]
+        pending.extend((a, b, 0, None) for a, b in _recheck_batches(lines, positions))
+    else:
+        for start, end in _batches(lines):
+            pos = start
+            while pos < end:
+                if not needs_request(pos):
+                    pos += 1
+                    continue
+                a = pos
+                while pos < end and needs_request(pos):
+                    pos += 1
+                pending.append((a, pos, 0, None))
     background = (context.background or "")[:600] if context else ""
     runner = None
     deferred = []
@@ -595,13 +703,19 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     def request_batch(start, end, repair):
         nonlocal format_level
         check()
-        batch = lines[start:end]
+        selected = positions[start:end]
+        batch = [lines[i] for i in selected]
+        windows = _review_windows(lines, selected)
         request = {
             "language": language, "background": background, "terms": hints[:40],
-            "before": [line[2:] for line in lines[max(0, start - CONTEXT_ROWS):start]], "rows": batch,
-            "after": [line[2:] for line in lines[end:end + CONTEXT_ROWS]],
+            "before": windows[0]["before"] if len(windows) == 1 else [], "rows": batch,
+            "after": windows[0]["after"] if len(windows) == 1 else [],
         }
         prompt = _SYSTEM
+        if len(windows) > 1:
+            request["windows"] = windows
+            prompt += ("\n这是互相独立的补检片段。windows 每项的 ids 对应 rows 中一个连续片段，"
+                       "其 before 和 after 只供该片段参考。禁止拼接不同片段推断问答或对只读上下文报错。")
         if repair and repair.attribution:
             # Do not echo the previous claim or the potentially misleading
             # neighbour. Ask for fresh evidence on this row only.
@@ -679,7 +793,8 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     def record(start, end, issues, *, independent):
         # Only the coordinator updates results and the checkpoint.
         unresolved = []
-        for index in range(start, end):
+        for offset in range(start, end):
+            index = positions[offset]
             key = lines[index][0]
             sid = rows[key - 1]["segment_id"]
             kind, reason, quote = issues.get(key, ("", "", None))
@@ -692,7 +807,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                         # never show the unsupported accusation as evidence.
                         cached[sid] = (sid, stamps[sid], _UNCERTAIN, f"单行复核仍存疑（{error}），请人工核对。")
                     else:
-                        unresolved.append((index, error))
+                        unresolved.append((offset, error))
                     continue
                 if quote.strip() not in reason:
                     reason = f"「{quote.strip()[:60]}」{reason}"
@@ -729,7 +844,10 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                 args = queue.popleft()
                 start, end, _, repair = args
                 active[pool.submit(request_batch, start, end, repair)] = args
-            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            done = set()
+            while not done:
+                check()
+                done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
             for future in done:
                 start, end, depth, repair = active.pop(future)
                 check()
@@ -752,12 +870,12 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                         failures.append((start, end, "模型拒绝回答或触发内容过滤"))
                     elif not isinstance(issues, _InvalidReply):
                         for index, reason in record(start, end, issues, independent=bool(repair and repair.attribution)):
-                            logger.debug("体检第 %d 行疑点归属存疑（%s），单独复核", lines[index][0], reason)
+                            logger.debug("体检第 %d 行疑点归属存疑（%s），单独复核", lines[positions[index]][0], reason)
                             queue.append((index, index + 1, 0, _InvalidReply(reason, attribution=True)))
                     elif end - start > 1 and depth < 2:
                         logger.debug(
                             "体检第 %d–%d 行回复格式无效（%s），拆分后重试",
-                            lines[start][0], lines[end - 1][0], issues.reason,
+                            lines[positions[start]][0], lines[positions[end - 1]][0], issues.reason,
                         )
                         mid = (start + end) // 2
                         queue.appendleft((mid, end, depth + 1, None))
@@ -767,7 +885,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                         # re-submit a sibling that already has a valid checkpoint.
                         logger.debug(
                             "体检第 %d–%d 行回复格式无效（%s），执行定向补扫",
-                            lines[start][0], lines[end - 1][0], issues.reason,
+                            lines[positions[start]][0], lines[positions[end - 1]][0], issues.reason,
                         )
                         queue.append((start, end, depth, issues))
                     else:
@@ -775,35 +893,50 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
             if fatal and not active:
                 raise fatal
 
+    pool = None
+    cancelled = False
     try:
         if own_client and pending:
-            if not config or not model:
+            if not config or (not model and not implicit_cli):
                 raise ValueError("请先在「LLM 配置」中选择模型")
+            endpoint = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
             base, key = normalize_llm_credentials(endpoint, config.api_key)
-            client = OpenAI(base_url=base, api_key=key, timeout=90, max_retries=0)
+            req_timeout = getattr(config, "request_timeout", None)
+            effective_timeout = max(90.0, float(req_timeout)) if req_timeout else 90.0
+            client = OpenAI(base_url=base, api_key=key, timeout=effective_timeout, max_retries=0)
+            if hasattr(client, "bind_stop_event"):
+                client.bind_stop_event(stop)
             bucket = RateLimitRegistry.get_bucket(base, key, max_concurrency=getattr(config, "thread_num", 1) or 1)
             runner = LLMRequestRunner(bucket, stop, logger, stage="review", cancel_message="已取消语义体检")
             if progress:
                 runner.on_retry = lambda message: progress(int(95 * len(cached) / len(lines)), message)
             remaining = runner.max_retry_after
         if pending:
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="semantic") as pool:
-                dispatch(pool, pending)
-                if deferred:
-                    dispatch(pool, sorted(deferred), replay=True)
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="semantic")
+            dispatch(pool, pending)
+            if deferred:
+                dispatch(pool, sorted(deferred), replay=True)
     except Exception as exc:
-        check()
+        if stop.is_set():
+            cancelled = True
+        try:
+            check()
+        except BaseException:
+            cancelled = True
+            raise
         logger.warning("语义体检中断，已扫描 %d/%d 行，错误类型 %s", len(cached), len(lines), type(exc).__name__)
         warnings.append(str(exc) if isinstance(exc, (ValueError, FatalAPIError, BatchTransportError))
                         else "请检查 LLM 配置和网络。")
     finally:
         if own_client and client is not None:
             close_llm_client(client, logger)
+        if pool is not None:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
     check()
     if failures:
         failures.sort()
         for a, b, reason in failures:
-            logger.warning("体检第 %d–%d 行待补扫，%s", lines[a][0], lines[b-1][0], reason)
+            logger.warning("体检第 %d–%d 行待补扫，%s", lines[positions[a]][0], lines[positions[b-1]][0], reason)
         warnings.append(f"{len(failures)} 批待补扫，首批原因为{failures[0][2]}。")
     for key, _, _, tr in lines:
         idx = key - 1
@@ -846,4 +979,5 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                           context_hash, signature, tuple(cached[s] for s in stamps if s in cached),
                           requests=len(usage) + no_response, input_tokens=sum(v[0] for v in usage),
                           output_tokens=sum(v[1] for v in usage), estimated=any(v[2] for v in usage),
-                          cache_hits=hits, no_response=no_response)
+                          cache_hits=hits, no_response=no_response,
+                          pending_ids=tuple(s for s in stamps if s in invalidated and s not in cached))

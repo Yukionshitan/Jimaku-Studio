@@ -14,6 +14,7 @@ from app.core.entities import (
     LANGUAGES,
     FullProcessTask,
     LLMServiceEnum,
+    LOCAL_CLI_LLM_SERVICES,
     SEGMENTATION_BACKEND_DP_EXPERIMENTAL,
     SplitTypeEnum,
     SubtitleConfig,
@@ -156,6 +157,15 @@ class TaskFactory:
             faster_whisper_ff_mdx_kim2=cfg.faster_whisper_ff_mdx_kim2.value,
             faster_whisper_ff_speechnorm=cfg.faster_whisper_ff_speechnorm.value,
             faster_whisper_preserve_source_audio=cfg.faster_whisper_preserve_source_audio.value,
+            faster_whisper_decode_mode=cfg.faster_whisper_decode_mode.value,
+            faster_whisper_batch_size=cfg.faster_whisper_batch_size.value,
+            faster_whisper_persistent_worker=cfg.faster_whisper_persistent_worker.value,
+            vocal_separation_mode=cfg.vocal_separation_mode.value,
+            moss_model_dir=cfg.moss_model_dir.value,
+            moss_compile_mode=cfg.moss_compile_mode.value,
+            moss_aligner_dir=cfg.moss_aligner_dir.value,
+            moss_persistent_worker=cfg.moss_persistent_worker.value,
+            moss_auto_fallback=cfg.moss_auto_fallback.value,
             faster_whisper_one_word=cfg.faster_whisper_one_word.value,
             faster_whisper_prompt=cfg.faster_whisper_prompt.value,
             hallucination_filter=cfg.hallucination_filter_values(),
@@ -294,11 +304,31 @@ class TaskFactory:
             base_url = cfg.chatglm_api_base.value
             api_key = cfg.chatglm_api_key.value
             llm_model = cfg.chatglm_model.value
+        elif current_service in LOCAL_CLI_LLM_SERVICES:
+            from app.core.subtitle_processor.local_cli import build_local_cli_url
+
+            if current_service == LLMServiceEnum.ANTIGRAVITY_CLI:
+                base_url = build_local_cli_url(
+                    "agy", executable=cfg.agy_cli_path.value, effort=cfg.agy_cli_effort.value
+                )
+                llm_model = cfg.agy_cli_model.value
+            elif current_service == LLMServiceEnum.CODEX_CLI:
+                base_url = build_local_cli_url(
+                    "codex", executable=cfg.codex_cli_path.value, effort=cfg.codex_cli_effort.value
+                )
+                llm_model = cfg.codex_cli_model.value
+            else:
+                base_url = build_local_cli_url(
+                    "claude", executable=cfg.claude_cli_path.value, effort=cfg.claude_cli_effort.value
+                )
+                llm_model = cfg.claude_cli_model.value
+            api_key = "local-cli"
         else:
             base_url = ""
             api_key = ""
             llm_model = ""
 
+        is_local_cli = current_service in LOCAL_CLI_LLM_SERVICES
         return SubtitleConfig(
             # 翻译配置
             base_url=base_url,
@@ -312,8 +342,9 @@ class TaskFactory:
             need_reflect=cfg.need_reflect_translate.value,
             need_translate=cfg.need_translate.value,
             need_optimize=cfg.need_optimize.value,
-            thread_num=cfg.thread_num.value,
-            batch_size=cfg.batch_size.value,
+            thread_num=cfg.cli_thread_num.value if is_local_cli else cfg.thread_num.value,
+            batch_size=cfg.cli_batch_size.value if is_local_cli else cfg.batch_size.value,
+            request_timeout=float(cfg.cli_timeout_seconds.value) if is_local_cli else None,
             # 字幕布局、样式
             subtitle_layout=cfg.subtitle_layout.value,
             subtitle_style=TaskFactory.get_subtitle_style(
@@ -331,7 +362,7 @@ class TaskFactory:
             # 字幕提示
             custom_prompt_text=cfg.custom_prompt_text.value,
             export_all_layouts=cfg.export_all_layouts.value,
-            use_cache=cfg.use_translation_cache.value,
+            use_cache=cfg.use_translation_cache.value and not (is_local_cli and not (llm_model or "").strip()),
             segmentation_backend=cfg.segmentation_backend.value,
         )
 

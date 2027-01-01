@@ -422,7 +422,11 @@ def _analyze(payload, config, stop):
     base, key = normalize_llm_credentials(config.base_url, config.api_key)
     bucket = RateLimitRegistry.get_bucket(base, key, max_concurrency=max(1, int(config.thread_num or 1)))
     runner = LLMRequestRunner(bucket, stop, logger, stage="translate", cancel_message="联网核查已取消")
-    with OpenAI(base_url=base, api_key=key, timeout=ANALYSIS_TIMEOUT, max_retries=0) as client:
+    req_timeout = getattr(config, "request_timeout", None)
+    eff_timeout = max(float(ANALYSIS_TIMEOUT), float(req_timeout)) if req_timeout else ANALYSIS_TIMEOUT
+    with OpenAI(base_url=base, api_key=key, timeout=eff_timeout, max_retries=0) as client:
+        if hasattr(client, "bind_stop_event"):
+            client.bind_stop_event(stop)
         response = runner.invoke(
             lambda: client.chat.completions.create(model=config.llm_model, messages=[
                 {"role": "system", "content": _INSTRUCTION},
@@ -474,7 +478,9 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
     key = sha256(json.dumps([WEB_RESEARCH_VERSION, title, texts, settings.provider, settings.endpoint,
                              settings.domains, urls, language, keyword, background, sorted(blocked),
                              config.llm_model, config.base_url], ensure_ascii=False).encode()).hexdigest()
-    if automatic and config.use_cache:
+    from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+    implicit_cli = is_local_cli_url(config.base_url) and not str(config.llm_model or "").strip()
+    if automatic and config.use_cache and not implicit_cli:
         cached = _cache(key)
         if cached:
             return cached
@@ -522,6 +528,6 @@ def research(media, texts, config, language, *, settings=None, urls=(), keyword=
         return ResearchResult()
     result = validate_result(data, pages, texts, trusted)
     result.excluded_sources = excluded
-    if automatic and config.use_cache and result:
+    if automatic and config.use_cache and not implicit_cli and result:
         _cache(key, result)
     return result

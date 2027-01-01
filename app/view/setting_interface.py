@@ -24,7 +24,8 @@ from app.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from app.components.LineEditSettingCard import LineEditSettingCard
 from app.components.page_style import CollapsibleGroupCard as _DynamicExpandGroupCard, PageHeader, apply_page_font
 from app.config import APP_NAME, PROJECT_URL, VERSION
-from app.core.entities import LLMServiceEnum, TranslatorServiceEnum
+from app.core.entities import LLMServiceEnum, LOCAL_CLI_LLM_SERVICES, TranslatorServiceEnum
+from app.core.subtitle_processor.local_cli import build_local_cli_url, is_local_cli_url
 from app.core.utils.test_opanai import get_openai_models, test_openai
 
 
@@ -432,6 +433,108 @@ class SettingInterface(ScrollArea):
                 "model": model_card,
             }
 
+        cli_service_configs = {
+            LLMServiceEnum.ANTIGRAVITY_CLI: {
+                "prefix": "agy_cli",
+                "driver": "agy",
+                "path_cfg": cfg.agy_cli_path,
+                "model_cfg": cfg.agy_cli_model,
+                "effort_cfg": cfg.agy_cli_effort,
+                "default_models": [
+                    "",
+                    "gemini-4-hydrogen-medium",
+                    "gemini-4-hydrogen-high",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-carbon-high",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-high",
+                    "gemini-helium-medium",
+                    "claude-sonnet-5-5-medium",
+                ],
+            },
+            LLMServiceEnum.CODEX_CLI: {
+                "prefix": "codex_cli",
+                "driver": "codex",
+                "path_cfg": cfg.codex_cli_path,
+                "model_cfg": cfg.codex_cli_model,
+                "effort_cfg": cfg.codex_cli_effort,
+                "default_models": ["", "gpt-5.4", "gpt-5.3-codex", "o4-mini"],
+            },
+            LLMServiceEnum.CLAUDE_CLI: {
+                "prefix": "claude_cli",
+                "driver": "claude",
+                "path_cfg": cfg.claude_cli_path,
+                "model_cfg": cfg.claude_cli_model,
+                "effort_cfg": cfg.claude_cli_effort,
+                "default_models": ["", "sonnet", "opus", "haiku"],
+            },
+        }
+        for service, config in cli_service_configs.items():
+            prefix = config["prefix"]
+            driver = config["driver"]
+            path_card = LineEditSettingCard(
+                config["path_cfg"],
+                FIF.FOLDER,
+                self.tr("CLI 路径"),
+                self.tr(f"留空自动查找 {driver}，或手动填入可执行文件完整路径"),
+                f"{driver}",
+                self.llmGroup,
+            )
+            setattr(self, f"{prefix}_path_card", path_card)
+
+            model_card = EditComboBoxSettingCard(
+                config["model_cfg"],
+                FIF.ROBOT,
+                self.tr("模型（可选）"),
+                self.tr(f"留空使用 {driver} 默认模型，或指定模型名称"),
+                config["default_models"],
+                self.llmGroup,
+            )
+            setattr(self, f"{prefix}_model_card", model_card)
+
+            effort_card = ComboBoxSettingCard(
+                config["effort_cfg"],
+                FIF.SPEED_HIGH,
+                self.tr("推理强度"),
+                self.tr(f"可选设置 {driver} 推理档位（空表示沿用默认）"),
+                texts=["", "low", "medium", "high"],
+                parent=self.llmGroup,
+            )
+            setattr(self, f"{prefix}_effort_card", effort_card)
+
+            self.llm_service_configs[service] = {
+                "cards": [path_card, model_card, effort_card],
+                "driver": driver,
+                "cli_path": path_card,
+                "cli_effort": effort_card,
+                "api_base": None,
+                "api_key": None,
+                "model": model_card,
+            }
+
+        self.cliBatchSizeCard = RangeSettingCard(
+            cfg.cli_batch_size,
+            FIF.ALIGNMENT,
+            self.tr("CLI 批处理行数"),
+            self.tr("仅对本地 CLI 翻译生效（不影响 Gemini / HTTP API 设置）"),
+            parent=self.llmGroup,
+        )
+        self.cliThreadNumCard = RangeSettingCard(
+            cfg.cli_thread_num,
+            FIF.SPEED_HIGH,
+            self.tr("CLI 并发数"),
+            self.tr("同时运行的本地 CLI 进程数（建议 1～2）"),
+            parent=self.llmGroup,
+        )
+        self.cliTimeoutCard = RangeSettingCard(
+            cfg.cli_timeout_seconds,
+            FIF.HISTORY,
+            self.tr("CLI 单批超时（秒）"),
+            self.tr("仅对本地 CLI 翻译生效，大窗口建议 120～240 秒"),
+            parent=self.llmGroup,
+        )
+        self._cli_shared_cards = [self.cliBatchSizeCard, self.cliThreadNumCard, self.cliTimeoutCard]
+
         self.webResearchCard = PushSettingCard(
             self.tr("配置"), FIF.LINK, self.tr("联网术语调查"),
             self.tr("默认关闭自动调查。可指定官网、搜索服务和可信域名。"), self.llmGroup,
@@ -560,6 +663,8 @@ class SettingInterface(ScrollArea):
         for config in self.llm_service_configs.values():
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
+        for card in self._cli_shared_cards:
+            self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
         self.llmGroup.addSettingCard(self.webResearchCard)
 
@@ -606,7 +711,7 @@ class SettingInterface(ScrollArea):
 
         # 全局 signalBus
         self.transcribeModelCard.comboBox.currentTextChanged.connect(
-            signalBus.transcription_model_changed
+            self.__onTranscribeModelChanged
         )
         self.subtitleCorrectCard.checkedChanged.connect(
             signalBus.subtitle_optimization_changed
@@ -622,10 +727,13 @@ class SettingInterface(ScrollArea):
 
         # Keep collapsed ExpandGroupSettingCard summaries up to date
         self._summary_cfg_items = (
+            cfg.llm_service,
             cfg.translator_service,
             cfg.need_reflect_translate,
             cfg.batch_size,
             cfg.thread_num,
+            cfg.cli_batch_size,
+            cfg.cli_thread_num,
             cfg.use_translation_cache,
             cfg.deeplx_endpoint,
             cfg.need_optimize,
@@ -640,6 +748,10 @@ class SettingInterface(ScrollArea):
         )
         for item in self._summary_cfg_items:
             item.valueChanged.connect(self._refresh_expand_summaries)
+
+    def __onTranscribeModelChanged(self, model_text: str):
+        cfg.set(cfg.moss_auto_fallback, False)
+        signalBus.transcription_model_changed.emit(model_text)
 
     def __onThemeChanged(self, _index: int):
         setTheme(cfg.get(cfg.themeMode))
@@ -668,9 +780,16 @@ class SettingInterface(ScrollArea):
             service = cfg.translator_service.value
             if service == TranslatorServiceEnum.OPENAI:
                 reflect = self.tr("反思开") if cfg.need_reflect_translate.value else self.tr("反思关")
-                self.translateAdvancedCard.setContent(
-                    self.tr(f"批处理 {cfg.batch_size.value} 条 · 并发 {cfg.thread_num.value} 线程 · {reflect}")
-                )
+                if cfg.llm_service.value in LOCAL_CLI_LLM_SERVICES:
+                    self.translateAdvancedCard.setContent(
+                        self.tr(
+                            f"本地 CLI 批处理 {cfg.cli_batch_size.value} 条 · 并发 {cfg.cli_thread_num.value} 线程 · {reflect}"
+                        )
+                    )
+                else:
+                    self.translateAdvancedCard.setContent(
+                        self.tr(f"批处理 {cfg.batch_size.value} 条 · 并发 {cfg.thread_num.value} 线程 · {reflect}")
+                    )
             elif service == TranslatorServiceEnum.DEEPLX:
                 endpoint_state = self.tr("已配置端点") if cfg.deeplx_endpoint.value.strip() else self.tr("未配置端点")
                 self.translateAdvancedCard.setContent(
@@ -730,6 +849,13 @@ class SettingInterface(ScrollArea):
         if not service_config:
             return
 
+        if current_service in LOCAL_CLI_LLM_SERVICES:
+            exe = service_config["cli_path"].lineEdit.text().strip()
+            effort = service_config["cli_effort"].comboBox.currentText().strip()
+            model = service_config["model"].comboBox.currentText().strip()
+            api_base = build_local_cli_url(service_config["driver"], executable=exe, effort=effort)
+            return current_service, api_base, "local-cli", model
+
         api_base = (
             service_config["api_base"].lineEdit.text()
             if service_config["api_base"]
@@ -757,7 +883,7 @@ class SettingInterface(ScrollArea):
         if not inputs:
             return
         service, api_base, api_key, model = inputs
-        if not api_base.startswith(("http://", "https://")):
+        if not (api_base.startswith(("http://", "https://")) or is_local_cli_url(api_base)):
             InfoBar.error(
                 self.tr("错误"),
                 self.tr("请输入正确的 API Base, 含有 /v1"),
@@ -799,7 +925,10 @@ class SettingInterface(ScrollArea):
             service_config = self.llm_service_configs.get(current_service)
             if service_config and service_config["model"]:
                 temp = service_config["model"].comboBox.currentText()
-                service_config["model"].setItems(models)
+                items = list(models)
+                if current_service in LOCAL_CLI_LLM_SERVICES and "" not in items:
+                    items.insert(0, "")
+                service_config["model"].setItems(items)
                 service_config["model"].comboBox.setCurrentText(temp)
 
             InfoBar.success(
@@ -824,6 +953,9 @@ class SettingInterface(ScrollArea):
         for config in self.llm_service_configs.values():
             for card in config["cards"]:
                 card.setVisible(False)
+        is_cli = current_service in LOCAL_CLI_LLM_SERVICES
+        for card in self._cli_shared_cards:
+            card.setVisible(is_cli)
 
         if current_service in self.llm_service_configs:
             for card in self.llm_service_configs[current_service]["cards"]:

@@ -35,7 +35,7 @@ from app.core.subtitle_processor.errors import (
     stage_display_name,
 )
 from app.core.subtitle_processor.optimize import SubtitleOptimizer, is_optimize_protected
-from app.core.subtitle_processor.export_hallucinations import pending_hallucinations, review_draft_path, saved_review_queue
+from app.core.subtitle_processor.export_hallucinations import VerificationPending, review_draft_path, saved_hallucinations
 from app.core.subtitle_processor.segment_identity import ensure_segment_ids
 from app.core.subtitle_processor.split import SubtitleSplitter
 from app.core.subtitle_processor.subtitle_cleaner import (
@@ -396,11 +396,13 @@ class SubtitlePipelineRunner:
                 current_stage = "split"
                 self._begin_stage(asr_data, "正在断句")
                 logger.info("正在字幕断句...")
+                req_timeout = getattr(subtitle_config, "request_timeout", None)
+                split_timeout = max(60, int(req_timeout)) if req_timeout else 60
                 splitter = self.deps.splitter_cls(
                     thread_num=subtitle_config.thread_num,
                     model=subtitle_config.llm_model,
                     temperature=0.3,
-                    timeout=60,
+                    timeout=split_timeout,
                     retry_times=1,
                     split_type=subtitle_config.split_type,
                     progress_callback=self.callbacks.on_stage_progress,
@@ -511,6 +513,9 @@ class SubtitlePipelineRunner:
                     base_url=subtitle_config.base_url,
                     api_key=subtitle_config.api_key,
                 )
+                req_timeout = getattr(subtitle_config, "request_timeout", None)
+                if req_timeout:
+                    opt_kwargs["timeout"] = max(60, int(req_timeout))
                 if dnt_rules:
                     opt_kwargs["do_not_translate_rules"] = dnt_rules
                 optimizer = self.deps.optimizer_cls(**opt_kwargs)
@@ -651,6 +656,8 @@ class SubtitlePipelineRunner:
                         build_kwargs["blocked_terms"] = sorted(rejected_sources)
                     if dnt_rules:
                         build_kwargs["do_not_translate_rules"] = dnt_rules
+                    if getattr(subtitle_config, "request_timeout", None):
+                        build_kwargs["timeout"] = max(25.0, float(subtitle_config.request_timeout))
                     glossary_res = build_auto_glossary(active_texts, **build_kwargs)
                     if glossary_res.status in ("ok", "local_only"):
                         if glossary_res.entries:
@@ -737,6 +744,7 @@ class SubtitlePipelineRunner:
                     cast_pairs=project_ctx.effective_cast_pairs(target_lang_key) if project_ctx.has_context else None,
                     project_hint=project_hint,
                     enable_l3_review=llm_translation,
+                    timeout=getattr(subtitle_config, "request_timeout", None),
                 )
                 if self.callbacks.on_processor_created is not None:
                     self.callbacks.on_processor_created(translator)
@@ -812,12 +820,15 @@ class SubtitlePipelineRunner:
             project_state.sync_from_segments(asr_data.segments, action="translate", prune_missing=True)
             review_target = None
             pending = []
+            task.verification_pending = False
             if not staged and (output_path.suffix.lower() != ".json" or extra_layouts):
                 rows = asr_data.to_json()
                 dismissed = project_state.agent_review_dismissals
-                queue = saved_review_queue(rows, subtitle_path, media_path, dismissed, track=project_evidence_track)
-                pending = pending_hallucinations(rows, queue, dismissed)
-                if pending:
+                try:
+                    pending = saved_hallucinations(rows, subtitle_path, media_path, dismissed, track=project_evidence_track)
+                except VerificationPending:
+                    task.verification_pending = True
+                if pending or task.verification_pending:
                     review_target = str(output_path)
                     output_path = review_draft_path(subtitle_path, media_path, output_name)
                     staged = True

@@ -828,7 +828,8 @@ class SubtitleReviewWorkflowUITests(IsolatedQtTestCase):
             cell = review.queue_table.item(0, 0)
             for theme in (Theme.DARK, Theme.LIGHT):
                 setTheme(theme, save=False)
-                colors = DesignTokens.semantic("danger")
+                self.assertEqual(cell.text(), "建议复核")
+                colors = DesignTokens.semantic("warning")
                 self.assertIs(cell, review.queue_table.item(0, 0))
                 self.assertEqual(cell.foreground().color(), colors["text"])
                 self.assertEqual(cell.background().color(), colors["bg"])

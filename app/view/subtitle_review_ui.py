@@ -34,6 +34,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     setFont,
 )
+from app.components.waveform_timeline import WaveformTimelineWidget
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -770,12 +771,24 @@ def _setup_item_details(page: SubtitleReviewInterface, root_ins_layout: QVBoxLay
     page.multipass_panel.hide()
     ins_layout.addWidget(page.multipass_panel)
 
+    # Lightweight QPainter waveform bar for direct drag-to-retime adjustments
+    page.waveform_timeline = WaveformTimelineWidget(page.single_inspector_widget)
+    page.waveform_timeline.hide()
+    page.waveform_timeline.timing_preview.connect(lambda *_: page.stop_audition())
+    page.waveform_timeline.timing_changed.connect(page._on_waveform_timing_changed)
+    ins_layout.addWidget(page.waveform_timeline)
+
     # Context audio options
     audio_opt_row = QHBoxLayout()
     audio_opt_row.setContentsMargins(0, 0, 0, 0)
     audio_opt_row.setSpacing(12)
     page.context_preview_checkbox = CheckBox(page.tr("试听含前后 1.5s 语境"), page.single_inspector_widget)
     page.context_preview_checkbox.setChecked(True)
+    page.context_preview_checkbox.toggled.connect(
+        lambda *_: page.inspector.update_inspector(page._selected_item, keep_gap_text=True)
+        if page._selected_item is not None
+        else None
+    )
     page.boost_audio_checkbox = CheckBox(page.tr("轻声增强"), page.single_inspector_widget)
     page.boost_audio_checkbox.setChecked(False)
     audio_opt_row.addWidget(page.context_preview_checkbox)

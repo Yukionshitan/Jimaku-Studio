@@ -192,7 +192,7 @@ def run_l3_targeted_review(
             "risks": risk_notes,
             "targets": review_targets,
         },
-        ensure_ascii=False,
+        ensure_ascii=False, separators=(",", ":") if getattr(translator, "_is_local_cli", False) else None,
     )
     try:
         draft, _finish = translator._invoke_api(

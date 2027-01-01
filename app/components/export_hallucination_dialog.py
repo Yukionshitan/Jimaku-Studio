@@ -55,7 +55,7 @@ class ExportHallucinationDialog(QDialog):
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(10)
         layout.addWidget(SubtitleLabel(f"有 {len(risks)} 行疑似幻觉待确认", self))
-        hint = BodyLabel("仅列出高风险套话、静音误识和异常复读。可按 Ctrl 或 Shift 多选，无需逐条试听。", self)
+        hint = BodyLabel("核对高风险套话、静音误识、异常复读和连续错听。可按 Ctrl 或 Shift 多选。", self)
         hint.setWordWrap(True)
         layout.addWidget(hint)
         tools = QHBoxLayout()
@@ -64,12 +64,15 @@ class ExportHallucinationDialog(QDialog):
         self.retry = PushButton("重新识别选中", self)
         self.rest = PushButton("其余全部保留", self)
         self.listen = PushButton(FIF.VOLUME, "试听当前行", self)
+        self.select_group = PushButton("选中整组错听", self)
+        self.select_group.setVisible(any(risk.group_rows for risk in risks))
+        self.select_group.clicked.connect(self._select_group)
         self.keep.clicked.connect(lambda: self._mark("保留"))
         self.remove.clicked.connect(lambda: self._mark("删除"))
         self.retry.clicked.connect(lambda: self._mark("重新识别"))
         self.rest.clicked.connect(lambda: self._mark("保留", remaining=True))
         self.listen.clicked.connect(self._listen)
-        for button in (self.keep, self.remove, self.retry, self.rest):
+        for button in (self.select_group, self.keep, self.remove, self.retry, self.rest):
             tools.addWidget(button)
         tools.addStretch()
         tools.addWidget(self.listen)
@@ -90,7 +93,7 @@ class ExportHallucinationDialog(QDialog):
         for col in (4, 5):
             header.setSectionResizeMode(col, QHeaderView.Stretch)
         table.setRowCount(len(risks))
-        cache = view.workspace.project_service.load_relisten_cache()
+        cache = view.workspace.project_service.load_relisten_cache(read_only=True)
         self.readings = []
         for i, risk in enumerate(risks):
             self.readings.append(_readings(risk, cache))
@@ -123,7 +126,7 @@ class ExportHallucinationDialog(QDialog):
         self.confirm.clicked.connect(self.accept)
         for button in (self.cancel, self.confirm):
             footer.addWidget(button)
-        for button in (self.keep, self.remove, self.retry, self.rest, self.listen, self.cancel, self.confirm):
+        for button in (self.select_group, self.keep, self.remove, self.retry, self.rest, self.listen, self.cancel, self.confirm):
             button.setAutoDefault(False)
         layout.addLayout(footer)
         self.finished.connect(lambda _: self.view.stop_audition())
@@ -131,6 +134,18 @@ class ExportHallucinationDialog(QDialog):
         table.setCurrentCell(0, 0)
         table.selectRow(0)
         self._refresh()
+
+    def _select_group(self):
+        from PyQt5.QtCore import QItemSelectionModel
+        i = self.table.currentRow()
+        if i < 0 or not self.risks[i].group_rows:
+            return
+        self.table.clearSelection()
+        for index, risk in enumerate(self.risks):
+            if risk.group_rows == self.risks[i].group_rows:
+                self.table.selectionModel().select(
+                    self.table.model().index(index, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows
+                )
 
     def _listen(self):
         i = self.table.currentRow()
@@ -141,6 +156,7 @@ class ExportHallucinationDialog(QDialog):
         if i < 0:
             return
         risk = self.risks[i]
+        self.select_group.setEnabled(bool(risk.group_rows))
         rows = self.view.model._data
         lines = [f"#{risk.row + 1}   {_timestamp(risk.start)} – {_timestamp(risk.end)}   "
                  + " · ".join(risk.reasons) + ("   已冻结" if risk.frozen else "")]

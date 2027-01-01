@@ -327,6 +327,7 @@ class VideoInfoCard(CardWidget):
                 TranscribeModelEnum.WHISPER_CPP,
                 TranscribeModelEnum.WHISPER_API,
                 TranscribeModelEnum.FASTER_WHISPER,
+                TranscribeModelEnum.MOSS_ASR,
             ]
             if need_language_settings and not self.show_language_settings():
                 return
@@ -714,9 +715,7 @@ class TranscriptionInterface(QWidget):
 
         for action in self.model_menu.actions():
             action.triggered.connect(
-                lambda checked, text=action.text(): self.on_transcription_model_changed(
-                    text
-                )
+                lambda checked, text=action.text(): self._select_model_manually(text)
             )
 
         signalBus.transcription_model_changed.connect(
@@ -727,6 +726,11 @@ class TranscriptionInterface(QWidget):
         """设置转录模型"""
         model_name = cfg.get(cfg.transcribe_model).value
         self.on_transcription_model_changed(model_name)
+
+    def _select_model_manually(self, model_name: str):
+        if not self.is_processing:
+            cfg.set(cfg.moss_auto_fallback, False)
+            self.on_transcription_model_changed(model_name)
 
     def on_transcription_model_changed(self, model_name: str):
         """处理转录模型改变"""

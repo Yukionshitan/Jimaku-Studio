@@ -18,7 +18,7 @@ from ..utils.logger import setup_logger
 from ..utils.faster_whisper_runtime import inspect_program, resolve_program
 from .asr_data import ASRDataSeg, ASRData, read_srt_cues
 from .asr_evidence import ASREvidenceTrack, build_from_faster_whisper
-from .audio_clips import extract_pcm16_clip
+from .audio_clips import SPEECHNORM_FILTER, extract_pcm16_clip
 from .base import BaseASR
 from .gpu_runtime import (
     app_temp_dir,
@@ -27,7 +27,16 @@ from .gpu_runtime import (
     resolve_cuda_python,
     worker_env,
 )
-from .whisper_gpu_worker import WORKER_VERSION as CT2_WORKER_VERSION
+from .whisper_rescue import RECOVERY_VERSION
+from .whisper_gpu_worker import (
+    DEFAULT_BATCH_SIZE as CT2_DEFAULT_BATCH_SIZE,
+    DECODE_MODE_BATCHED,
+    DECODE_MODE_SEQUENTIAL,
+    MAX_BATCH_SIZE as CT2_MAX_BATCH_SIZE,
+    WORKER_VERSION as CT2_WORKER_VERSION,
+    normalize_decode_mode,
+)
+from .whisper_session import whisper_gpu_session
 from .hallucination_filter import FILTER_VERSION, filter_hallucinations
 from .hallucination_settings import FILTER_PRESETS, HallucinationConfig
 from .hallucination_phrases import load_phrase_catalog
@@ -202,6 +211,10 @@ class FasterWhisperASR(BaseASR):
         segmentation_backend: str = SEGMENTATION_BACKEND_LEGACY,
         split_after_transcription: bool = False,
         prepared_dialogue: bool = False,
+        decode_mode: str = DECODE_MODE_SEQUENTIAL,
+        batch_size: int = CT2_DEFAULT_BATCH_SIZE,
+        persistent_worker: bool = False,
+        recover_weak_speech: bool = False,
     ):
         super().__init__(audio_path, use_cache, segmentation_backend=segmentation_backend)
 
@@ -215,6 +228,9 @@ class FasterWhisperASR(BaseASR):
         self.output_dir = output_dir
         self.output_format = output_format
         self.prepared_dialogue = prepared_dialogue
+        self.decode_mode = normalize_decode_mode(decode_mode)
+        self.batch_size = max(1, min(CT2_MAX_BATCH_SIZE, int(batch_size or CT2_DEFAULT_BATCH_SIZE)))
+        self.persistent_worker = bool(persistent_worker)
 
         # VAD 参数
         self.vad_filter = vad_filter
@@ -263,6 +279,10 @@ class FasterWhisperASR(BaseASR):
         ) and bool(re.search(r"--output_format\s+\[\{", self.program_info.help_text))
         # A chained task can render legacy words or DP sentences from one recognition.
         # Older executables without JSON word evidence still produce native word SRT.
+        self.recover_weak_speech = bool(
+            recover_weak_speech and self._has_word_metadata and self.vad_filter
+            and self.hallucination_config.enabled and (language or "").split("-")[0].lower() in ("ja", "", "auto")
+        )
         self.shared_split_input = split_after_transcription and self._has_word_metadata
         if split_after_transcription:
             self.one_word = 0 if self._has_word_metadata else 1
@@ -574,7 +594,8 @@ class FasterWhisperASR(BaseASR):
     def _can_cache_result(self):
         check = self.last_run.get("hallucination_check", {})
         verification = self.last_run.get("phrase_verification", {})
-        return not (verification.get("backend_fallback")
+        return not (self.last_run.get("decode_fallback")
+                    or verification.get("backend_fallback")
                     or check.get("cache_blocking_regions", check.get("unresolved_regions")))
 
     def _read_repair_clip(self, audio, clip_start, start_ms, end_ms, *, completed):
@@ -847,6 +868,7 @@ class FasterWhisperASR(BaseASR):
         duration = self._audio_duration()
         raw_metadata_segments = None
         raw_vad_spans = None
+        gap_recovery = []
         detected_language = self.language
         if self._has_word_metadata:
             json_path = output_path.with_suffix(".json")
@@ -855,6 +877,8 @@ class FasterWhisperASR(BaseASR):
                     raw_meta = json.loads(json_path.read_text(encoding="utf-8-sig"))
                     if isinstance(raw_meta, dict) and isinstance(raw_meta.get("segments"), list):
                         raw_metadata_segments = raw_meta["segments"]
+                        if self.recover_weak_speech and isinstance(raw_meta.get("gap_recovery"), list):
+                            gap_recovery = raw_meta["gap_recovery"]
                         detected_language = raw_meta.get("language") or self.language
                         if isinstance(raw_meta.get("vad_speech_spans"), list):
                             raw_vad_spans = raw_meta["vad_speech_spans"]
@@ -939,6 +963,20 @@ class FasterWhisperASR(BaseASR):
                 kept, refinement_events = JapaneseSegmentRefiner(
                     max_chars=self.max_line_width
                 ).refine(kept, raw_metadata_segments)
+                # Display only. Do not retime the decoder's raw segments or words.
+                holds = {(d["start_ms"], d["end_ms"]): d["display_end_ms"] for d in gap_recovery
+                         if d.get("decision") == "recovered" and "display_end_ms" in d}
+                for idx, cue in enumerate(kept):
+                    end = holds.get((cue.start_time, cue.end_time))
+                    if end is None:
+                        continue
+                    if idx + 1 < len(kept):
+                        end = min(end, kept[idx + 1].start_time)
+                    if cue.end_time < end <= cue.end_time + 200:
+                        before = dict(text=cue.text, start_ms=cue.start_time, end_ms=cue.end_time)
+                        refinement_events.append({"action": "extend_short_display", "before": [before],
+                                                  "after": [dict(before, end_ms=end)]})
+                        cue.end_time = end
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("识别结果缺少可用的词级信息，跳过幻觉检查", exc_info=True)
             self._save_filter_report("metadata_unavailable", [], [], duration)
@@ -985,7 +1023,7 @@ class FasterWhisperASR(BaseASR):
             metadata_segments=raw_metadata_segments,
             kept_segments=self._make_segments(final_srt),
             raw_srt=srt,
-            decisions=decisions,
+            decisions=[*decisions, *gap_recovery],
             refinement_events=refinement_events,
             filter_status="checked",
             hallucination_filter_version=FILTER_VERSION,
@@ -1041,7 +1079,6 @@ class FasterWhisperASR(BaseASR):
         if (
             self.device != "cuda"
             or self.ff_mdx_kim2
-            or self.ff_speechnorm
             or self.output_format != "srt"
         ):
             return None
@@ -1074,10 +1111,48 @@ class FasterWhisperASR(BaseASR):
         json_path = output_path.with_suffix(".json") if self._has_word_metadata else None
         if json_path is not None:
             json_path.unlink(missing_ok=True)
+        worker_audio_path = wav_path
+        if self.ff_speechnorm:
+            norm_wav = temp_dir / "audio_speechnorm.wav"
+            ffmpeg_bin = BIN_PATH / "ffmpeg.exe"
+            try:
+                run_process(
+                    [
+                        str(ffmpeg_bin if ffmpeg_bin.is_file() else "ffmpeg"),
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(wav_path),
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-af",
+                        SPEECHNORM_FILTER,
+                        "-c:a",
+                        "pcm_s16le",
+                        str(norm_wav),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=worker_env(),
+                    timeout=300,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                worker_audio_path = norm_wav
+            except (OSError, subprocess.SubprocessError) as exc:
+                check_cancelled()
+                logger.warning("原生 CUDA 后端轻声增强预处理失败，回退 Faster-Whisper-XXL：%s", exc)
+                return None
         cfg_path = temp_dir / "ct2-worker-config.json"
+        info_path = temp_dir / "ct2-run-info.json"
+        info_path.unlink(missing_ok=True)
         cfg_payload = {
+            "run_info": str(info_path),
             "model_dir": str(model_dir),
-            "audio_path": str(wav_path),
+            "audio_path": str(worker_audio_path),
             "output_srt": str(output_path),
             "output_json": str(json_path) if json_path is not None else None,
             "compute_type": "float16",
@@ -1094,67 +1169,138 @@ class FasterWhisperASR(BaseASR):
             "word_timestamps": bool(self._has_word_metadata or self.one_word or self.sentence),
             "beam_size": 5,
             "patience": 1.0,
+            "decode_mode": self.decode_mode,
+            "batch_size": self.batch_size,
+            "recover_weak_speech": self.recover_weak_speech,
         }
         cfg_path.write_text(json.dumps(cfg_payload, ensure_ascii=False), encoding="utf-8")
-        cmd = [str(python), "-s", str(Path(__file__).with_name("whisper_gpu_worker.py")), str(cfg_path)]
-        logger.info("Faster Whisper 原生 CUDA 12.8 顺序执行命令: %s", subprocess.list2cmdline(cmd))
-        label = "CUDA 12.8 顺序解码"
+        worker_script = Path(__file__).with_name("whisper_gpu_worker.py")
+        mode_tag = "批量解码" if self.decode_mode == DECODE_MODE_BATCHED else "顺序解码"
+        label = f"CUDA 12.8 {mode_tag}"
         callback(0, f"准备识别（{label}）")
         started = time.perf_counter()
         tail = deque(maxlen=100)
         first_progress = None
         last_progress = None
         oom = False
-        try:
-            self.process = start_process(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                env=worker_env(cpu_threads=2),
+
+        def _handle_line(output: str, complete: bool = True) -> None:
+            nonlocal first_progress, last_progress, oom
+            if complete:
+                tail.append(output)
+                oom = oom or self._is_oom(output) or "cuda oom" in output.lower()
+                logger.info(output)
+            value = _parse_progress(output)
+            if value is not None:
+                if first_progress is None:
+                    first_progress = time.perf_counter() - started
+                progress = min(int(value), 99)
+                if progress != last_progress:
+                    callback(progress, f"语音识别（{label}）")
+                    last_progress = progress
+            elif last_progress is None:
+                lowered = output.lower()
+                if "loading model" in lowered:
+                    callback(0, f"加载模型（{label}）")
+                elif "starting" in lowered and "inference" in lowered:
+                    callback(0, f"初始化与预处理（{label}）")
+
+        used_persistent = False
+        return_code = -1
+        if self.persistent_worker:
+            logger.info(
+                "Faster Whisper 原生 CUDA 12.8 常驻热进程执行: model=%s mode=%s batch=%s",
+                model_dir.name, self.decode_mode, self.batch_size,
             )
-        except OSError as exc:
-            check_cancelled()
-            logger.warning("原生 CUDA 顺序后端启动失败，回退 Faster-Whisper-XXL：%s", exc)
-            return None
-        try:
-            for output, complete in _read_output(self.process.stdout):
+            try:
+                warm_started, warm_rc, warm_detail = whisper_gpu_session.run(
+                    python=python,
+                    worker_script=worker_script,
+                    model_dir=model_dir,
+                    compute_type="float16",
+                    config_path=cfg_path,
+                    env=worker_env(cpu_threads=2),
+                    on_line=lambda line: _handle_line(line, True),
+                )
+            except OSError as exc:
                 check_cancelled()
-                if complete:
-                    tail.append(output)
-                    oom = oom or self._is_oom(output)
-                    logger.info(output)
-                value = _parse_progress(output)
-                if value is not None:
-                    if first_progress is None:
-                        first_progress = time.perf_counter() - started
-                    progress = min(int(value), 99)
-                    if progress != last_progress:
-                        callback(progress, f"语音识别（{label}）")
-                        last_progress = progress
-                elif last_progress is None:
-                    lowered = output.lower()
-                    if "loading model" in lowered:
-                        callback(0, f"加载模型（{label}）")
-                    elif "starting" in lowered and "inference" in lowered:
-                        callback(0, f"初始化与预处理（{label}）")
-            return_code = self.process.wait()
-            check_cancelled()
-        finally:
-            self.process.stdout.close()
-            if self.process.poll() is None:
-                self.process.terminate()
-                self.process.wait()
+                warm_started, warm_rc, warm_detail = False, -1, str(exc)
+            if warm_started:
+                used_persistent = True
+                return_code = warm_rc
+                if warm_detail:
+                    tail.append(warm_detail)
+                    oom = oom or self._is_oom(warm_detail)
+            else:
+                logger.warning("Whisper 常驻进程启动失败，尝试单次原生子进程：%s", warm_detail)
+
+        if not used_persistent:
+            cmd = [str(python), "-s", str(worker_script), str(cfg_path)]
+            logger.info("Faster Whisper 原生 CUDA 12.8 %s执行命令: %s", mode_tag, subprocess.list2cmdline(cmd))
+            try:
+                self.process = start_process(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    env=worker_env(cpu_threads=2),
+                )
+            except OSError as exc:
+                check_cancelled()
+                logger.warning("原生 CUDA %s后端启动失败，回退 Faster-Whisper-XXL：%s", mode_tag, exc)
+                return None
+            try:
+                for output, complete in _read_output(self.process.stdout):
+                    check_cancelled()
+                    _handle_line(output, complete)
+                return_code = self.process.wait()
+                check_cancelled()
+            finally:
+                self.process.stdout.close()
+                if self.process.poll() is None:
+                    self.process.terminate()
+                    self.process.wait()
+
         success = return_code == 0 and output_path.is_file()
         if not success:
             output_path.unlink(missing_ok=True)
             if json_path is not None:
                 json_path.unlink(missing_ok=True)
             reason = "\n".join(tail)[-1000:]
-            logger.warning("原生 CUDA 12.8 顺序后端未完成（退出码 %s），回退 Faster-Whisper-XXL：%s", return_code, reason)
+            logger.warning("原生 CUDA 12.8 %s后端未完成（退出码 %s），回退 Faster-Whisper-XXL：%s", mode_tag, return_code, reason)
             return None
+        requested_batch = self.batch_size if self.decode_mode == DECODE_MODE_BATCHED else 1
+        actual_mode, actual_batch = self.decode_mode, requested_batch
+        recovery_stats = {}
+        reasons = []
+        try:
+            path = info_path if info_path.is_file() else json_path
+            info = json.loads(path.read_text(encoding="utf-8")) if path else {}
+            if not isinstance(info, dict) or info.get("decode_mode") not in (DECODE_MODE_BATCHED, DECODE_MODE_SEQUENTIAL):
+                raise ValueError("missing decoder metadata")
+            actual_mode = info["decode_mode"]
+            actual_batch = 1 if actual_mode == DECODE_MODE_SEQUENTIAL else int(info["batch_size"])
+            if not 1 <= actual_batch <= requested_batch:
+                raise ValueError("invalid batch size")
+            reasons = list(info.get("fallback_reasons", ()))
+            recovery_stats = info.get("weak_speech", {})
+        except (OSError, ValueError, TypeError, KeyError):
+            if self.decode_mode == DECODE_MODE_BATCHED or self.recover_weak_speech:
+                reasons = ["unverified_decoder"]
+        oom = oom or "cuda_oom" in reasons or "recovery_oom" in reasons
+        if oom and "cuda_oom" not in reasons:
+            reasons.append("cuda_oom")
+        changed = (actual_mode, actual_batch) != (self.decode_mode, requested_batch)
+        if changed:
+            label = f"CUDA 12.8 {actual_mode} (batch={actual_batch})"
         self.last_run = {
+            "requested_decode_mode": self.decode_mode, "requested_batch_size": requested_batch,
+            "weak_speech": recovery_stats,
+            "decode_fallback": changed or bool(reasons), "fallback_reasons": reasons,
             "engine_release": CT2_WORKER_VERSION,
             "engine_fingerprint": f"{CT2_WORKER_VERSION}:{self.program_info.fingerprint}",
             "engine_backend": CT2_WORKER_VERSION,
+            "decode_mode": actual_mode,
+            "batch_size": actual_batch,
+            "persistent_worker": used_persistent,
             "model": str(self.model_path),
             "device": self.device,
             "vad_threshold": self.vad_threshold,
@@ -1182,21 +1328,30 @@ class FasterWhisperASR(BaseASR):
         if callback is None:
             callback = lambda x, y: None
 
-        with gpu_worker_slot(self.device == "cuda"), tempfile.TemporaryDirectory(
+        with gpu_worker_slot(
+            self.device == "cuda",
+            keep_whisper=bool(self.persistent_worker and self.device == "cuda"),
+        ), tempfile.TemporaryDirectory(
             prefix="bk-asr-", dir=app_temp_dir()
         ) as temp_path:
             temp_dir = Path(temp_path)
-            wav_path = Path(self.audio_path) if self.prepared_dialogue else temp_dir / "audio.wav"
-            if not self.prepared_dialogue:
-                shutil.copy2(self.audio_path, wav_path)
             destination = Path(self.output_dir) if self.output_dir and self.output_dir != "source" else temp_dir
-            output_path = destination / wav_path.with_suffix(".srt").name
+            source_wav = Path(self.audio_path)
+            output_path = destination / (
+                source_wav.with_suffix(".srt").name if self.prepared_dialogue else "audio.srt"
+            )
             run_started = time.perf_counter()
             if (ct2_spec := self._resolve_ct2_worker_spec()) is not None:
-                worker_result = self._run_ct2_worker(ct2_spec, wav_path, output_path, temp_dir, callback, run_started)
+                worker_result = self._run_ct2_worker(ct2_spec, source_wav, output_path, temp_dir, callback, run_started)
                 if worker_result is not None:
                     return worker_result
+            if self.device == "cuda":
+                whisper_gpu_session.close()
 
+            wav_path = source_wav if self.prepared_dialogue else temp_dir / "audio.wav"
+            if not self.prepared_dialogue:
+                shutil.copy2(self.audio_path, wav_path)
+            output_path = destination / wav_path.with_suffix(".srt").name
             # Clear stale output before handing the audio to XXL.
             output_path.unlink(missing_ok=True)
             if self._has_word_metadata:
@@ -1390,6 +1545,10 @@ class FasterWhisperASR(BaseASR):
         backend = self.last_run.get("engine_backend")
         if backend == CT2_WORKER_VERSION or (backend is None and self._resolve_ct2_worker_spec() is not None):
             payload.append(CT2_WORKER_VERSION)
+            if self.recover_weak_speech:
+                payload.append(RECOVERY_VERSION)
+            if self.decode_mode != DECODE_MODE_SEQUENTIAL:
+                payload.append(f"verified-v2:decode_mode={self.decode_mode}:batch_size={self.batch_size}")
         return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
     def _config_hash(self) -> str:

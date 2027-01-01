@@ -154,6 +154,8 @@ def local_signals(rows, context, language):
 
 def audio_observation(original, result):
     """An independent reading is evidence, never permission to replace a row."""
+    if (getattr(result, "audio_metrics", None) or {}).get("review_windows"):
+        return result.status_note
     source = _plain(original)
     if not source or not result.decode_succeeded:
         return ""
@@ -169,17 +171,67 @@ def audio_observation(original, result):
     return "千问读法与当前原文不同，请试听确认"
 
 
+def _suppressed_gap(item):
+    return (getattr(item.raw_ref, "decision", "") in ("shadow_noise_suppressed", "shadow_confirmed_ok")
+            or getattr(item.raw_ref, "dedup_status", "") == "covered_by_gap_review")
+
+
+def attach_gap_readings(items, lookup):
+    """Annotate a fresh queue snapshot without editing the verifier report or its dismissals."""
+    from app.core.bk_asr.asr_verifier import gap_reading_rejection
+    from app.core.subtitle_processor.review_policy import CATEGORY_MISSING, PRIORITY_HIGH, PRIORITY_LOW, review_sort_key
+
+    changed = False
+    for item in items:
+        if (item.source != "verifier" or item.category != CATEGORY_MISSING or item.row_index >= 0
+                or item.is_dismissed or item.candidate_b_text or _suppressed_gap(item)):
+            continue
+        result = lookup(item.start_ms, item.end_ms)
+        if not result or not result.decode_succeeded or result.is_merged or (
+                result.start_ms, result.end_ms, result.current_text) != (item.start_ms, item.end_ms, ""):
+            continue
+        texts = [c.text for c in getattr(result, "candidates", ()) if c.text and not c.risky]
+        rms = getattr(item.raw_ref, "energy_db", None)
+        text = next((t for t in texts if not gap_reading_rejection(t, vocal_rms_db=rms)), "")
+        if text:
+            item.candidate_b_label, item.candidate_b_text = "千问空档候选（待试听）", text
+            item.priority = PRIORITY_HIGH
+            item.title = f"空档已有千问候选，待试听（{(item.end_ms - item.start_ms) / 1000:.1f}s）"
+            item.plain_reason = f"千问听到「{text}」，请试听确认是否属于邻句。"
+        else:
+            item.priority = PRIORITY_LOW
+            item.title = f"空档快听未确认对白（{(item.end_ms - item.start_ms) / 1000:.1f}s）"
+            item.plain_reason = "千问未提取到可靠对白，请按需试听。"
+        changed = True
+    if changed:
+        items.sort(key=review_sort_key)
+
+
+def attach_saved_gap_readings(items, project_service):
+    from app.core.bk_asr.row_retranscriber import QWEN_FAST_MODE, relisten_span_key
+    if not any(it.source == "verifier" and it.row_index < 0 and it.category == "missing_speech" for it in items):
+        return
+    cache = project_service.load_relisten_cache(read_only=True)
+    if cache:
+        attach_gap_readings(items, lambda start, end: cache.get(
+            f"{QWEN_FAST_MODE}|{relisten_span_key(start, end, '')}"
+        ))
+
+
 def _candidate_gap(item, timeline, starts, previous_ends, confirmed):
     """Unverified energy in long, otherwise quiet stretches is not enough to auto-decode."""
-    if (item.source != "verifier" or item.row_index >= 0 or item.candidate_b_text
-            or not 450 <= item.end_ms - item.start_ms <= 12000):
+    codes = set(getattr(item.raw_ref, "reason_codes", ()))
+    minimum = 320 if "filtered_speech_review" in codes else 450
+    if (item.source != "verifier" or item.row_index >= 0 or item.candidate_b_text or _suppressed_gap(item)
+            or not minimum <= item.end_ms - item.start_ms <= 12000):
         return False
     pos = bisect_left(starts, item.end_ms)
     if pos and previous_ends[pos - 1] > item.start_ms:
         return False
     if confirmed:
         return True
-    codes = set(getattr(item.raw_ref, "reason_codes", ()))
+    if "filtered_speech_review" in codes:
+        return True
     if not codes.intersection(("gap_vad_blind_acoustic", "gap_inter_cue", "gap_intra_cue")):
         return False
     if codes.intersection(("relative_activity", "gap_intra_cue")):
@@ -201,7 +253,7 @@ def _candidate_gap(item, timeline, starts, previous_ends, confirmed):
 def plan_audio_checks(items, data, pending, advisories):
     """No selection fallback. Never expand the user's selection or decode a text-only issue."""
     from app.core.subtitle_processor.review_policy import (
-        CATEGORY_MISSING, PRIORITY_HIGH, PRIORITY_LOW, has_relisten_evidence, relisten_skip_reason,
+        CATEGORY_ALIGNMENT, CATEGORY_MISSING, PRIORITY_HIGH, PRIORITY_LOW, has_relisten_evidence, relisten_skip_reason,
     )
     timeline = sorted(data.values(), key=lambda r: r["start_time"])
     starts = [r["start_time"] for r in timeline]
@@ -221,8 +273,7 @@ def plan_audio_checks(items, data, pending, advisories):
             if _candidate_gap(item, timeline, starts, previous_ends, item.priority == PRIORITY_HIGH):
                 gaps[(item.start_ms, item.end_ms)] = (-1, item.item_id, item.start_ms, item.end_ms, "")
             continue
-        if item.source == "verifier" and getattr(item.raw_ref, "secondary_text", ""):
-            continue
+        has_secondary = item.source == "verifier" and getattr(item.raw_ref, "secondary_text", "")
         indices = item.live_region_rows(data) if item.region_members else [item.row_index]
         for idx in indices:
             key = str(idx + 1)
@@ -231,7 +282,22 @@ def plan_audio_checks(items, data, pending, advisories):
                 continue
             if not item.region_members and item.segment_id and item.segment_id != row.get("segment_id"):
                 continue
-            if relisten_skip_reason(row, has_evidence=has_relisten_evidence(item, row)):
+            duration = row["end_time"] - row["start_time"]
+            needs_windows = (
+                item.category == CATEGORY_ALIGNMENT
+                or item.item_id.startswith("heur-duration:")
+                or any(b in (item.meta_badges or ()) for b in ("极短字幕", "超长字幕"))
+            ) and (0 < duration < 300 or duration >= 10000)
+            # A verifier's entire-cue transcript cannot establish window coverage.
+            # Only a validated fast-cache entry can skip these diagnostic clips.
+            if has_secondary and not needs_windows:
+                continue
+            if needs_windows:
+                if (row.get("review_status") in ("ignored", "reviewed", "frozen")
+                        or row.get("edit_origin") == "agent_reviewed"
+                        or not 0 < row["end_time"] - row["start_time"] <= 120000):
+                    continue
+            elif relisten_skip_reason(row, has_evidence=has_relisten_evidence(item, row)):
                 continue
             targets[idx] = (idx, key, row["start_time"], row["end_time"], row.get("original_subtitle") or "")
     return sorted([*targets.values(), *gaps.values()], key=lambda t: t[2])

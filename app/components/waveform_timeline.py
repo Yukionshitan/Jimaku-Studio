@@ -1,0 +1,324 @@
+"""Lightweight QPainter waveform timeline bar with draggable start/end handles for retiming cues."""
+
+from __future__ import annotations
+
+from typing import Optional, Sequence
+
+from PyQt5.QtCore import QProcess, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtWidgets import QWidget
+
+
+def _fmt_ms(ms: int) -> str:
+    val = max(0, int(ms))
+    secs, millis = divmod(val, 1000)
+    mins, secs = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}.{millis:03d}"
+    return f"{mins:02d}:{secs:02d}.{millis:03d}"
+
+
+class WaveformTimelineWidget(QWidget):
+    """Compact waveform strip letting reviewers drag subtitle start/end boundaries directly."""
+
+    timing_preview = pyqtSignal(int, int)
+    timing_changed = pyqtSignal(int, int)
+
+    MIN_CUE_DURATION_MS = 100
+    HANDLE_HIT_PX = 9
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self.setMouseTracking(True)
+        self._window_start_ms = 0
+        self._window_end_ms = 3000
+        self._min_start_ms = 0
+        self._max_end_ms = 3000
+        self._cue_start_ms = 500
+        self._cue_end_ms = 2000
+        self._peaks: list[float] = []
+        self._decoder = None
+        self._dying_decoders: set[QProcess] = set()
+        self._media = ""
+        self._pending_decode = False
+        self._loaded_window: Optional[tuple[str, int, int]] = None
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.timeout.connect(self._decode_window)
+        self._dragging: Optional[str] = None  # "start" | "end" | None
+        self._dirty = False
+        self.setToolTip("拖动左右蓝色手柄可微调当前字幕起止时间")
+
+    @property
+    def cue_start_ms(self) -> int:
+        return self._cue_start_ms
+
+    @property
+    def cue_end_ms(self) -> int:
+        return self._cue_end_ms
+
+    def set_cue(
+        self,
+        start_ms: int,
+        end_ms: int,
+        *,
+        window_start_ms: Optional[int] = None,
+        window_end_ms: Optional[int] = None,
+        min_start_ms: Optional[int] = None,
+        max_end_ms: Optional[int] = None,
+        peaks: Optional[Sequence[float]] = None,
+        pad_ms: int = 1500,
+    ) -> None:
+        self._cancel_decode()
+        s = max(0, int(start_ms))
+        e = max(s + 1, int(end_ms))
+        w_start = max(0, s - int(pad_ms)) if window_start_ms is None else max(0, min(s, int(window_start_ms)))
+        w_end = max(e + int(pad_ms), w_start + 500) if window_end_ms is None else max(e, int(window_end_ms))
+        self._window_start_ms = w_start
+        self._window_end_ms = w_end
+        self._min_start_ms = w_start if min_start_ms is None else max(w_start, min(s, int(min_start_ms)))
+        self._max_end_ms = w_end if max_end_ms is None else min(w_end, max(e, int(max_end_ms)))
+        self._cue_start_ms = s
+        self._cue_end_ms = e
+        if peaks is not None:
+            self._peaks = [max(0.0, min(1.0, float(v))) for v in peaks]
+            self._loaded_window = None
+        else:
+            self._peaks = []
+            self._loaded_window = None
+        self._dragging = None
+        self._dirty = False
+        self.update()
+
+    def _cancel_decode(self):
+        self._debounce.stop()
+        self._pending_decode = False
+        old, self._decoder = self._decoder, None
+        if old is not None:
+            self._dying_decoders.add(old)
+            old.kill()
+
+    def stop(self) -> None:
+        """Stop timers and wait synchronously for any ffmpeg decoder subprocess to exit."""
+        self._cancel_decode()
+        for proc in list(self._dying_decoders):
+            try:
+                if proc.state() != QProcess.NotRunning:
+                    proc.kill()
+                    proc.waitForFinished(1000)
+            except RuntimeError:
+                pass
+            self._dying_decoders.discard(proc)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._pending_decode and self._media and not self._peaks:
+            self._pending_decode = False
+            self._debounce.start(140)
+
+    def hideEvent(self, event) -> None:
+        self.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.stop()
+        super().closeEvent(event)
+
+    def request_audio_window(self, media: str):
+        """Older video projects may have neither dialogue WAV nor a peak sidecar."""
+        media_str = str(media or "")
+        self._media = media_str
+        key = (media_str, self._window_start_ms, self._window_end_ms)
+        if not media_str or (self._peaks and self._loaded_window == key):
+            self._pending_decode = False
+            return
+        if not self.isVisible():
+            self._pending_decode = True
+            return
+        self._pending_decode = False
+        self._debounce.start(140)
+
+    def _decode_window(self):
+        from app.config import BIN_PATH
+        self._cancel_decode()
+        if not self.isVisible():
+            self._pending_decode = bool(self._media)
+            return
+        start = self._window_start_ms / 1000
+        duration = (self._window_end_ms - self._window_start_ms) / 1000
+        if not self._media or not 0 < duration <= 120:
+            return
+        req_key = (self._media, self._window_start_ms, self._window_end_ms)
+        proc = self._decoder = QProcess(self)
+        proc._jimaku_window_key = req_key
+        proc.finished.connect(self._finish_decode)
+        proc.errorOccurred.connect(self._decode_error)
+        proc.start(str(BIN_PATH / "ffmpeg.exe"), [
+            "-nostdin", "-v", "error", "-ss", str(start), "-i", self._media,
+            "-t", str(duration), "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+        ])
+
+    def _decode_error(self, error):
+        if error == QProcess.FailedToStart:
+            self._finish_decode(-1)
+
+    def _finish_decode(self, code, *_):
+        from array import array
+        from app.core.bk_asr.audio_clips import compute_waveform_peaks
+        proc = self.sender()
+        if proc is not None:
+            self._dying_decoders.discard(proc)
+            proc.deleteLater()
+        if proc is not self._decoder:
+            return
+        self._decoder = None
+        if code == 0:
+            raw = bytes(proc.readAllStandardOutput())
+            if raw and len(raw) % 2 == 0:
+                self._peaks = compute_waveform_peaks(array("h", raw))
+                self._loaded_window = getattr(proc, "_jimaku_window_key", None)
+                self.update()
+
+    def clear_cue(self) -> None:
+        self._cancel_decode()
+        self._media = ""
+        self._peaks = []
+        self._loaded_window = None
+        self._dragging = None
+        self._dirty = False
+        self.update()
+
+    def _ms_to_x(self, ms: int) -> float:
+        span = max(1, self._window_end_ms - self._window_start_ms)
+        usable_w = max(1.0, float(self.width() - 12))
+        frac = (float(ms) - self._window_start_ms) / float(span)
+        return 6.0 + max(0.0, min(1.0, frac)) * usable_w
+
+    def _x_to_ms(self, x: float) -> int:
+        span = max(1, self._window_end_ms - self._window_start_ms)
+        usable_w = max(1.0, float(self.width() - 12))
+        frac = max(0.0, min(1.0, (float(x) - 6.0) / usable_w))
+        return int(round(self._window_start_ms + frac * span))
+
+    def _apply_drag_x(self, handle: str, x: float) -> None:
+        target_ms = self._x_to_ms(x)
+        min_dur = min(self.MIN_CUE_DURATION_MS, max(1, self._cue_end_ms - self._cue_start_ms))
+        if handle == "start":
+            lo = max(self._window_start_ms, self._min_start_ms)
+            clamped = max(lo, min(target_ms, self._cue_end_ms - min_dur))
+            if clamped != self._cue_start_ms:
+                self._cue_start_ms = clamped
+                self._dirty = True
+                self.timing_preview.emit(self._cue_start_ms, self._cue_end_ms)
+                self.update()
+        elif handle == "end":
+            hi = min(self._window_end_ms, self._max_end_ms)
+            clamped = min(hi, max(target_ms, self._cue_start_ms + min_dur))
+            if clamped != self._cue_end_ms:
+                self._cue_end_ms = clamped
+                self._dirty = True
+                self.timing_preview.emit(self._cue_start_ms, self._cue_end_ms)
+                self.update()
+
+    def drag_handle_to_x(self, handle: str, x: float) -> tuple[int, int]:
+        """Programmatic helper for tests and keyboard/mouse precision retiming."""
+        self._apply_drag_x(handle, x)
+        if self._dirty:
+            self._dirty = False
+            self.timing_changed.emit(self._cue_start_ms, self._cue_end_ms)
+        return self._cue_start_ms, self._cue_end_ms
+
+    def _hit_handle(self, x: float) -> Optional[str]:
+        sx = self._ms_to_x(self._cue_start_ms)
+        ex = self._ms_to_x(self._cue_end_ms)
+        ds = abs(x - sx)
+        de = abs(x - ex)
+        if ds <= self.HANDLE_HIT_PX and ds <= de:
+            return "start"
+        if de <= self.HANDLE_HIT_PX:
+            return "end"
+        return None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            handle = self._hit_handle(float(event.x()))
+            if handle is not None:
+                self._dragging = handle
+                self._dirty = False
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        x = float(event.x())
+        if self._dragging is not None:
+            self._apply_drag_x(self._dragging, x)
+            event.accept()
+            return
+        if self._hit_handle(x) is not None:
+            self.setCursor(Qt.SizeHorCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._dragging is not None:
+            self._dragging = None
+            if self._dirty:
+                self._dirty = False
+                self.timing_changed.emit(self._cue_start_ms, self._cue_end_ms)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        w = max(1, self.width())
+        h = max(1, self.height())
+        wave_top = 14
+        wave_h = max(10, h - wave_top - 4)
+        mid_y = wave_top + wave_h / 2.0
+
+        # Background track
+        painter.fillRect(self.rect(), QColor(244, 246, 249))
+        painter.setPen(QPen(QColor(218, 224, 232), 1))
+        painter.drawRect(0, 0, w - 1, h - 1)
+
+        # Highlighted active cue span
+        sx = self._ms_to_x(self._cue_start_ms)
+        ex = self._ms_to_x(self._cue_end_ms)
+        painter.fillRect(QRectF(sx, wave_top, max(2.0, ex - sx), wave_h), QColor(59, 130, 246, 48))
+
+        # Waveform amplitude bars
+        if self._peaks:
+            usable_w = max(1.0, float(w - 12))
+            count = len(self._peaks)
+            step = usable_w / count
+            bar_w = max(1.0, step * 0.72)
+            for idx, amp in enumerate(self._peaks):
+                bx = 6.0 + idx * step
+                bh = max(2.0, amp * (wave_h - 4.0))
+                inside = sx <= bx <= ex
+                painter.fillRect(
+                    QRectF(bx, mid_y - bh / 2.0, bar_w, bh),
+                    QColor(37, 99, 235, 195) if inside else QColor(148, 163, 184, 150),
+                )
+        else:
+            painter.setPen(QPen(QColor(180, 190, 204), 1))
+            painter.drawLine(6, int(mid_y), w - 6, int(mid_y))
+
+        # Draggable start/end handles
+        handle_pen = QPen(QColor(29, 78, 216), 2)
+        painter.setPen(handle_pen)
+        painter.drawLine(int(round(sx)), wave_top - 1, int(round(sx)), h - 3)
+        painter.drawLine(int(round(ex)), wave_top - 1, int(round(ex)), h - 3)
+
+        # Compact timestamp header
+        painter.setPen(QColor(71, 85, 105))
+        dur_s = max(0.0, (self._cue_end_ms - self._cue_start_ms) / 1000.0)
+        label = f"{_fmt_ms(self._cue_start_ms)} → {_fmt_ms(self._cue_end_ms)}（{dur_s:.2f}s）"
+        painter.drawText(6, 11, label)
+        painter.end()

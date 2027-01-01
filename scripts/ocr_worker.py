@@ -304,27 +304,129 @@ def _batch_cues(clips, read):
                        confidence=min(p for _, p in lines))
 
 
+def iter_prefetched_batches(
+    clips_source,
+    *,
+    row_limit: int = 16,
+    max_queued_batches: int = 3,
+    before_consume=None,
+):
+    """Decouple clip decoding/masking from GPU OCR inference with a bounded prefetch queue.
+
+    When `clips_source` is a zero-arg callable, it is opened and consumed exclusively on the
+    producer thread (preserving FFmpeg/NVDEC thread affinity) and yields its first element
+    before `before_consume()` runs on the consumer thread (ensuring NVDEC initializes CUDA
+    before PyTorch loads MangaOCR). Producer errors propagate cleanly without deadlocking.
+    """
+    import queue
+    import threading
+
+    sentinel = object()
+    q: queue.Queue = queue.Queue(maxsize=max(1, int(max_queued_batches)))
+    ready_q: queue.Queue = queue.Queue(maxsize=1)
+    stop_event = threading.Event()
+
+    def _put_with_stop(target_q: queue.Queue, item) -> bool:
+        while not stop_event.is_set():
+            try:
+                target_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _producer():
+        pending = []
+        signaled = False
+        iterator = None
+        try:
+            iterator = iter(clips_source() if callable(clips_source) else clips_source)
+            first = next(iterator, sentinel)
+            ready_q.put(("ready", first is not sentinel))
+            signaled = True
+            if first is sentinel:
+                _put_with_stop(q, ("done", sentinel))
+                return
+
+            def _enqueue(item) -> bool:
+                nonlocal pending
+                pending.append(item)
+                if sum(len(rows) for _, _, frames in pending for rows in frames) >= row_limit:
+                    batch = pending
+                    pending = []
+                    return _put_with_stop(q, ("batch", batch))
+                return True
+
+            if not _enqueue(first):
+                return
+            for clip in iterator:
+                if stop_event.is_set():
+                    return
+                if not _enqueue(clip):
+                    return
+            if pending and not stop_event.is_set():
+                if not _put_with_stop(q, ("batch", pending)):
+                    return
+            _put_with_stop(q, ("done", sentinel))
+        except BaseException as exc:
+            if not signaled:
+                ready_q.put(("error", exc))
+            else:
+                _put_with_stop(q, ("error", exc))
+        finally:
+            if iterator is not None and hasattr(iterator, "close"):
+                try:
+                    iterator.close()
+                except Exception:
+                    pass
+
+    worker = threading.Thread(target=_producer, daemon=True, name="ocr-decode-prefetch")
+    worker.start()
+    try:
+        r_kind, r_val = ready_q.get()
+        if r_kind == "error":
+            raise r_val
+        if not r_val:
+            return
+        if before_consume is not None:
+            before_consume()
+        while True:
+            kind, payload = q.get()
+            if kind == "done":
+                break
+            if kind == "error":
+                raise payload
+            yield payload
+    finally:
+        stop_event.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        worker.join(timeout=2.0)
+
+
 def _scan(video, model, backend, options=None):
     sys.path.insert(0, str(package_path(Path(__file__).resolve().parents[1])))
     if backend != "manga":
         raise ValueError("仅支持 MangaOCR CUDA，已禁用 CPU 引擎")
-    # Open NVDEC before PyTorch initializes the primary context with
-    # incompatible flags. Keep the decoder alive throughout inference.
-    from itertools import chain
-    clips = _stable_clips(_clips(video) if options is None else _clips(video, options))
-    first = next(clips, None)
-    if first is None:
-        return
-    read = _manga_reader(model)
-    limit = 16
-    pending = []
-    for clip in chain((first,), clips):
-        pending.append(clip)
-        if sum(len(rows) for _, _, frames in pending for rows in frames) >= limit:
-            yield from _batch_cues(pending, read)
-            pending.clear()
-    if pending:
-        yield from _batch_cues(pending, read)
+    # Open NVDEC on the producer thread before PyTorch initializes MangaOCR on the consumer thread.
+    read_holder = {}
+
+    def _open_clips():
+        return _stable_clips(_clips(video) if options is None else _clips(video, options))
+
+    def _init_reader():
+        read_holder["read"] = _manga_reader(model)
+
+    for batch in iter_prefetched_batches(
+        _open_clips,
+        row_limit=16,
+        max_queued_batches=3,
+        before_consume=_init_reader,
+    ):
+        yield from _batch_cues(batch, read_holder["read"])
 
 
 def scan(video, model, backend="manga", options=None):

@@ -108,7 +108,7 @@ class QwenGpuSession:
                         proc.stdin.write(request)
                         proc.stdin.flush()
                         break
-                    except BrokenPipeError as exc:
+                    except (BrokenPipeError, OSError) as exc:
                         tail = self._stderr_tail() or prior_tail
                         if attempt or not reused or marker.exists() or output.exists():
                             exc.stderr = tail

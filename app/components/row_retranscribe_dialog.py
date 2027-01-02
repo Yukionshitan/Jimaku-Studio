@@ -7,7 +7,7 @@ import threading
 from time import perf_counter
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QBrush, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -15,18 +15,22 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QShortcut,
+    QSplitter,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CheckBox,
     ComboBox,
+    FlowLayout,
     FluentIcon as FIF,
     IndeterminateProgressBar,
     PrimaryPushButton,
     PushButton,
+    SearchLineEdit,
     TableWidget,
     TransparentPushButton,
     setFont,
@@ -39,7 +43,9 @@ from app.components.page_style import (
     DesignTokens,
     RADIUS_MD,
     SurfaceCard,
+    TaskProgressBar,
     _connect_theme_listener,
+    apply_fluent_dialog_chrome,
     apply_page_font,
     apply_table_polish,
     mono_font,
@@ -222,10 +228,13 @@ class RowRetranscribeDialog(QDialog):
         self.audio_player = AudioSegmentPlayer(self, prefix="caption-row-relisten-play-")
 
         self.setWindowTitle(self.tr("重听识别选中字幕"))
-        self.resize(1160, 600)
-        self.setMinimumSize(860, 460)
         self._init_ui()
-        apply_page_font(self)
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="row_retranscribe_dialog",
+            default_size=(1160, 620),
+            min_size=(860, 460),
+        )
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
         self._start_worker()
@@ -256,19 +265,42 @@ class RowRetranscribeDialog(QDialog):
         title_box.addWidget(self.title_label)
         title_box.addWidget(self.status_label)
         header.addLayout(title_box, 1)
+        self.stop_worker_btn = TransparentPushButton(FIF.CLOSE, self.tr("停止识别"), self)
+        self.stop_worker_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.stop_worker_btn.setToolTip(self.tr("停止当前识别任务但不关闭窗口，保留已载入的缓存结果"))
+        self.stop_worker_btn.clicked.connect(self._cancel_active_run)
+        self.stop_worker_btn.hide()
+        header.addWidget(self.stop_worker_btn, 0, Qt.AlignTop)
         layout.addLayout(header)
 
+        progress_row = QHBoxLayout()
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.setSpacing(8)
         self.busy_bar = IndeterminateProgressBar(self)
-        layout.addWidget(self.busy_bar)
+        self.progress_bar = TaskProgressBar(self)
+        self.progress_bar.hide()
+        self.progress_percent_label = CaptionLabel("", self)
+        self.progress_percent_label.setFont(mono_font(11))
+        self.progress_percent_label.hide()
+        progress_row.addWidget(self.busy_bar, 1)
+        progress_row.addWidget(self.progress_bar, 1)
+        progress_row.addWidget(self.progress_percent_label)
+        layout.addLayout(progress_row)
+
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._refresh_elapsed_caption)
 
         self.toolbar_card = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
         tb_outer = QVBoxLayout(self.toolbar_card)
         tb_outer.setContentsMargins(12, 6, 12, 6)
         tb_outer.setSpacing(6)
 
-        tb = QHBoxLayout()
+        tb_wrap = QWidget(self.toolbar_card)
+        tb = FlowLayout(tb_wrap, needAni=False, isTight=True)
         tb.setContentsMargins(0, 0, 0, 0)
-        tb.setSpacing(14)
+        tb.setHorizontalSpacing(12)
+        tb.setVerticalSpacing(4)
 
         self.mode_selector = ComboBox(self.toolbar_card)
         self.mode_selector.addItems([self.tr("千问快听"), self.tr("Whisper 补听"), self.tr("深度双模")])
@@ -309,8 +341,7 @@ class RowRetranscribeDialog(QDialog):
         self.original_audio.setVisible(bool(self.original_media_path))
         self.original_audio.toggled.connect(lambda _: self.audio_player.stop())
         tb.addWidget(self.original_audio)
-        tb.addStretch(1)
-        tb_outer.addLayout(tb)
+        tb_outer.addWidget(tb_wrap)
 
         sel_row = QHBoxLayout()
         sel_row.setContentsMargins(0, 0, 0, 0)
@@ -362,7 +393,10 @@ class RowRetranscribeDialog(QDialog):
         tb_outer.addLayout(sel_row)
         layout.addWidget(self.toolbar_card)
 
-        self.table = TableWidget(self)
+        self.content_splitter = QSplitter(Qt.Vertical, self)
+        self.content_splitter.setChildrenCollapsible(False)
+
+        self.table = TableWidget(self.content_splitter)
         self.table.setRowCount(0)
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels([
@@ -391,10 +425,11 @@ class RowRetranscribeDialog(QDialog):
         self.table.verticalHeader().setDefaultSectionSize(52)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.currentCellChanged.connect(lambda row, *_: self._update_row_actions(row))
-        layout.addWidget(self.table, 1)
+        self.table.installEventFilter(self)
+        self.content_splitter.addWidget(self.table)
 
         # Quick adopt & Chinese context comparison strip for selected row
-        self.action_card = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
+        self.action_card = SurfaceCard(self.content_splitter, subtle=True, radius=RADIUS_MD)
         act_outer = QVBoxLayout(self.action_card)
         act_outer.setContentsMargins(12, 8, 12, 8)
         act_outer.setSpacing(6)
@@ -426,7 +461,10 @@ class RowRetranscribeDialog(QDialog):
         self.compare_result_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.compare_result_label.hide()
         act_outer.addWidget(self.compare_result_label)
-        layout.addWidget(self.action_card)
+        self.content_splitter.addWidget(self.action_card)
+        self.content_splitter.setStretchFactor(0, 4)
+        self.content_splitter.setStretchFactor(1, 1)
+        layout.addWidget(self.content_splitter, 1)
 
         # Bottom action buttons (strictly 1 solid PrimaryPushButton)
         btn_row = QHBoxLayout()
@@ -477,6 +515,24 @@ class RowRetranscribeDialog(QDialog):
         self._listen_shortcut.activated.connect(self._listen_selected)
         self._sync_result_columns()
 
+    def eventFilter(self, obj, event):
+        if (
+            obj is getattr(self, "table", None)
+            and event.type() == QEvent.KeyPress
+            and self.table.state() != QAbstractItemView.EditingState
+            and event.modifiers() == Qt.NoModifier
+        ):
+            if event.key() == Qt.Key_Space and self.listen_btn.isEnabled():
+                self._listen_selected()
+                return True
+            if event.key() == Qt.Key_1 and self.adopt_whisper_btn.isVisible() and self.adopt_whisper_btn.isEnabled():
+                self._fill_selected_from("whisper_text")
+                return True
+            if event.key() == Qt.Key_2 and self.adopt_qwen_btn.isVisible() and self.adopt_qwen_btn.isEnabled():
+                self._fill_selected_from("qwen_text")
+                return True
+        return super().eventFilter(obj, event)
+
     def _on_mode_selector_changed(self, _index: int = 0) -> None:
         self._sync_result_columns()
         if (
@@ -499,10 +555,18 @@ class RowRetranscribeDialog(QDialog):
         mode = self._active_run_mode or self._current_cache_mode()
         has_whisper = any(bool(r.whisper_text) for r in self.results)
         has_qwen = any(bool(r.qwen_text) for r in self.results)
+        has_gloss = any(
+            bool(getattr(r, "chinese_gloss_map", None))
+            or (i < len(self._multipass_details) and self._multipass_details[i] is not None
+                and any(bool(c.chinese_gloss) for c in self._multipass_details[i].candidates))
+            for i, r in enumerate(self.results)
+        )
         hide_whisper = mode.startswith("qwen_") and not has_whisper
         hide_qwen = mode.startswith("whisper_only") and not has_qwen
+        hide_gloss = (not self.auto_chinese_checkbox.isChecked()) and (not has_gloss)
         self.table.setColumnHidden(3, hide_whisper)
         self.table.setColumnHidden(4, hide_qwen)
+        self.table.setColumnHidden(6, hide_gloss)
         self.adopt_whisper_btn.setVisible(not hide_whisper)
         self.adopt_qwen_btn.setVisible(not hide_qwen)
 
@@ -548,11 +612,54 @@ class RowRetranscribeDialog(QDialog):
         self._sync_apply_enabled()
 
     def _apply_theme_style(self):
-        self.setStyleSheet(
-            f"RowRetranscribeDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
-        )
         muted = rgba_css(DesignTokens.text_muted())
+        divider = rgba_css(DesignTokens.divider())
         self.selection_count_label.setStyleSheet(f"color: {muted};")
+        self.progress_percent_label.setStyleSheet(f"color: {muted};")
+        if hasattr(self, "content_splitter"):
+            self.content_splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {divider}; }}")
+
+    def _begin_progress_ui(self):
+        self.busy_bar.show()
+        self.busy_bar.start()
+        self.progress_bar.hide()
+        self.progress_bar.setValue(0)
+        self.progress_percent_label.setText("00:00")
+        self.progress_percent_label.show()
+        self.stop_worker_btn.show()
+        self._elapsed_timer.start()
+
+    def _end_progress_ui(self):
+        self._elapsed_timer.stop()
+        self.busy_bar.stop()
+        self.busy_bar.hide()
+        self.progress_bar.hide()
+        self.progress_percent_label.hide()
+        self.stop_worker_btn.hide()
+
+    def _refresh_elapsed_caption(self):
+        if not self._started_at:
+            return
+        secs = max(0, int(perf_counter() - self._started_at))
+        mins, secs = divmod(secs, 60)
+        pct = self.progress_bar.value() if self.progress_bar.isVisible() else 0
+        self.progress_percent_label.setText(f"{pct}% · {mins:02d}:{secs:02d}" if pct > 0 else f"{mins:02d}:{secs:02d}")
+
+    def _cancel_active_run(self):
+        if self.worker is None:
+            return
+        self._stop_workers()
+        self._end_progress_ui()
+        self.rerun_btn.setEnabled(True)
+        pending = list(self._pending_cached_entries) + list(self._rescore_fallback)
+        self._pending_cached_entries = []
+        self._rescore_fallback = []
+        if pending:
+            self._render_results(pending, from_cache=True)
+            self.status_label.setText(self.tr("已停止识别，已保留 {0} 项缓存结果。").format(len(pending)))
+        else:
+            self.status_label.setText(self.tr("已停止本次识别，可切换模式后点「重新识别」。"))
+            self._update_row_actions(self.table.currentRow())
 
     def _current_cache_mode(self) -> str:
         choice = self.mode_selector.currentIndex()
@@ -761,8 +868,7 @@ class RowRetranscribeDialog(QDialog):
         entries = [*keep, *cached]
         self._pending_cached_entries = [entry for entry in entries if id(entry) not in stale_ids]
         self._rescore_fallback = stale
-        self.busy_bar.show()
-        self.busy_bar.start()
+        self._begin_progress_ui()
         self.rerun_btn.setEnabled(False)
         self.rescore_chinese_btn.setEnabled(False)
         self.status_label.setText(
@@ -804,8 +910,7 @@ class RowRetranscribeDialog(QDialog):
             if cached_entries and not missing_payload:
                 if self._start_rescore(cached_entries):
                     return
-                self.busy_bar.stop()
-                self.busy_bar.hide()
+                self._end_progress_ui()
                 self.rerun_btn.setEnabled(True)
                 self._render_results(cached_entries, from_cache=True)
                 return
@@ -815,8 +920,7 @@ class RowRetranscribeDialog(QDialog):
                 required = {idx for target in missing_payload for idx in target["source_rows"]}
                 run_payload = [item for item in run_payload if item[0] in required]
 
-        self.busy_bar.show()
-        self.busy_bar.start()
+        self._begin_progress_ui()
         self.rerun_btn.setEnabled(False)
         self.rescore_chinese_btn.setEnabled(False)
         self.select_all_btn.setEnabled(False)
@@ -888,14 +992,20 @@ class RowRetranscribeDialog(QDialog):
     def _on_retranscribe_progress(self, percent: int, message: str):
         if self.sender() is self.worker:
             self.status_label.setText(message)
+            pct = max(0, min(100, int(percent)))
+            if pct > 0:
+                self.busy_bar.stop()
+                self.busy_bar.hide()
+                self.progress_bar.show()
+                self.progress_bar.setValue(pct)
+            self._refresh_elapsed_caption()
 
     @pyqtSlot(str)
     def _on_error(self, message: str):
         if self.sender() is not self.worker:
             return
         self.worker = None
-        self.busy_bar.stop()
-        self.busy_bar.hide()
+        self._end_progress_ui()
         self.rerun_btn.setEnabled(True)
         # A failed re-score still shows the cached readings, just without context scores.
         pending = list(self._pending_cached_entries) + list(self._rescore_fallback)
@@ -916,8 +1026,7 @@ class RowRetranscribeDialog(QDialog):
         if self.sender() is not None and self.sender() is not self.worker:
             return
         self.worker = None
-        self.busy_bar.stop()
-        self.busy_bar.hide()
+        self._end_progress_ui()
         self.rerun_btn.setEnabled(True)
         fresh_results = [with_verification_spans(entry, self._verification_spans) for entry in results or ()]
         mode = self._active_run_mode or self._current_cache_mode()
@@ -982,14 +1091,17 @@ class RowRetranscribeDialog(QDialog):
 
                 orig_item = QTableWidgetItem(item.current_text)
                 orig_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                orig_item.setToolTip(item.current_text)
                 self.table.setItem(row, 2, orig_item)
 
                 w_item = QTableWidgetItem(item.whisper_text or "—")
                 w_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                w_item.setToolTip(item.whisper_text or "—")
                 self.table.setItem(row, 3, w_item)
 
                 q_item = QTableWidgetItem(item.qwen_text or "—")
                 q_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                q_item.setToolTip(item.qwen_text or "—")
                 self.table.setItem(row, 4, q_item)
 
                 final_item = QTableWidgetItem(item.recommended_text or item.current_text)
@@ -1419,8 +1531,10 @@ class RowRetranscribeDialog(QDialog):
             compare_worker.stop()
 
     def done(self, result: int):
+        if hasattr(self, "_elapsed_timer"):
+            self._elapsed_timer.stop()
         self._stop_workers()
-        self.audio_player.stop()
+        self.audio_player.cleanup()
         super().done(result)
 
     def closeEvent(self, event):
@@ -1552,10 +1666,13 @@ class BatchRelistenScopeDialog(QDialog):
         self._populating = False
 
         self.setWindowTitle(self.tr("选择批量重听范围"))
-        self.resize(880, 560)
-        self.setMinimumSize(700, 440)
         self._init_ui()
-        apply_page_font(self)
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="batch_relisten_scope_dialog",
+            default_size=(880, 560),
+            min_size=(700, 440),
+        )
         self._apply_initial_filters()
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
@@ -1689,6 +1806,12 @@ class BatchRelistenScopeDialog(QDialog):
         opt_row.addWidget(self.clear_all_btn)
         fc_layout.addLayout(opt_row)
 
+        self.search_input = SearchLineEdit(self.filter_card)
+        self.search_input.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.search_input.setPlaceholderText(self.tr("按行号、原文或核查摘要搜索候选行…"))
+        self.search_input.textChanged.connect(lambda *_: self._refresh_table())
+        fc_layout.addWidget(self.search_input)
+
         layout.addWidget(self.filter_card)
 
         # Preview table with per-row checkboxes
@@ -1726,6 +1849,11 @@ class BatchRelistenScopeDialog(QDialog):
         self.table.cellDoubleClicked.connect(self._toggle_visual_row)
         layout.addWidget(self.table, 1)
 
+        self.empty_label = CaptionLabel(self.tr("当前筛选条件下没有可重听的字幕行"), self)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.hide()
+        layout.addWidget(self.empty_label)
+
         # Bottom summary & action buttons (strictly 1 PrimaryPushButton)
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
@@ -1748,12 +1876,11 @@ class BatchRelistenScopeDialog(QDialog):
         self._space_shortcut.activated.connect(self._toggle_current_row)
 
     def _apply_theme_style(self) -> None:
-        self.setStyleSheet(
-            f"BatchRelistenScopeDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
-        )
         muted = rgba_css(DesignTokens.text_muted())
         self.subtitle_label.setStyleSheet(f"color: {muted};")
         self.summary_label.setStyleSheet(f"color: {muted};")
+        if hasattr(self, "empty_label"):
+            self.empty_label.setStyleSheet(f"color: {muted};")
         if self._visible_rows:
             self._restyle_table_badges()
 
@@ -1870,8 +1997,13 @@ class BatchRelistenScopeDialog(QDialog):
 
         # Filter visible rows
         active_prios = self._active_priorities()
+        query = self.search_input.text().strip().lower() if hasattr(self, "search_input") else ""
         matched: List[Tuple[int, int, int, RelistenCandidateRow, Optional[str]]] = []
         for c in pool:
+            if query:
+                haystack = f"{c.row_key} {c.display_summary(None)} {c.original_text} {c.translated_text}".lower()
+                if query not in haystack:
+                    continue
             if preselected_only:
                 if not c.is_preselected:
                     continue
@@ -1885,6 +2017,8 @@ class BatchRelistenScopeDialog(QDialog):
 
         matched.sort(key=lambda item: (item[0], item[1], item[2]))
         self._visible_rows = [item[3] for item in matched]
+        if hasattr(self, "empty_label"):
+            self.empty_label.setVisible(len(self._visible_rows) == 0)
         display_buckets = None if preselected_only else active_buckets
 
         self._populating = True

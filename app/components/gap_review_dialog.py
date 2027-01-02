@@ -11,11 +11,11 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QHeaderView,
     QSizeGrip,
     QShortcut,
+    QSplitter,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -48,6 +48,7 @@ from app.components.page_style import (
     SemanticBadge,
     SurfaceCard,
     _connect_theme_listener,
+    apply_fluent_dialog_chrome,
     apply_page_font,
     apply_table_polish,
     mono_font,
@@ -257,12 +258,9 @@ class GapReviewDialog(QDialog):
     def __init__(self, media, subtitles, config, parent, previous_records=None, *, subtitle_path=None):
         super().__init__(parent)
         self.setWindowTitle("漏句复查")
-        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
 
         width = min(1100, max(820, parent.width() - 32)) if parent else 980
         height = min(680, max(520, parent.height() - 32)) if parent else 640
-        self.resize(width, height)
-        self.setMinimumSize(760, 480)
 
         self.media = media
         self.subtitle_path = subtitle_path
@@ -318,7 +316,7 @@ class GapReviewDialog(QDialog):
         self.header_close_btn.setFixedSize(32, 32)
         self.header_close_btn.setToolTip("关闭 (Esc)")
         self.header_close_btn.clicked.connect(self.reject)
-        header_layout.addWidget(self.header_close_btn)
+        self.header_close_btn.hide()
         layout.addWidget(self.header_bar)
 
         self.status = CaptionLabel("正在读取音轨…", self.container)
@@ -337,6 +335,20 @@ class GapReviewDialog(QDialog):
         self.show_empty.hide()
         self.show_empty.toggled.connect(self._filter_rows)
         toolbar.addWidget(self.show_empty)
+        self.select_agreed_btn = TransparentPushButton(FIF.ACCEPT, "全选一致", self.toolbar_card)
+        self.select_agreed_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.select_agreed_btn, 12)
+        self.select_agreed_btn.setToolTip("一键勾选全部双模型一致且非空的候选行")
+        self.select_agreed_btn.clicked.connect(self._select_agreed_rows)
+        self.select_agreed_btn.setEnabled(False)
+        self.toggle_all_btn = TransparentPushButton(FIF.CHECKBOX, "全选/取消", self.toolbar_card)
+        self.toggle_all_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.toggle_all_btn, 12)
+        self.toggle_all_btn.setToolTip("切换勾选或取消勾选当前可见的非空候选行")
+        self.toggle_all_btn.clicked.connect(self._toggle_all_visible)
+        self.toggle_all_btn.setEnabled(False)
+        toolbar.addWidget(self.select_agreed_btn)
+        toolbar.addWidget(self.toggle_all_btn)
         toolbar.addStretch(1)
         self.boost_audio = CheckBox("轻声增强试听", self.toolbar_card)
         self.boost_audio.setChecked(True)
@@ -353,8 +365,11 @@ class GapReviewDialog(QDialog):
         toolbar.addWidget(self.context_preview)
         layout.addWidget(self.toolbar_card)
 
+        self.content_splitter = QSplitter(Qt.Vertical, self.container)
+        self.content_splitter.setChildrenCollapsible(False)
+
         # Fluent TableWidget
-        self.table = _GapReviewTable(0, 4, self.container)
+        self.table = _GapReviewTable(0, 4, self.content_splitter)
         self.table.setHorizontalHeaderLabels(["加入", "时间范围", "候选原文（可编辑）", "独立复听结果"])
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(True)
@@ -370,10 +385,11 @@ class GapReviewDialog(QDialog):
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.interactive_edit_committed.connect(self._on_interactive_edit_committed)
-        layout.addWidget(self.table, 1)
+        self.table.installEventFilter(self)
+        self.content_splitter.addWidget(self.table)
 
         # Adjacent subtitle context + one-click adopt card
-        self.context_frame = SurfaceCard(self.container, subtle=True, radius=RADIUS_MD)
+        self.context_frame = SurfaceCard(self.content_splitter, subtle=True, radius=RADIUS_MD)
         ctx_layout = QVBoxLayout(self.context_frame)
         ctx_layout.setContentsMargins(14, 10, 14, 10)
         ctx_layout.setSpacing(6)
@@ -411,7 +427,10 @@ class GapReviewDialog(QDialog):
         self.adopt_qwen_btn.clicked.connect(lambda: self._adopt_decoder_text("qwen_text"))
         self.clear_row_btn.clicked.connect(self._clear_current_row)
         self.stop_listen_btn.clicked.connect(self.audio_player.stop)
-        layout.addWidget(self.context_frame)
+        self.content_splitter.addWidget(self.context_frame)
+        self.content_splitter.setStretchFactor(0, 4)
+        self.content_splitter.setStretchFactor(1, 1)
+        layout.addWidget(self.content_splitter, 1)
 
         # Bottom action bar (strictly 1 solid primary button)
         button_row = QHBoxLayout()
@@ -419,7 +438,7 @@ class GapReviewDialog(QDialog):
         self.listen = PushButton(FIF.VOLUME, "试听选中片段 (Alt+P)", self.container)
         self.apply = PushButton("加入勾选字幕", self.container)
         self.apply_and_translate = PrimaryPushButton(FIF.SYNC, "加入并自动补翻", self.container)
-        self.close_button = PushButton("关闭", self.container)
+        self.close_button = PushButton("取消扫描", self.container)
         for btn in (self.listen, self.apply, self.apply_and_translate, self.close_button):
             btn.setFixedHeight(CONTROL_HEIGHT)
         self.listen.setEnabled(False)
@@ -436,15 +455,20 @@ class GapReviewDialog(QDialog):
         button_row.addWidget(self.apply_and_translate)
         self._size_grip = QSizeGrip(self.container)
         self._size_grip.setFixedSize(14, 14)
-        button_row.addWidget(self._size_grip, 0, Qt.AlignBottom)
+        self._size_grip.hide()
         layout.addLayout(button_row)
 
         self._listen_shortcut = QShortcut(QKeySequence("Alt+P"), self)
         self._listen_shortcut.activated.connect(self._listen)
 
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="gap_review_dialog",
+            default_size=(width, height),
+            min_size=(760, 480),
+        )
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
-        apply_page_font(self)
 
         self.worker = GapReviewThread(media, subtitles, config, previous_records=previous_records,
                                       subtitle_path=subtitle_path)
@@ -640,9 +664,10 @@ class GapReviewDialog(QDialog):
         self.show_empty.setChecked(active_count == 0)
         self.show_empty.setVisible(active_count > 0 and low_count > 0)
         self._filter_rows(self.show_empty.isChecked())
+        self.close_button.setText("关闭")
         self.listen.setEnabled(bool(sorted_rows))
-        self.apply.setEnabled(bool(sorted_rows))
-        self.apply_and_translate.setEnabled(bool(sorted_rows))
+        self.select_agreed_btn.setEnabled(bool(sorted_rows))
+        self.toggle_all_btn.setEnabled(bool(sorted_rows))
         self._update_apply_labels()
         self._update_context_panel(self.table.currentRow())
 
@@ -770,6 +795,62 @@ class GapReviewDialog(QDialog):
         suffix = f" ({count})" if count else ""
         self.apply.setText(f"加入勾选字幕{suffix}")
         self.apply_and_translate.setText(f"加入并自动补翻{suffix}")
+        self.apply.setEnabled(count > 0)
+        self.apply_and_translate.setEnabled(count > 0)
+
+    def _select_agreed_rows(self):
+        self._populating = True
+        try:
+            for row, cue in enumerate(self.rows):
+                check = self.table.item(row, 0)
+                text_item = self.table.item(row, 2)
+                if check is None or text_item is None:
+                    continue
+                is_agreed = self._row_tier(cue) == TIER_AGREED and bool(text_item.text().strip())
+                check.setCheckState(Qt.Checked if is_agreed else Qt.Unchecked)
+        finally:
+            self._populating = False
+        self._update_apply_labels()
+
+    def _toggle_all_visible(self):
+        visible_valid = []
+        for row in range(len(self.rows)):
+            if self.table.isRowHidden(row):
+                continue
+            check = self.table.item(row, 0)
+            text_item = self.table.item(row, 2)
+            if check is not None and text_item is not None and text_item.text().strip():
+                visible_valid.append(check)
+        if not visible_valid:
+            return
+        all_checked = all(c.checkState() == Qt.Checked for c in visible_valid)
+        target = Qt.Unchecked if all_checked else Qt.Checked
+        self._populating = True
+        try:
+            for c in visible_valid:
+                c.setCheckState(target)
+        finally:
+            self._populating = False
+        self._update_apply_labels()
+
+    def eventFilter(self, obj, event):
+        from PyQt5.QtCore import QEvent
+        if (
+            obj is getattr(self, "table", None)
+            and event.type() == QEvent.KeyPress
+            and self.table.state() != QAbstractItemView.EditingState
+            and event.modifiers() == Qt.NoModifier
+        ):
+            if event.key() == Qt.Key_Space and self.listen.isEnabled():
+                self._listen()
+                return True
+            if event.key() == Qt.Key_1 and self.adopt_whisper_btn.isEnabled():
+                self._adopt_decoder_text("whisper_text")
+                return True
+            if event.key() == Qt.Key_2 and self.adopt_qwen_btn.isEnabled():
+                self._adopt_decoder_text("qwen_text")
+                return True
+        return super().eventFilter(obj, event)
 
     def _on_cell_double_clicked(self, row: int, col: int):
         if col in (1, 3) and 0 <= row < len(self.rows):

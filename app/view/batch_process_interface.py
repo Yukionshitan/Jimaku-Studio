@@ -2,9 +2,10 @@ import json
 from datetime import datetime
 from copy import copy, deepcopy
 from dataclasses import asdict
-from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication,
+    QFrame,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -18,8 +19,9 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QSizePolicy,
 )
-from PyQt5.QtGui import QDesktopServices, QColor, QFont
+from PyQt5.QtGui import QBrush, QDesktopServices, QColor, QFont
 from qfluentwidgets import (
+    BodyLabel,
     ComboBox,
     CaptionLabel,
     PushButton,
@@ -56,14 +58,18 @@ from app.core.entities import (
 from app.core.entities import BatchTaskType, SubtitleConfig, SynthesisConfig
 from app.components.page_style import (
     CONTROL_HEIGHT,
+    DesignTokens,
     PAGE_MARGINS,
     PAGE_SPACING,
     PageHeader,
     RADIUS_MD,
+    SoftToggleButton,
     TaskProgressBar,
+    _connect_theme_listener,
     apply_page_font,
     apply_table_polish,
     mono_font,
+    rgba_css,
 )
 
 
@@ -112,6 +118,9 @@ class BatchProcessInterface(QWidget):
         self.init_ui()
         self.setup_connections()
         self._load_queue()
+        self._apply_theme_style()
+        _connect_theme_listener(self, self._apply_theme_style)
+        self._refresh_queue_summary()
         apply_page_font(self)
 
     def init_ui(self):
@@ -124,7 +133,7 @@ class BatchProcessInterface(QWidget):
 
         # 顶部控制区域
         toolbar = QWidget(self)
-        top_layout = FlowLayout(toolbar)
+        top_layout = FlowLayout(toolbar, needAni=False, isTight=True)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setHorizontalSpacing(8)
         top_layout.setVerticalSpacing(6)
@@ -137,7 +146,7 @@ class BatchProcessInterface(QWidget):
 
         # 控制按钮
         self.add_file_btn = PushButton("添加文件", icon=FIF.ADD)
-        self.series_btn = PushButton("沿用系列术语表", icon=FIF.BOOK_SHELF)
+        self.series_btn = SoftToggleButton(FIF.BOOK_SHELF, "沿用系列术语表", parent=toolbar, tone="accent", checkable=False)
         self.series_btn.clicked.connect(self._choose_series)
         self._set_series(None)
         self.start_all_btn = PrimaryPushButton("开始处理", icon=FIF.PLAY)
@@ -166,33 +175,62 @@ class BatchProcessInterface(QWidget):
         self.task_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.task_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
         self.task_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
-        self.task_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
+        self.task_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
         self.task_table.setColumnWidth(1, 110)
-        self.task_table.setColumnWidth(2, 180)
-        self.task_table.setColumnWidth(3, 184)
+        self.task_table.setColumnWidth(2, 176)
+        self.task_table.setColumnWidth(3, 236)
 
-        # 设置行高
-        self.task_table.verticalHeader().setDefaultSectionSize(40)  # 设置默认行高
+        # 隐藏垂直行号列，与全站表格保持一致
+        self.task_table.verticalHeader().hide()
+        self.task_table.verticalHeader().setDefaultSectionSize(40)
 
         # 设置表格边框与统一表头样式
         apply_table_polish(self.task_table, radius=RADIUS_MD)
 
         # 设置表格不可编辑
         self.task_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.task_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.task_table.installEventFilter(self)
 
         # 设置表格大小策略
         self.task_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.task_table.setMinimumHeight(200)
+
+        # 空列表拖拽提示覆盖层
+        self.empty_state = QWidget(self.task_table.viewport())
+        self.empty_state.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        empty_lay = QVBoxLayout(self.empty_state)
+        empty_lay.setAlignment(Qt.AlignVCenter)
+        empty_lay.setSpacing(6)
+        self.empty_title = BodyLabel(self.tr("拖拽音视频或字幕文件到此处，或点击「添加文件」"), self.empty_state)
+        self.empty_title.setAlignment(Qt.AlignCenter)
+        self.empty_hint = CaptionLabel(self.tr("支持按队列连续处理 · 双击待审校行打开审校，双击失败行查看报错，Delete 移除选中行"), self.empty_state)
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        self.empty_hint.setWordWrap(True)
+        empty_lay.addWidget(self.empty_title)
+        empty_lay.addWidget(self.empty_hint)
+        vp_lay = QVBoxLayout(self.task_table.viewport())
+        vp_lay.addWidget(self.empty_state)
 
         # 连接双击信号
         self.task_table.doubleClicked.connect(self.on_table_double_clicked)
 
         # 添加到主布局
         main_layout.addWidget(toolbar)
-        self.quota_notice = CaptionLabel(self)
+        self.queue_summary_label = CaptionLabel("", self)
+        self.queue_summary_label.hide()
+        main_layout.addWidget(self.queue_summary_label)
+        self.quota_banner = QFrame(self)
+        self.quota_banner.setObjectName("BatchQuotaBanner")
+        self.quota_banner.setAttribute(Qt.WA_StyledBackground, True)
+        qb_lay = QHBoxLayout(self.quota_banner)
+        qb_lay.setContentsMargins(12, 6, 12, 6)
+        self.quota_notice = CaptionLabel(self.quota_banner)
         self.quota_notice.setWordWrap(True)
         self.quota_notice.hide()
-        main_layout.addWidget(self.quota_notice)
+        qb_lay.addWidget(self.quota_notice, 1)
+        self.quota_banner.hide()
+        main_layout.addWidget(self.quota_banner)
         self.quota_timer = QTimer(self)
         self.quota_timer.setInterval(1000)
         self.quota_timer.timeout.connect(self._refresh_quota)
@@ -224,9 +262,95 @@ class BatchProcessInterface(QWidget):
             count = len(template["glossary"])
             self.series_btn.setText(f"已沿用 {count} 条术语")
             self.series_btn.setToolTip(f"{name} · {template['target_language']}\n点击更换或取消。仅影响接下来启动的翻译。")
+            self.series_btn.set_active_highlight(True)
         else:
             self.series_btn.setText("沿用系列术语表")
             self.series_btn.setToolTip("选择审校页导出的术语表，在本队列每个工程翻译前合并已确认术语")
+            self.series_btn.set_active_highlight(False)
+
+    def _apply_theme_style(self):
+        muted = rgba_css(DesignTokens.text_muted())
+        self.empty_hint.setStyleSheet(f"color: {muted}; font-size: 12px;")
+        self.queue_summary_label.setStyleSheet(f"color: {rgba_css(DesignTokens.text_secondary())}; font-size: 12px;")
+        warn = DesignTokens.semantic("warning")
+        self.quota_banner.setStyleSheet(
+            f"#BatchQuotaBanner {{"
+            f"  background-color: {rgba_css(warn['bg'])};"
+            f"  border: 1px solid {rgba_css(warn['border'])};"
+            f"  border-radius: {RADIUS_MD}px;"
+            f"}}"
+        )
+        self.quota_notice.setStyleSheet(f"color: {rgba_css(warn['text'])}; font-weight: 500; background: transparent;")
+        self._restyle_all_status_cells()
+
+    def _style_status_item(self, item: QTableWidgetItem | None, text: str = ""):
+        if item is None:
+            return
+        label = text or item.text()
+        if label == str(BatchTaskStatus.FAILED):
+            tone = "danger"
+        elif label.startswith(("待审校", "待补翻", str(BatchTaskStatus.NEEDS_REVIEW))):
+            tone = "warning"
+        elif label.startswith(("已完成", str(BatchTaskStatus.COMPLETED))):
+            tone = "success"
+        elif label in (str(BatchTaskStatus.WAITING), "等待发布", "等待合成"):
+            tone = "neutral"
+        else:
+            tone = "accent"
+        color = DesignTokens.text_muted() if tone == "neutral" else DesignTokens.semantic(tone)["text"]
+        item.setForeground(QBrush(color))
+
+    def _restyle_all_status_cells(self):
+        for row in range(self.task_table.rowCount()):
+            self._style_status_item(self.task_table.item(row, 3))
+
+    def _refresh_queue_summary(self):
+        total = self.task_table.rowCount()
+        self.empty_state.setVisible(total == 0)
+        waiting = running = review = failed = completed = 0
+        for row in range(total):
+            status = (self.task_table.item(row, 3).text() if self.task_table.item(row, 3) else "")
+            if status == str(BatchTaskStatus.FAILED):
+                failed += 1
+            elif status.startswith(("待审校", "待补翻", str(BatchTaskStatus.NEEDS_REVIEW))):
+                review += 1
+            elif status.startswith(("已完成", str(BatchTaskStatus.COMPLETED))):
+                completed += 1
+            elif status == str(BatchTaskStatus.WAITING):
+                waiting += 1
+            else:
+                running += 1
+        if total:
+            parts = [f"共 {total} 项"]
+            if running:
+                parts.append(f"运行中 {running}")
+            if waiting:
+                parts.append(f"等待 {waiting}")
+            if review:
+                parts.append(f"待审校 {review}")
+            if failed:
+                parts.append(f"失败 {failed}")
+            if completed:
+                parts.append(f"已完成 {completed}")
+            self.queue_summary_label.setText(" · ".join(parts))
+            self.queue_summary_label.show()
+        else:
+            self.queue_summary_label.hide()
+        self.start_all_btn.setEnabled(waiting > 0 or (total > 0 and not running and completed < total and failed == 0 and review == 0))
+        self.stop_all_btn.setEnabled(self.is_processing)
+        self.retry_failed_btn.setEnabled(failed > 0)
+        self.clear_btn.setEnabled(total > 0)
+
+    def eventFilter(self, obj, event):
+        if obj is self.task_table and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Delete:
+            if not event.isAutoRepeat() and event.modifiers() == Qt.NoModifier:
+                paths = [self.task_table.item(idx.row(), 0).toolTip()
+                         for idx in self.task_table.selectionModel().selectedRows()
+                         if self.task_table.item(idx.row(), 0) is not None]
+                for path in paths:
+                    self.cancel_task(path)
+            return True
+        return super().eventFilter(obj, event)
 
     def _choose_series(self):
         if self.is_processing:
@@ -265,10 +389,12 @@ class BatchProcessInterface(QWidget):
         if self._closing or not self.activity.active or not quota.remaining():
             self.quota_timer.stop()
             self.quota_notice.hide()
+            self.quota_banner.hide()
             return
         reset = datetime.fromtimestamp(quota.resume_at)
         self.quota_notice.setText(f"Gemini 日额度已用完，网络任务将在本机时间 {reset:%m-%d %H:%M} 继续。GPU 和本地任务照常运行。")
         self.quota_notice.show()
+        self.quota_banner.show()
         if not self.quota_timer.isActive():
             self.quota_timer.start()
 
@@ -394,7 +520,9 @@ class BatchProcessInterface(QWidget):
         # 状态
         status = QTableWidgetItem(str(BatchTaskStatus.WAITING))
         status.setTextAlignment(Qt.AlignCenter)
+        self._style_status_item(status, str(BatchTaskStatus.WAITING))
         self.task_table.setItem(row, 3, status)
+        self._refresh_queue_summary()
 
     def show_context_menu(self, pos):
         row = self.task_table.rowAt(pos.y())
@@ -420,13 +548,18 @@ class BatchProcessInterface(QWidget):
                 resume_action.triggered.connect(lambda: self.resume_synthesis_task(file_path))
                 menu.addAction(resume_action)
         else:
+            if status == str(BatchTaskStatus.FAILED):
+                err_action = Action(FIF.INFO, "查看报错详情")
+                err_action.triggered.connect(lambda: self._show_task_error(file_path))
+                menu.addAction(err_action)
             start_action = Action(FIF.PLAY, "重试" if status == str(BatchTaskStatus.FAILED) else "开始")
             start_action.triggered.connect(lambda: self.start_task(file_path))
             if status not in (str(BatchTaskStatus.WAITING), str(BatchTaskStatus.FAILED)):
                 start_action.setEnabled(False)
             menu.addAction(start_action)
 
-        cancel_action = Action(FIF.CLOSE, "取消")
+        is_running = task is not None and task.status == BatchTaskStatus.RUNNING
+        cancel_action = Action(FIF.CLOSE, "停止并移除" if is_running else "从列表移除")
         cancel_action.triggered.connect(lambda: self.cancel_task(file_path))
         menu.addAction(cancel_action)
 
@@ -495,8 +628,11 @@ class BatchProcessInterface(QWidget):
         row = self._find_row(file_path)
         if row >= 0:
             self.task_table.cellWidget(row, 2).setValue(progress)
-            self.task_table.item(row, 3).setText(status)
-            self.task_table.item(row, 3).setToolTip(status)
+            status_item = self.task_table.item(row, 3)
+            status_item.setText(status)
+            status_item.setToolTip(status)
+            self._style_status_item(status_item, status)
+        self._refresh_queue_summary()
 
     def on_task_error(self, file_path: str, error: str):
         task = self.batch_thread.current_tasks.get(file_path)
@@ -508,7 +644,9 @@ class BatchProcessInterface(QWidget):
             status_item = self.task_table.item(row, 3)
             status_item.setText(str(BatchTaskStatus.FAILED))
             status_item.setToolTip(error)
+            self._style_status_item(status_item, str(BatchTaskStatus.FAILED))
             self.task_table.cellWidget(row, 2).bar.error()
+        self._refresh_queue_summary()
         self._save_queue()
 
     def on_task_needs_review(self, file_path: str, missing_count: int):
@@ -558,7 +696,9 @@ class BatchProcessInterface(QWidget):
                 )
             lines.append("双击打开审校，点「保存并继续此批量任务」核查并确认")
             status_item.setToolTip("\n".join(lines))
+            self._style_status_item(status_item, status_item.text())
             self.task_table.cellWidget(row, 2).setValue(66)
+        self._refresh_queue_summary()
         self._save_queue()
 
     def on_task_completed(self, file_path: str):
@@ -576,7 +716,9 @@ class BatchProcessInterface(QWidget):
                 item.setToolTip("\n".join(f"第 {entry['row_key']} 行：{entry['reason']}" for entry in task.review_rows))
             else:
                 item.setToolTip("")
+            self._style_status_item(item, item.text())
             self.task_table.cellWidget(row, 2).setValue(100)
+        self._refresh_queue_summary()
         self._save_queue()
 
     def set_home_conflict_checker(self, checker):
@@ -722,6 +864,7 @@ class BatchProcessInterface(QWidget):
         row = self._find_row(file_path)
         if row >= 0:
             self.task_table.removeRow(row)
+        self._refresh_queue_summary()
         self._save_queue()
         self.review_removed.emit(file_path)
 
@@ -744,6 +887,7 @@ class BatchProcessInterface(QWidget):
             self.update_task_progress(task.file_path, task.progress, str(task.status))
         self.batch_thread.reset_daily_quota()
         self._refresh_quota()
+        self._refresh_queue_summary()
         self._save_queue()
 
     def clear_tasks(self):
@@ -765,6 +909,7 @@ class BatchProcessInterface(QWidget):
         self._paused_tasks.clear()
         self.task_table.setRowCount(0)
         self._clear_series()
+        self._refresh_queue_summary()
         self.review_removed.emit("")
 
     def on_task_type_changed(self, task_type):

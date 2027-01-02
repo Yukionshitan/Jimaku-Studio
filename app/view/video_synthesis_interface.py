@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QMessageBox,
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, CheckBox, SubtitleLabel
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
+    FlowLayout,
     InfoBar,
     InfoBarPosition,
     ComboBox,
@@ -88,7 +89,7 @@ class VideoSynthesisInterface(QWidget):
         self.subtitle_layout = QHBoxLayout()
         self.subtitle_layout.setSpacing(15)
         self.subtitle_label = BodyLabel(self.tr("字幕文件"), self)
-        self.subtitle_label.setFixedWidth(64)
+        self.subtitle_label.setMinimumWidth(68)
         self.subtitle_input = LineEdit(self)
         self.subtitle_input.setPlaceholderText(self.tr("选择或者拖拽字幕文件"))
         self.subtitle_input.setAcceptDrops(False)
@@ -103,7 +104,7 @@ class VideoSynthesisInterface(QWidget):
         self.video_layout = QHBoxLayout()
         self.video_layout.setSpacing(15)
         self.video_label = BodyLabel(self.tr("视频文件"), self)
-        self.video_label.setFixedWidth(64)
+        self.video_label.setMinimumWidth(68)
         self.video_input = LineEdit(self)
         self.video_input.setPlaceholderText(self.tr("选择或者拖拽视频文件"))
         self.video_input.setAcceptDrops(False)
@@ -138,26 +139,39 @@ class VideoSynthesisInterface(QWidget):
         options_layout = QVBoxLayout(self.options_card)
         options_layout.setContentsMargins(20, 20, 20, 20)
         options_layout.setSpacing(16)
-        header_layout = QHBoxLayout()
-        header_layout.addWidget(SubtitleLabel(self.tr("导出设置"), self.options_card))
-        header_layout.addStretch(1)
-        header_layout.addWidget(BodyLabel(self.tr("视频编码"), self.options_card))
-        self.codec_combo = ComboBox(self.options_card)
+        header_wrap = QWidget(self.options_card)
+        header_layout = FlowLayout(header_wrap, needAni=False, isTight=True)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setHorizontalSpacing(10)
+        header_layout.setVerticalSpacing(6)
+        header_layout.addWidget(SubtitleLabel(self.tr("导出设置"), header_wrap))
+        codec_box = QWidget(header_wrap)
+        codec_row = QHBoxLayout(codec_box)
+        codec_row.setContentsMargins(0, 0, 0, 0)
+        codec_row.setSpacing(6)
+        codec_row.addWidget(BodyLabel(self.tr("视频编码"), codec_box))
+        self.codec_combo = ComboBox(codec_box)
         for codec in VIDEO_CODECS:
             self.codec_combo.addItem(codec, userData=codec)
         self.codec_combo.setMinimumWidth(96)
         self.codec_combo.setToolTip(self.tr("VP9 导出 WebM。H.264、H.265 和 AV1 导出 MP4。"))
-        header_layout.addWidget(self.codec_combo)
-        header_layout.addWidget(BodyLabel(self.tr("编码器"), self.options_card))
-        self.encoder_combo = ComboBox(self.options_card)
+        codec_row.addWidget(self.codec_combo)
+        header_layout.addWidget(codec_box)
+        enc_box = QWidget(header_wrap)
+        enc_row = QHBoxLayout(enc_box)
+        enc_row.setContentsMargins(0, 0, 0, 0)
+        enc_row.setSpacing(6)
+        enc_row.addWidget(BodyLabel(self.tr("编码器"), enc_box))
+        self.encoder_combo = ComboBox(enc_box)
         self.encoder_combo.setMinimumWidth(136)
-        header_layout.addWidget(self.encoder_combo)
-        options_layout.addLayout(header_layout)
+        enc_row.addWidget(self.encoder_combo)
+        header_layout.addWidget(enc_box)
+        options_layout.addWidget(header_wrap)
 
         mode_layout = QHBoxLayout()
         mode_layout.setSpacing(15)
         mode_label = BodyLabel(self.tr("字幕模式"), self.options_card)
-        mode_label.setFixedWidth(64)
+        mode_label.setMinimumWidth(68)
         self.subtitle_mode_combo = ComboBox(self.options_card)
         self.subtitle_mode_combo.addItems([
             self.tr("硬字幕（烧录到画面）"),

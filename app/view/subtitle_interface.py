@@ -337,9 +337,10 @@ class SubtitleInterface(QWidget):
     def _setup_review_bar(self):
         """Compact filter & quick-action bar for failed/flagged/corrected/untranslated rows."""
         self.review_bar = QWidget(self)
-        bar_layout = QHBoxLayout(self.review_bar)
+        bar_layout = FlowLayout(self.review_bar, needAni=False, isTight=True)
         bar_layout.setContentsMargins(0, 0, 0, 0)
-        bar_layout.setSpacing(8)
+        bar_layout.setHorizontalSpacing(8)
+        bar_layout.setVerticalSpacing(4)
 
         self.filter_all_btn = SoftToggleButton(
             self.tr("全部"), parent=self.review_bar, tone="accent", pill=True, show_dot=False, compact=True
@@ -369,10 +370,8 @@ class SubtitleInterface(QWidget):
             bar_layout.addWidget(btn)
         self.filter_all_btn.setChecked(True)
 
-        bar_layout.addStretch(1)
-
         self.adopt_all_corrected_btn = TransparentPushButton(
-            FIF.ACCEPT, self.tr("全部采用校正原文"), self.review_bar
+            FIF.ACCEPT, self.tr("采纳全部校正原文"), self.review_bar
         )
         self.adopt_all_corrected_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.adopt_all_corrected_btn, 12)
@@ -768,6 +767,7 @@ class SubtitleInterface(QWidget):
         empty_hint = CaptionLabel(self.tr("拖入 SRT / ASS 文件，或等待语音转录完成"), self.empty_state)
         empty_hint.setAlignment(Qt.AlignCenter)
         empty_hint.setWordWrap(True)
+        self.empty_hint_label = empty_hint
         empty_layout.addWidget(empty_title)
         empty_layout.addWidget(empty_hint)
         viewport_layout = QVBoxLayout(self.subtitle_table.viewport())
@@ -785,8 +785,9 @@ class SubtitleInterface(QWidget):
         self.subtitle_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.subtitle_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
         self.subtitle_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
-        self.subtitle_table.setColumnWidth(0, 124)
-        self.subtitle_table.setColumnWidth(1, 114)
+        time_width = QFontMetrics(mono_font(12)).horizontalAdvance("00:00:00.000") + 42
+        self.subtitle_table.setColumnWidth(0, time_width)
+        self.subtitle_table.setColumnWidth(1, time_width)
 
         # 配置垂直表头
         self.subtitle_table.verticalHeader().setVisible(True)
@@ -1058,20 +1059,6 @@ class SubtitleInterface(QWidget):
         self.progress_bar = self.task_progress.progress_bar
         self.status_label = self.task_progress.status_label
 
-        # 常驻报错 / 试听状态显示区（移除静态快捷键提示，错误常驻且可选中复制）
-        self.bottom_error_label = CaptionLabel("", self.task_progress)
-        self.bottom_error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.bottom_error_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.shortcut_hint_label = self.bottom_error_label
-        self.bottom_layout.addWidget(self.bottom_error_label, 1)
-
-        self.copy_error_btn = TransparentPushButton(FIF.COPY, self.tr("复制报错"), self.task_progress)
-        self.copy_error_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.copy_error_btn, 11)
-        self.copy_error_btn.hide()
-        self.copy_error_btn.clicked.connect(self._copy_last_bottom_error)
-        self.bottom_layout.addWidget(self.copy_error_btn)
-
         # 添加取消按钮
         self.cancel_button = PushButton(self.tr("取消"), self, icon=FIF.CANCEL)
         self.cancel_button.setFixedHeight(CONTROL_HEIGHT)
@@ -1080,19 +1067,59 @@ class SubtitleInterface(QWidget):
 
         self.bottom_layout.addWidget(self.cancel_button)
         self.main_layout.addWidget(self.task_progress)
+
+        # 独立的报错 / 试听状态行，避免常驻占位挤压 progress_bar 宽度
+        self.bottom_error_bar = QFrame(self)
+        self.bottom_error_bar.setObjectName("SubtitleBottomNoticeBar")
+        self.bottom_error_bar.setAttribute(Qt.WA_StyledBackground, True)
+        err_layout = QHBoxLayout(self.bottom_error_bar)
+        err_layout.setContentsMargins(8, 3, 8, 3)
+        err_layout.setSpacing(8)
+        self.bottom_error_label = CaptionLabel("", self.bottom_error_bar)
+        self.bottom_error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.bottom_error_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.shortcut_hint_label = self.bottom_error_label
+        err_layout.addWidget(self.bottom_error_label, 1)
+
+        self.copy_error_btn = TransparentPushButton(FIF.COPY, self.tr("复制报错"), self.bottom_error_bar)
+        self.copy_error_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT - 4)
+        setFont(self.copy_error_btn, 11)
+        self.copy_error_btn.hide()
+        self.copy_error_btn.clicked.connect(self._copy_last_bottom_error)
+        err_layout.addWidget(self.copy_error_btn)
+        self.bottom_error_bar.hide()
+        self.main_layout.addWidget(self.bottom_error_bar)
+
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
 
     def _style_bottom_message_label(self):
+        bar = getattr(self, "bottom_error_bar", None)
         if self._last_bottom_error:
-            danger = rgba_css(DesignTokens.semantic("danger")["text"])
+            pal = DesignTokens.semantic("danger")
+            if bar is not None:
+                bar.setStyleSheet(
+                    f"#SubtitleBottomNoticeBar {{"
+                    f"  background-color: {rgba_css(pal['bg'])};"
+                    f"  border: 1px solid {rgba_css(pal['border'])};"
+                    f"  border-radius: 6px;"
+                    f"}}"
+                )
             self.bottom_error_label.setStyleSheet(
-                f"color: {danger}; font-size: 12px; font-weight: 500;"
+                f"color: {rgba_css(pal['text'])}; font-size: 12px; font-weight: 500; background: transparent;"
             )
         else:
+            if bar is not None:
+                bar.setStyleSheet("#SubtitleBottomNoticeBar { background: transparent; border: none; }")
             self.bottom_error_label.setStyleSheet(
-                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px;"
+                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px; background: transparent;"
             )
+
+    def _sync_bottom_error_bar(self):
+        bar = getattr(self, "bottom_error_bar", None)
+        if bar is None:
+            return
+        bar.setVisible(bool(self.bottom_error_label.text().strip()) or bool(self._last_bottom_error))
 
     def _set_persistent_error(self, title: str, message: str):
         full_text = f"{title}：{message}".strip("：") if message else title
@@ -1105,6 +1132,7 @@ class SubtitleInterface(QWidget):
         self.bottom_error_label.show()
         self.copy_error_btn.show()
         self._style_bottom_message_label()
+        self._sync_bottom_error_bar()
 
     def _clear_persistent_error(self):
         self._last_bottom_error = ""
@@ -1112,6 +1140,7 @@ class SubtitleInterface(QWidget):
         self.bottom_error_label.setToolTip("")
         self.copy_error_btn.hide()
         self._style_bottom_message_label()
+        self._sync_bottom_error_bar()
 
     def _copy_last_bottom_error(self):
         if not self._last_bottom_error:
@@ -1124,6 +1153,8 @@ class SubtitleInterface(QWidget):
     def _apply_theme_style(self):
         danger = DesignTokens.semantic("danger")
         self._style_bottom_message_label()
+        if hasattr(self, "empty_hint_label"):
+            self.empty_hint_label.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 12px;")
         self.row_detail_label.setStyleSheet(
             f"color: {rgba_css(DesignTokens.text_secondary())}; font-size: 12px;"
         )
@@ -1187,6 +1218,15 @@ class SubtitleInterface(QWidget):
         self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_shortcut_save)
+
+        self._merge_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
+        self._merge_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._merge_shortcut.activated.connect(self._on_shortcut_merge)
+
+        self._retranslate_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        self._retranslate_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._retranslate_shortcut.activated.connect(self._on_shortcut_retranslate)
+
         bind_subtitle_edit_shortcuts(self)
 
     def _on_shortcut_audition(self):
@@ -1196,6 +1236,20 @@ class SubtitleInterface(QWidget):
     def _on_shortcut_save(self):
         if self.isVisible() or not self._delegate_review_to_parent:
             self.save_current_subtitle(notify=True)
+
+    def _on_shortcut_merge(self):
+        if self.is_processing or not (self.isVisible() or not self._delegate_review_to_parent):
+            return
+        rows = sorted(set(index.row() for index in self.subtitle_table.selectedIndexes()))
+        if len(rows) > 1:
+            self.merge_selected_rows(rows)
+
+    def _on_shortcut_retranslate(self):
+        if self.is_processing or not (self.isVisible() or not self._delegate_review_to_parent):
+            return
+        rows = sorted(set(index.row() for index in self.subtitle_table.selectedIndexes()))
+        if rows:
+            self.retranslate_selected_rows(rows)
 
     def _apply_project_context(self, _ctx):
         # ProjectService has already installed the project prompt and the saved glossary.
@@ -1371,6 +1425,7 @@ class SubtitleInterface(QWidget):
                                            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.shortcut_hint_label.setVisible((not processing) or bool(self._last_bottom_error))
         self.copy_error_btn.setVisible((not processing) and bool(self._last_bottom_error))
+        self._sync_bottom_error_bar()
         self.cancel_button.setVisible(self.workspace.is_processing_for(self))
         if not processing and self._review_ui_dirty:
             self._flush_review_ui_refresh()
@@ -2108,6 +2163,7 @@ class SubtitleInterface(QWidget):
 
     def _show_missing_audio(self):
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
+        self._sync_bottom_error_bar()
 
     def _prepare_audition(self):
         self.audition_controller.prepare_first_row()
@@ -2150,9 +2206,12 @@ class SubtitleInterface(QWidget):
             action = self.tr("准备试听") if state == "preparing" else self.tr("正在试听")
             hint = self.tr(f"{action}第 {self._audition_row + 1} 行原声  ·  按 Esc 停止")
             self.shortcut_hint_label.setText(hint)
+            if hasattr(self, "bottom_error_bar"):
+                self.bottom_error_bar.setStyleSheet("#SubtitleBottomNoticeBar { background: transparent; border: none; }")
             self.shortcut_hint_label.setStyleSheet(
-                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px;"
+                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px; background: transparent;"
             )
+            self._sync_bottom_error_bar()
         else:
             self._audition_row = -1
             if self._last_bottom_error:
@@ -2165,6 +2224,7 @@ class SubtitleInterface(QWidget):
                 self.shortcut_hint_label.setText("")
                 self.shortcut_hint_label.setToolTip("")
             self._style_bottom_message_label()
+            self._sync_bottom_error_bar()
 
     def _on_audition_error(self, message: str):
         if self._tab_active:
@@ -2174,21 +2234,17 @@ class SubtitleInterface(QWidget):
         """显示右键菜单"""
         if self.is_processing:
             return
-        menu = RoundMenu(parent=self)
-        shift_action = Action(FIF.HISTORY, self.tr("平移选中行时间轴"))
-        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self, rows))
-        menu.addAction(shift_action)
 
-        # 获取选中的行
+        # 获取选中的行（校验通过后再构建菜单，避免无效实例泄漏）
         indexes = self.subtitle_table.selectedIndexes()
         if not indexes:
             return
 
-        # 获取唯一的行号
         rows = sorted(set(index.row() for index in indexes))
         if not rows:
             return
 
+        menu = RoundMenu(parent=self)
         has_failed = any(self.model.row_error(r) is not None for r in rows)
         has_corrected = any(self.model._data.get(str(r + 1), {}).get("corrected_text") for r in rows)
         has_note = any(self.model._data.get(str(r + 1), {}).get("translation_note") for r in rows)
@@ -2209,18 +2265,18 @@ class SubtitleInterface(QWidget):
         retranscribe_action.triggered.connect(lambda: self.retranscribe_selected_rows(rows))
         menu.addAction(retranscribe_action)
 
+        retranslate_action = Action(FIF.SYNC, self.tr("重新翻译选中行"))
+        retranslate_action.setShortcut("Ctrl+R")
+        retranslate_action.triggered.connect(lambda: self.retranslate_selected_rows(rows))
+        menu.addAction(retranslate_action)
+        add_reopen_action(self, menu, rows)
+
         link_action = Action(FIF.FOLDER, self.tr("关联原音视频"))
         link_action.setEnabled(bool(self.subtitle_path))
         link_action.triggered.connect(self._link_audition_media)
         menu.addAction(link_action)
 
         menu.addSeparator()
-
-        retranslate_action = Action(FIF.SYNC, self.tr("重新翻译选中行"))
-        retranslate_action.setShortcut("Ctrl+R")
-        retranslate_action.triggered.connect(lambda: self.retranslate_selected_rows(rows))
-        menu.addAction(retranslate_action)
-        add_reopen_action(self, menu, rows)
 
         adopt_action = Action(FIF.ACCEPT, self.tr("采用校正原文"))
         adopt_action.setEnabled(has_corrected)
@@ -2244,6 +2300,10 @@ class SubtitleInterface(QWidget):
         merge_action.setEnabled(len(rows) > 1)
         merge_action.triggered.connect(lambda: self.merge_selected_rows(rows))
         menu.addAction(merge_action)
+
+        shift_action = Action(FIF.HISTORY, self.tr("平移选中行时间轴…"))
+        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self, rows))
+        menu.addAction(shift_action)
 
         insert_action = Action(FIF.ADD, self.tr("在下方插入空行"))
         insert_action.triggered.connect(lambda: self.insert_row_below(rows[-1]))

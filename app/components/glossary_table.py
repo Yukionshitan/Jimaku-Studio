@@ -315,7 +315,10 @@ def render_glossary_controls(owner, visual_row, entry, real_idx, *, has_ws_rows,
     if entry.source_urls:
         from app.components.web_research_dialog import open_source
         badge.setTextFormat(Qt.RichText)
-        badge.setText(f'<a href="source">{badge.text()}</a>')
+        link_color = pal["text"].name()
+        badge.setText(
+            f'<a href="source" style="color: {link_color}; text-decoration: underline;">{badge.text()}</a>'
+        )
         badge.setToolTip("\n".join([badge_tip, entry.source_title, *entry.source_urls, entry.retrieved_at]))
         badge.linkActivated.connect(lambda _, url=entry.source_urls[0]: open_source(url))
     table.setCellWidget(visual_row, 5, badge)

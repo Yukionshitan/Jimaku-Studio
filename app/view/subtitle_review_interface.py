@@ -44,6 +44,12 @@ from app.components.subtitle_edit_controls import (
     SubtitleExportController, add_reopen_action, bind_subtitle_edit_shortcuts,
 )
 from app.components.subtitle_table_model import SubtitleTableModel
+from app.components.ui_state import (
+    load_bool_pref,
+    restore_splitter_sizes,
+    save_bool_pref,
+    save_splitter_sizes,
+)
 from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.bk_asr.row_retranscriber import MultiPassRowResult
 from app.core.entities import SupportedSubtitleFormats
@@ -169,6 +175,17 @@ class SubtitleReviewInterface(QWidget):
 
     def _init_ui(self) -> None:
         build_review_layout(self)
+        restore_splitter_sizes("review_vertical_splitter", self.vertical_splitter)
+        restore_splitter_sizes("review_bottom_splitter", self.bottom_splitter)
+        if not load_bool_pref("review_table_visible", True):
+            self._table_visible_before_compact = False
+            self._set_subtitle_table_visible(False)
+        self.vertical_splitter.splitterMoved.connect(
+            lambda *_: save_splitter_sizes("review_vertical_splitter", self.vertical_splitter)
+        )
+        self.bottom_splitter.splitterMoved.connect(
+            lambda *_: save_splitter_sizes("review_bottom_splitter", self.bottom_splitter)
+        )
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
 
@@ -189,7 +206,9 @@ class SubtitleReviewInterface(QWidget):
                 self.workflow_guide_bar.setVisible(not compact)
             self.page_header.description_label.setVisible(not compact)
             self.queue_table.setColumnHidden(3, compact)
-            self.queue_table.setColumnHidden(0, compact)
+            # Keep column 0 (priority level) visible in compact mode with a slimmer width.
+            self.queue_table.setColumnHidden(0, False)
+            self.queue_table.setColumnWidth(0, 56 if compact else 86)
             header = self.queue_table.horizontalHeader()
             header.setSectionResizeMode(2, QHeaderView.Stretch if compact else QHeaderView.Interactive)
             if not compact:
@@ -199,8 +218,7 @@ class SubtitleReviewInterface(QWidget):
 
     @property
     def _queue_focus_column(self):
-        # Qt cannot scroll to the priority cell when compact mode hides it.
-        return 1 if self._compact_review else 0
+        return 0
 
     def _next_review_item(self, step=1):
         if self.is_processing or not self._visible_items:
@@ -210,14 +228,32 @@ class SubtitleReviewInterface(QWidget):
         self.queue_table.scrollToItem(self.queue_table.currentItem())
 
     def _style_bottom_message_label(self) -> None:
+        bar = getattr(self, "bottom_error_bar", None)
         if self._last_bottom_error:
-            danger = rgba_css(DesignTokens.semantic("danger")["text"])
+            pal = DesignTokens.semantic("danger")
+            if bar is not None:
+                bar.setStyleSheet(
+                    f"#ReviewBottomNoticeBar {{"
+                    f"  background-color: {rgba_css(pal['bg'])};"
+                    f"  border: 1px solid {rgba_css(pal['border'])};"
+                    f"  border-radius: 6px;"
+                    f"}}"
+                )
             self.bottom_error_label.setStyleSheet(
-                f"color: {danger}; font-size: 12px; font-weight: 500;"
+                f"color: {rgba_css(pal['text'])}; font-size: 12px; font-weight: 500; background: transparent;"
             )
         else:
+            if bar is not None:
+                bar.setStyleSheet("#ReviewBottomNoticeBar { background: transparent; border: none; }")
             muted = rgba_css(DesignTokens.text_muted())
-            self.bottom_error_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+            self.bottom_error_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+
+    def _sync_bottom_error_bar(self) -> None:
+        bar = getattr(self, "bottom_error_bar", None)
+        if bar is None:
+            return
+        has_msg = bool(self.bottom_error_label.text().strip()) or bool(self._last_bottom_error)
+        bar.setVisible(has_msg)
 
     def _set_persistent_error(self, title: str, message: str) -> None:
         full_text = f"{title}：{message}".strip("：") if message else title
@@ -230,6 +266,7 @@ class SubtitleReviewInterface(QWidget):
         self.bottom_error_label.show()
         self.copy_error_btn.show()
         self._style_bottom_message_label()
+        self._sync_bottom_error_bar()
 
     def _clear_persistent_error(self) -> None:
         self._last_bottom_error = ""
@@ -237,6 +274,7 @@ class SubtitleReviewInterface(QWidget):
         self.bottom_error_label.setToolTip("")
         self.copy_error_btn.hide()
         self._style_bottom_message_label()
+        self._sync_bottom_error_bar()
 
     def _copy_last_bottom_error(self) -> None:
         if not self._last_bottom_error:
@@ -259,6 +297,8 @@ class SubtitleReviewInterface(QWidget):
         )
         self._style_bottom_message_label()
         self._refresh_save_state_label()
+        if hasattr(self, "empty_hint_label"):
+            self.empty_hint_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
         if hasattr(self, "guide_step1_label"):
             self.guide_step1_label.setStyleSheet(f"color: {secondary}; font-size: 11px;")
             self.guide_step2_label.setStyleSheet(f"color: {primary}; font-size: 11px; font-weight: 500;")
@@ -354,13 +394,32 @@ class SubtitleReviewInterface(QWidget):
         self._stop_audition_shortcut.activated.connect(self.stop_audition)
         self._stop_audition_shortcut.setEnabled(False)
 
-        for key, callback in (("Alt+Up", lambda: self._next_review_item(-1)),
-                              ("Alt+Down", self._next_review_item),
-                              ("Alt+Return", self.row_actions.adopt_selected_item_correction)):
+        for key, callback in (
+            ("Alt+Up", lambda: self._next_review_item(-1)),
+            ("Alt+Down", self._next_review_item),
+            ("Alt+Return", self.row_actions.adopt_selected_item_correction),
+            ("Alt+Enter", self.row_actions.adopt_selected_item_correction),
+            ("Alt+Backspace", self.row_actions.reject_selected_item_correction),
+            ("Alt+Delete", self.row_actions.dismiss_selected_item),
+            ("Alt+L", lambda: self.relisten.start_inline_multipass_relisten(deep_whisper=False)),
+        ):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(callback)
-        self.queue_table.setToolTip(self.tr("Alt+↑/↓ 上一条或下一条 · 空格试听 · Alt+回车采纳校正 · Ctrl+R 重译"))
+
+        self._merge_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
+        self._merge_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._merge_shortcut.activated.connect(self._on_shortcut_merge)
+
+        self._retranslate_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        self._retranslate_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._retranslate_shortcut.activated.connect(self._on_shortcut_retranslate)
+
+        self.queue_table.setToolTip(
+            self.tr(
+                "Alt+↑/↓ 切换核查项 · 空格/Alt+P 试听 · Alt+回车采纳 · Alt+退格拒绝 · Alt+Del 忽略 · Alt+L 千问快听 · Ctrl+R 重译"
+            )
+        )
         self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_shortcut_save)
@@ -599,9 +658,10 @@ class SubtitleReviewInterface(QWidget):
         self.save_state_label.setStyleSheet(f"color: {color}; font-size: 11px; padding-right: 4px;")
 
     def _toggle_subtitle_table_visible(self) -> None:
-        self._set_subtitle_table_visible(self.subtitle_table.isHidden())
-        if self._compact_review:
-            self._table_visible_before_compact = not self.subtitle_table.isHidden()
+        show = self.subtitle_table.isHidden()
+        self._set_subtitle_table_visible(show)
+        self._table_visible_before_compact = show
+        save_bool_pref("review_table_visible", show, widget=self)
 
     def _set_subtitle_table_visible(self, show):
         self.subtitle_table.setVisible(show)
@@ -632,6 +692,7 @@ class SubtitleReviewInterface(QWidget):
         self.cancel_button.setVisible(owns_operation)
         self.shortcut_hint_label.setVisible((not owns_operation) or bool(self._last_bottom_error))
         self.copy_error_btn.setVisible((not owns_operation) and bool(self._last_bottom_error))
+        self._sync_bottom_error_bar()
         if not busy and self._queue_refresh_pending:
             self._refresh_queue()
 
@@ -748,6 +809,7 @@ class SubtitleReviewInterface(QWidget):
 
     def _show_missing_audio(self) -> None:
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
+        self._sync_bottom_error_bar()
 
     def audition_span(self, start_ms: int, end_ms: int, *, row: int = -1) -> bool:
         pad_ms = 1500 if self.context_preview_checkbox.isChecked() else 300
@@ -829,8 +891,11 @@ class SubtitleReviewInterface(QWidget):
         self.detail_audition_btn.setText(self.tr("停止试听") if active else self.tr("试听此段"))
         if active:
             self.shortcut_hint_label.setText(self.tr("正在试听  ·  按 Esc 停止"))
+            if hasattr(self, "bottom_error_bar"):
+                self.bottom_error_bar.setStyleSheet("#ReviewBottomNoticeBar { background: transparent; border: none; }")
             muted = rgba_css(DesignTokens.text_muted())
-            self.shortcut_hint_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+            self.shortcut_hint_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+            self._sync_bottom_error_bar()
         else:
             self._audition_row = -1
             if self._last_bottom_error:
@@ -843,18 +908,48 @@ class SubtitleReviewInterface(QWidget):
                 self.shortcut_hint_label.setText("")
                 self.shortcut_hint_label.setToolTip("")
             self._style_bottom_message_label()
+            self._sync_bottom_error_bar()
 
     def _on_audition_error(self, message: str) -> None:
         if self._tab_active:
             InfoBar.warning(self.tr("试听失败"), message, duration=3000, parent=self)
 
     def _on_shortcut_audition(self) -> None:
-        if self.isVisible():
+        if not self.isVisible():
+            return
+        if self._selected_item is not None and (
+            self.subtitle_table.isHidden() or not self.subtitle_table.hasFocus()
+        ):
+            self._audition_selected_item()
+        else:
             self.audition_row()
 
     def _on_shortcut_save(self) -> None:
         if self.isVisible():
             self.save_current_subtitle(notify=True)
+
+    def _on_shortcut_merge(self) -> None:
+        if not self.isVisible() or self.is_processing:
+            return
+        rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
+        if len(rows) > 1:
+            self.row_actions.merge_selected_rows(rows)
+
+    def _on_shortcut_retranslate(self) -> None:
+        if not self.isVisible() or self.is_processing:
+            return
+        if self.subtitle_table.hasFocus() and not self.subtitle_table.isHidden():
+            rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
+            if rows:
+                self.retranslate_selected_rows(rows)
+                return
+        queue_rows = self.review_service.editable_rows_from_items(self._selected_queue_items())
+        if queue_rows:
+            self.retranslate_selected_rows(queue_rows)
+            return
+        rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
+        if rows:
+            self.retranslate_selected_rows(rows)
 
     def eventFilter(self, obj, event) -> bool:
         if (
@@ -948,6 +1043,8 @@ class SubtitleReviewInterface(QWidget):
         event.accept()
 
     def closeEvent(self, event) -> None:
+        save_splitter_sizes("review_vertical_splitter", self.vertical_splitter)
+        save_splitter_sizes("review_bottom_splitter", self.bottom_splitter)
         for cfg_item, slot in (
             (cfg.soft_subtitle, self._refresh_confirm_action_text),
             (cfg.need_video, self._refresh_confirm_action_text),

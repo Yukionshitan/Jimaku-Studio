@@ -224,7 +224,7 @@ class PromptDialog(MessageBoxBase):
         bg_header.addStretch(1)
         self.clear_all_btn = TransparentPushButton(FIF.DELETE, self.tr("清空快录内容"), self)
         self.clear_all_btn.setFixedHeight(26)
-        self.clear_all_btn.clicked.connect(self._clear_all)
+        self.clear_all_btn.clicked.connect(self._confirm_clear_all)
         bg_header.addWidget(self.clear_all_btn)
 
         self.background_edit = TextEdit(self)
@@ -236,10 +236,14 @@ class PromptDialog(MessageBoxBase):
         self.background_edit.setMinimumHeight(60)
         self.background_edit.setMaximumHeight(80)
 
+        glossary_label_row = QHBoxLayout()
         glossary_label = CaptionLabel(
             self.tr("2. 人工术语（按当前目标语言保存；每行一条，支持 原词 → 译文 或 角色役 = 声优）"),
             self,
         )
+        self.glossary_parse_hint = CaptionLabel("", self)
+        glossary_label_row.addWidget(glossary_label, 1)
+        glossary_label_row.addWidget(self.glossary_parse_hint)
         self.glossary_edit = TextEdit(self)
         self.glossary_edit.setPlaceholderText(
             self.tr("示例：\n破滅の刃 -> 破灭之刃\n黒田 -> 黑田同学\n如月千早(きさらぎちはや)役 = 今井麻美(いまいあさみ)")
@@ -247,7 +251,8 @@ class PromptDialog(MessageBoxBase):
         self.glossary_edit.setPlainText(glossary)
         self.glossary_edit.setMinimumWidth(520)
         self.glossary_edit.setMinimumHeight(90)
-        self.glossary_edit.setMaximumHeight(115)
+        self.glossary_edit.setMaximumHeight(130)
+        self.glossary_edit.textChanged.connect(self._update_glossary_parse_hint)
 
         dnt_label = CaptionLabel(
             self.tr("3. 禁翻表（各语言共享，原样保留不翻译；每行一条普通文本，优先级高于术语表）"),
@@ -290,7 +295,7 @@ class PromptDialog(MessageBoxBase):
         form_layout.addLayout(toggle_row)
         form_layout.addLayout(bg_header)
         form_layout.addWidget(self.background_edit)
-        form_layout.addWidget(glossary_label)
+        form_layout.addLayout(glossary_label_row)
         form_layout.addWidget(self.glossary_edit)
         form_layout.addWidget(dnt_label)
         form_layout.addWidget(self.dnt_edit)
@@ -303,6 +308,24 @@ class PromptDialog(MessageBoxBase):
 
         self.yesButton.setText(self.tr("确定"))
         self.cancelButton.setText(self.tr("取消"))
+        self._update_glossary_parse_hint()
+
+    def _update_glossary_parse_hint(self):
+        raw_lines = [ln.strip() for ln in self.glossary_edit.toPlainText().splitlines() if ln.strip()]
+        valid = sum(1 for ln in raw_lines if _GLOSSARY_LINE_RE.search(ln) or "=" in ln)
+        invalid = len(raw_lines) - valid
+        if invalid > 0:
+            self.glossary_parse_hint.setText(
+                self.tr("已识别 {0} 条 · {1} 行缺少 -> 或 = 将被跳过").format(valid, invalid)
+            )
+            self.glossary_parse_hint.setStyleSheet(
+                f"color: {rgba_css(DesignTokens.semantic('warning')['text'])};"
+            )
+        elif valid > 0:
+            self.glossary_parse_hint.setText(self.tr("已识别 {0} 条").format(valid))
+            self.glossary_parse_hint.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
+        else:
+            self.glossary_parse_hint.setText("")
 
     def _jump_to_workbench(self):
         self.open_workbench_requested = True
@@ -310,6 +333,24 @@ class PromptDialog(MessageBoxBase):
         win = self.parentWidget().window() if self.parentWidget() is not None else None
         if win is not None and hasattr(win, "open_glossary_page"):
             win.open_glossary_page()
+
+    def _confirm_clear_all(self):
+        from PyQt5.QtWidgets import QMessageBox
+        has_content = any(
+            w.toPlainText().strip()
+            for w in (self.background_edit, self.glossary_edit, self.dnt_edit, self.style_edit)
+        )
+        if has_content:
+            ans = QMessageBox.question(
+                self,
+                self.tr("清空快录内容"),
+                self.tr("确定清空背景、人工术语、禁翻表和风格要求吗？"),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._clear_all()
 
     def _clear_all(self):
         self.background_edit.clear()

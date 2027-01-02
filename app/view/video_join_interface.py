@@ -177,8 +177,17 @@ class VideoJoinInterface(QWidget):
         tools = QHBoxLayout()
         tools.addWidget(SubtitleLabel("视频分段", self))
         tools.addStretch()
+        self.move_up_button = TransparentToolButton(FIF.UP, self)
+        self.move_up_button.setToolTip("上移选中分段 (Ctrl+↑)")
+        self.move_down_button = TransparentToolButton(FIF.DOWN, self)
+        self.move_down_button.setToolTip("下移选中分段 (Ctrl+↓)")
+        self.remove_invalid_button = PushButton("移除异常分段", self, icon=FIF.DELETE)
+        self.remove_invalid_button.hide()
         self.sort_button = PushButton("按文件名排序", self)
         self.clear_button = PushButton("清空列表", self, icon=FIF.DELETE)
+        tools.addWidget(self.move_up_button)
+        tools.addWidget(self.move_down_button)
+        tools.addWidget(self.remove_invalid_button)
         tools.addWidget(self.sort_button)
         tools.addWidget(self.clear_button)
         column.addLayout(tools)
@@ -187,6 +196,9 @@ class VideoJoinInterface(QWidget):
         self.hint = BodyLabel("拖入两个或更多视频，或点击右上角「添加视频」", self)
         self.hint.setAlignment(Qt.AlignCenter)
         self.hint.setWordWrap(True)
+        self.hint.setMinimumHeight(110)
+        self.hint.setCursor(Qt.PointingHandCursor)
+        self.hint.mouseReleaseEvent = lambda ev: self._browse_inputs() if ev.button() == Qt.LeftButton else None
         column.addWidget(self.hint, 1)
         self.drag_tip = CaptionLabel("可继续拖入视频。拖动行或按 Ctrl + ↑ / ↓ 调整顺序。", self)
         column.addWidget(self.drag_tip)
@@ -231,15 +243,19 @@ class VideoJoinInterface(QWidget):
         self.result_bar.hide()
         self.task_progress.hide()
         for widget in (self.add_button, self.start_button, self.cancel_button, self.sort_button,
-                       self.clear_button, self.output, self.browse_button, self.open_button,
-                       self.transcribe_button):
+                       self.clear_button, self.remove_invalid_button, self.output, self.browse_button,
+                       self.open_button, self.transcribe_button):
             widget.setFixedHeight(CONTROL_HEIGHT)
 
         self.add_button.clicked.connect(self._browse_inputs)
         self.browse_button.clicked.connect(self._browse_output)
         self.output.textEdited.connect(self._edit_output)
+        self.move_up_button.clicked.connect(lambda: self._shift_selected(-1))
+        self.move_down_button.clicked.connect(lambda: self._shift_selected(1))
+        self.remove_invalid_button.clicked.connect(self._remove_invalid)
         self.sort_button.clicked.connect(self._sort)
         self.clear_button.clicked.connect(self._clear)
+        self.table.currentCellChanged.connect(lambda *_: self._sync_reorder_buttons())
         self.table.files_dropped.connect(self.add_files)
         self.table.moved.connect(self._move)
         self.table.removed.connect(self._remove)
@@ -357,6 +373,29 @@ class VideoJoinInterface(QWidget):
         self.task_error.clear()
         self.task_progress.hide()
 
+    def _shift_selected(self, delta: int):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.paths):
+            target = row + delta
+            if 0 <= target < len(self.paths):
+                self._move(row, target)
+
+    def _remove_invalid(self):
+        bad = [p for p in self.paths if p in self.errors]
+        if not bad:
+            return
+        self.paths = [p for p in self.paths if p not in self.errors]
+        for p in bad:
+            self.errors.pop(p, None)
+        self._refresh()
+
+    def _sync_reorder_buttons(self):
+        row = self.table.currentRow()
+        count = len(self.paths)
+        enabled = not self.is_processing and count >= 2 and 0 <= row < count
+        self.move_up_button.setEnabled(enabled and row > 0)
+        self.move_down_button.setEnabled(enabled and row < count - 1)
+
     def _refresh(self):
         self._invalidate()
         count = len(self.paths)
@@ -365,6 +404,7 @@ class VideoJoinInterface(QWidget):
         self.hint.setVisible(not count)
         self.sort_button.setEnabled(count >= 2)
         self.clear_button.setEnabled(bool(count))
+        self.remove_invalid_button.setVisible(bool(self.errors))
         self.table.setRowCount(count)
         for row, path in enumerate(self.paths):
             self._fill_row(row, path)
@@ -374,9 +414,11 @@ class VideoJoinInterface(QWidget):
             self.table.setCellWidget(row, 4, remove)
         if not self._custom_output:
             self.output.setText(str(available_video_output(default_output(self.paths))) if count else "")
+        self._sync_reorder_buttons()
         self._summary()
 
     def _fill_row(self, row, path):
+        from app.components.page_style import DesignTokens, mono_font
         clip = self.clips.get(path)
         error = self.errors.get(path)
         spec = "无法读取" if error else "正在读取…"
@@ -386,11 +428,16 @@ class VideoJoinInterface(QWidget):
             spec = f"{clip.width} × {clip.height}" + (f"  ·  {clip.fps:g} fps" if clip.fps else "")
             duration = _timecode(clip.duration)
             tip += f"\n{clip.video}  ·  {', '.join(clip.audio) or '无音轨'}"
+        dur_font = mono_font(11)
         for col, text in enumerate((str(row + 1), path.name, spec, duration)):
             item = QTableWidgetItem(text)
             item.setToolTip(error or tip)
             if col != 1:
                 item.setTextAlignment(Qt.AlignCenter)
+            if col == 3:
+                item.setFont(dur_font)
+            if error and col in (1, 2):
+                item.setForeground(DesignTokens.semantic("danger")["text"])
             item.setFlags(item.flags() & ~Qt.ItemIsDropEnabled)
             self.table.setItem(row, col, item)
 
@@ -400,22 +447,28 @@ class VideoJoinInterface(QWidget):
         return transcode_reason([self.clips[p] for p in self.paths], Path(self.output.text().strip()).suffix)
 
     def _summary(self):
+        from app.components.page_style import DesignTokens, rgba_css
         count = len(self.paths)
         ready = count >= 2 and len(self.clips) == count
+        self.remove_invalid_button.setVisible(bool(self.errors) and not self.is_processing)
         self.start_button.setEnabled(ready and bool(self.output.text().strip()) and not self.is_processing)
         self.start_button.setText("转码重试" if self._retry_transcode else "开始拼接")
         self.total.setText(f"{count} 段视频" if count else "")
         if self.errors:
             text = "请移除无法读取的分段，悬停在该行可查看原因"
+            self.mode.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('danger')['text'])};")
         elif len(self.clips) < count:
             text = f"正在读取分段 {len(self.clips)}/{count}"
+            self.mode.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
         elif ready:
             duration = sum(c.duration for c in self.clips.values())
             self.total.setText(f"{count} 段视频    ·    总时长  {_timecode(duration)}")
             reason = self._reason()
             text = f"{reason}，需转码" if reason else "可直接拼接，无需重新编码"
+            self.mode.setStyleSheet(f"color: {rgba_css(DesignTokens.text_secondary())};")
         else:
             text = "请再添加一个视频" if count else ""
+            self.mode.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
         self.mode.setText(text)
 
     def _confirm(self, clips, reason):

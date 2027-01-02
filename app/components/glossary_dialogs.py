@@ -103,12 +103,29 @@ class BatchPasteRulesDialog(MessageBoxBase):
         self.text_edit = TextEdit(self)
         self.text_edit.setMinimumSize(500, 220)
         self.text_edit.setPlaceholderText(placeholder)
+        self.parse_status_label = CaptionLabel("", self)
 
         self.viewLayout.addWidget(self.title_label)
         self.viewLayout.addWidget(self.hint_label)
         self.viewLayout.addWidget(self.text_edit)
+        self.viewLayout.addWidget(self.parse_status_label)
         self.yesButton.setText(self.tr("添加"))
         self.cancelButton.setText(self.tr("取消"))
+        self.text_edit.textChanged.connect(self._update_parse_preview)
+        self._update_parse_preview()
+
+    def _update_parse_preview(self):
+        parsed = self.parsed_glossary() if self._mode == "glossary" else self.parsed_dnt()
+        raw_lines = [ln for ln in self.text_edit.toPlainText().splitlines() if ln.strip()]
+        self.yesButton.setEnabled(bool(parsed))
+        if not raw_lines:
+            self.parse_status_label.setText("")
+        elif not parsed:
+            self.parse_status_label.setText(self.tr("未识别到有效条目，请检查分隔符（-> / = / Tab）"))
+            self.parse_status_label.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('warning')['text'])};")
+        else:
+            self.parse_status_label.setText(self.tr("可添加 {0} 条规则").format(len(parsed)))
+            self.parse_status_label.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
 
     def parsed_glossary(self) -> List[GlossaryEntry]:
         entries: List[GlossaryEntry] = []
@@ -187,7 +204,7 @@ class GlossaryHelpDialog(MessageBoxBase):
             h_lbl = StrongBodyLabel(heading, card)
             b_lbl = CaptionLabel(body, card)
             b_lbl.setWordWrap(True)
-            b_lbl.setStyleSheet(f"color: {rgba_css(DesignTokens.text_secondary())}; line-height: 1.45;")
+            b_lbl.setStyleSheet(f"color: {rgba_css(DesignTokens.text_secondary())};")
             card_lay.addWidget(h_lbl)
             card_lay.addWidget(b_lbl)
             self.viewLayout.addWidget(card)
@@ -252,8 +269,21 @@ class CompiledPromptPreviewDialog(MessageBoxBase):
         self.viewLayout.addWidget(title)
         self.viewLayout.addWidget(summary_card)
         self.viewLayout.addWidget(self.preview_edit)
+        copy_row = QHBoxLayout()
+        copy_row.addStretch(1)
+        self.copy_prompt_btn = TransparentPushButton(FIF.COPY, self.tr("复制提示词"), self)
+        self.copy_prompt_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.copy_prompt_btn.clicked.connect(self._copy_prompt)
+        copy_row.addWidget(self.copy_prompt_btn)
+        self.viewLayout.addLayout(copy_row)
         self.yesButton.setText(self.tr("关闭"))
         self.cancelButton.hide()
+
+    def _copy_prompt(self):
+        from PyQt5.QtWidgets import QApplication
+        from qfluentwidgets import InfoBar
+        QApplication.clipboard().setText(self.preview_edit.toPlainText())
+        InfoBar.success(self.tr("已复制提示词"), "", duration=1800, parent=self)
 
 
 class QuickAddTermDialog(MessageBoxBase):
@@ -422,6 +452,13 @@ class ProjectImportPickerDialog(MessageBoxBase):
         self._projects = [p for p in projects if p.get("project_id") != exclude_project_id]
 
         self.title_label = StrongBodyLabel(self.tr("选择来源项目（仅复制副本，不建立跨项目关联）"), self)
+        from qfluentwidgets import SearchLineEdit
+        self.search_input = SearchLineEdit(self)
+        self.search_input.setPlaceholderText(self.tr("搜索项目名称…"))
+        self.search_input.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.search_input.textChanged.connect(self._filter_projects)
+        self._visible_projects = list(self._projects)
+
         self.table = TableWidget(self)
         apply_table_polish(self.table, radius=RADIUS_MD)
         self.table.setColumnCount(4)
@@ -435,35 +472,49 @@ class ProjectImportPickerDialog(MessageBoxBase):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumSize(580, 260)
-        self.table.setRowCount(len(self._projects))
-        for row, info in enumerate(self._projects):
-            self.table.setItem(row, 0, QTableWidgetItem(str(info.get("project_label") or "")))
-            self.table.setItem(row, 1, QTableWidgetItem(str(info.get("glossary_count", 0))))
-            self.table.setItem(row, 2, QTableWidgetItem(str(info.get("dnt_count", 0))))
-            self.table.setItem(row, 3, QTableWidgetItem(str(info.get("updated_at") or "")))
+        self.table.setMinimumSize(min(580, max(400, parent.width() - 64)) if parent else 580, 240)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        if self._projects:
-            self.table.selectRow(0)
+
+        self.empty_label = CaptionLabel(self.tr("暂无可导入的其他已保存项目"), self)
+        self.empty_label.setAlignment(Qt.AlignCenter)
 
         self.merge_check = CheckBox(self.tr("合并术语、禁翻项与角色表（取消勾选则覆盖）"), self)
         self.merge_check.setChecked(True)
 
         self.viewLayout.addWidget(self.title_label)
+        self.viewLayout.addWidget(self.search_input)
         self.viewLayout.addWidget(self.table)
+        self.viewLayout.addWidget(self.empty_label)
         self.viewLayout.addWidget(self.merge_check)
         self.yesButton.setText(self.tr("导入"))
         self.cancelButton.setText(self.tr("取消"))
-        self.yesButton.setEnabled(bool(self._projects))
+        self._filter_projects("")
+
+    def _filter_projects(self, text: str):
+        q = (text or "").strip().lower()
+        self._visible_projects = [
+            p for p in self._projects if not q or q in str(p.get("project_label") or "").lower()
+        ]
+        self.table.setRowCount(len(self._visible_projects))
+        for row, info in enumerate(self._visible_projects):
+            self.table.setItem(row, 0, QTableWidgetItem(str(info.get("project_label") or "")))
+            self.table.setItem(row, 1, QTableWidgetItem(str(info.get("glossary_count", 0))))
+            self.table.setItem(row, 2, QTableWidgetItem(str(info.get("dnt_count", 0))))
+            self.table.setItem(row, 3, QTableWidgetItem(str(info.get("updated_at") or "")))
+        has_rows = bool(self._visible_projects)
+        self.empty_label.setVisible(not has_rows)
+        self.yesButton.setEnabled(has_rows)
+        if has_rows:
+            self.table.selectRow(0)
 
     def selected_path(self) -> Optional[str]:
         row = self.table.currentRow()
-        if 0 <= row < len(self._projects):
-            return str(self._projects[row]["path"])
+        if 0 <= row < len(self._visible_projects):
+            return str(self._visible_projects[row]["path"])
         return None
 
     def should_merge(self) -> bool:
@@ -516,7 +567,8 @@ class AffectedRowsRetranslateDialog(MessageBoxBase):
         ])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumSize(700, 300)
+        min_w = min(700, max(460, parent.width() - 64)) if parent else 700
+        self.table.setMinimumSize(min_w, 280)
         self.table.setRowCount(len(self._impacts))
 
         warn_color = DesignTokens.semantic("warning")["text"]
@@ -539,11 +591,11 @@ class AffectedRowsRetranslateDialog(MessageBoxBase):
             self.table.setCellWidget(row, 0, cell_wrap)
 
             self.table.setItem(row, 1, QTableWidgetItem(f"#{item.row_index + 1}"))
-            src_item = QTableWidgetItem(item.source_text[:60])
+            src_item = QTableWidgetItem(item.source_text)
             src_item.setToolTip(item.source_text)
             self.table.setItem(row, 2, src_item)
             tr_text = item.current_translation or "（未翻译）"
-            tr_item = QTableWidgetItem(tr_text[:60])
+            tr_item = QTableWidgetItem(tr_text)
             tr_item.setToolTip(tr_text)
             self.table.setItem(row, 3, tr_item)
             detail = "；".join(item.changed_terms)

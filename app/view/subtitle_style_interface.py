@@ -13,20 +13,36 @@ from PyQt5.QtWidgets import (
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
+    FlowLayout,
     ImageLabel,
     InfoBar,
     InfoBarPosition,
     LineEdit,
     MessageBoxBase,
+    PrimaryPushButton,
+    PushButton,
     PushSettingCard,
     ScrollArea,
+    SearchLineEdit,
     SegmentedWidget,
     SettingCardGroup,
+    TransparentPushButton,
 )
 
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
-from app.components.page_style import PAGE_MARGINS, PAGE_SPACING, PageHeader, apply_page_font
+from app.components.page_style import (
+    COMPACT_CONTROL_HEIGHT,
+    DesignTokens,
+    PAGE_MARGINS,
+    PAGE_SPACING,
+    PageHeader,
+    RADIUS_MD,
+    SurfaceCard,
+    TaskBusyRing,
+    apply_page_font,
+    rgba_css,
+)
 from app.components.MySettingCard import (
     ColorSettingCard,
     ComboBoxSettingCard,
@@ -189,55 +205,66 @@ class SubtitleStyleInterface(QWidget):
         self.previewTopLayout.setSizeConstraint(QLayout.SetNoConstraint)
         self.previewTopLayout.setContentsMargins(0, 0, 0, 0)
 
-        self.previewLabel = BodyLabel(self.tr("预览效果"))
         self.previewImage = ImageLabel()
         self.previewImage.setBorderRadius(8, 8, 8, 8)
         self.previewImage.setAlignment(Qt.AlignCenter)
         self.previewTopLayout.addWidget(self.previewImage, 0, Qt.AlignCenter)
         self.previewTopLayout.setAlignment(Qt.AlignVCenter)
 
-        # 底部控件区域
-        self.previewBottomWidget = QWidget()
+        # 轻量渲染状态条（预览渲染中显示）
+        self.previewBusyBar = QWidget(self.previewCard)
+        busy_lay = QHBoxLayout(self.previewBusyBar)
+        busy_lay.setContentsMargins(0, 0, 0, 0)
+        busy_lay.setSpacing(6)
+        self.previewBusyRing = TaskBusyRing(self.previewBusyBar, start=False)
+        self.previewBusyRing.setFixedSize(16, 16)
+        self.previewBusyRing.setStrokeWidth(2)
+        self.previewBusyLabel = CaptionLabel(self.tr("正在渲染预览…"), self.previewBusyBar)
+        busy_lay.addStretch(1)
+        busy_lay.addWidget(self.previewBusyRing)
+        busy_lay.addWidget(self.previewBusyLabel)
+        busy_lay.addStretch(1)
+        self.previewBusyBar.hide()
+
+        # 底部紧凑预设管理区（替代原 6 张竖排大卡片，1080p 屏幕可一屏同时查看预览与预设按钮）
+        self.previewBottomWidget = SurfaceCard(self.previewCard, subtle=True, radius=RADIUS_MD)
         self.previewBottomLayout = QVBoxLayout(self.previewBottomWidget)
+        self.previewBottomLayout.setContentsMargins(12, 10, 12, 10)
+        self.previewBottomLayout.setSpacing(8)
 
         self.styleNameComboBox = ComboBoxSettingCard(
-            FIF.VIEW, self.tr("选择样式"), self.tr("选择已保存的字幕样式"), texts=[]
-        )
-
-        self.newStyleButton = PushSettingCard(
-            self.tr("新建样式"),
-            FIF.ADD,
-            self.tr("新建样式"),
-            self.tr("基于当前样式新建预设"),
-        )
-
-        self.openStyleFolderButton = PushSettingCard(
-            self.tr("打开样式文件夹"),
-            FIF.FOLDER,
-            self.tr("打开样式文件夹"),
-            self.tr("在文件管理器中打开样式文件夹"),
-        )
-
-        self.saveStyleButton = PushSettingCard(
-            self.tr("保存"), FIF.SAVE, self.tr("保存样式"), self.tr("保存当前预览中的字体和颜色"),
-        )
-        self.restoreStyleButton = PushSettingCard(
-            self.tr("恢复默认"), FIF.HISTORY, self.tr("恢复默认样式"), self.tr("重新加载内置默认样式"),
-        )
-        self.deleteStyleButton = PushSettingCard(
-            self.tr("删除"), FIF.DELETE, self.tr("删除已保存样式"), self.tr("删除当前自定义样式"),
+            FIF.VIEW, self.tr("样式预设"), self.tr("选择已保存的字幕样式"), texts=[]
         )
         self.styleStatus = CaptionLabel("", self.previewBottomWidget)
         self.styleStatus.setWordWrap(True)
+
+        actions_wrap = QWidget(self.previewBottomWidget)
+        actions_flow = FlowLayout(actions_wrap, needAni=False, isTight=True)
+        actions_flow.setContentsMargins(0, 0, 0, 0)
+        actions_flow.setHorizontalSpacing(8)
+        actions_flow.setVerticalSpacing(6)
+
+        self.saveStyleButton = PrimaryPushButton(FIF.SAVE, self.tr("保存样式"), actions_wrap)
+        self.newStyleButton = PushButton(FIF.ADD, self.tr("新建预设"), actions_wrap)
+        self.restoreStyleButton = TransparentPushButton(FIF.HISTORY, self.tr("恢复默认"), actions_wrap)
+        self.deleteStyleButton = TransparentPushButton(FIF.DELETE, self.tr("删除"), actions_wrap)
+        self.openStyleFolderButton = TransparentPushButton(FIF.FOLDER, self.tr("打开目录"), actions_wrap)
+        for btn in (
+            self.saveStyleButton,
+            self.newStyleButton,
+            self.restoreStyleButton,
+            self.deleteStyleButton,
+            self.openStyleFolderButton,
+        ):
+            btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+            actions_flow.addWidget(btn)
+
         self.previewBottomLayout.addWidget(self.styleNameComboBox)
         self.previewBottomLayout.addWidget(self.styleStatus)
-        self.previewBottomLayout.addWidget(self.saveStyleButton)
-        self.previewBottomLayout.addWidget(self.newStyleButton)
-        self.previewBottomLayout.addWidget(self.restoreStyleButton)
-        self.previewBottomLayout.addWidget(self.deleteStyleButton)
-        self.previewBottomLayout.addWidget(self.openStyleFolderButton)
+        self.previewBottomLayout.addWidget(actions_wrap)
 
         self.previewLayout.addWidget(self.previewTopWidget)
+        self.previewLayout.addWidget(self.previewBusyBar)
         self.previewLayout.addWidget(self.previewBottomWidget)
         self.previewLayout.addStretch(1)
 
@@ -257,7 +284,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("垂直间距"),
             self.tr("设置字幕的垂直间距"),
             minimum=8,
-            maximum=10000,
+            maximum=500,
         )
 
         # 主字幕样式设置
@@ -281,7 +308,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("主字幕间距"),
             self.tr("设置主字幕的字符间距"),
             minimum=0.0,
-            maximum=10.0,
+            maximum=20.0,
             decimals=1,
         )
 
@@ -304,7 +331,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("主字幕边框大小"),
             self.tr("设置主字幕的边框粗细"),
             minimum=0.0,
-            maximum=10.0,
+            maximum=20.0,
             decimals=1,
         )
 
@@ -329,7 +356,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("副字幕间距"),
             self.tr("设置副字幕的字符间距"),
             minimum=0.0,
-            maximum=50.0,
+            maximum=20.0,
             decimals=1,
         )
 
@@ -352,7 +379,7 @@ class SubtitleStyleInterface(QWidget):
             self.tr("副字幕边框大小"),
             self.tr("设置副字幕的边框粗细"),
             minimum=0.0,
-            maximum=50.0,
+            maximum=20.0,
             decimals=1,
         )
 
@@ -377,9 +404,19 @@ class SubtitleStyleInterface(QWidget):
             self.tr("选择图片"),
             FIF.PHOTO,
             self.tr("预览背景"),
-            self.tr("选择预览使用的背景图片"),
+            self.tr("使用默认预览背景"),
             parent=self.previewGroup,
         )
+        self.resetPreviewBgBtn = TransparentPushButton(FIF.HISTORY, self.tr("恢复默认"), self.previewImageCard)
+        self.resetPreviewBgBtn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.resetPreviewBgBtn.clicked.connect(self._reset_preview_background)
+        self.previewImageCard.hBoxLayout.addSpacing(6)
+        self.previewImageCard.hBoxLayout.addWidget(self.resetPreviewBgBtn, 0, Qt.AlignRight)
+
+        self.fontFilterInput = SearchLineEdit(self.settingsWidget)
+        self.fontFilterInput.setPlaceholderText(self.tr("筛选字体名称（同时过滤主/副字幕字体下拉列表）…"))
+        self.fontFilterInput.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.fontFilterInput.textChanged.connect(self._filter_font_lists)
 
     def _initLayout(self):
         """初始化布局"""
@@ -406,6 +443,7 @@ class SubtitleStyleInterface(QWidget):
 
         # 添加组到布局
         self.settingsLayout.addWidget(self.layoutGroup)
+        self.settingsLayout.addWidget(self.fontFilterInput)
         self.settingsLayout.addWidget(self.mainGroup)
         self.settingsLayout.addWidget(self.subGroup)
         self.settingsLayout.addWidget(self.previewGroup)
@@ -446,13 +484,15 @@ class SubtitleStyleInterface(QWidget):
 
         # 获取系统字体,设置comboBox的选项
         fontDatabase = QFontDatabase()
-        fontFamilies = fontDatabase.families()
-        self.mainFontCard.addItems(fontFamilies)
-        self.subFontCard.addItems(fontFamilies)
+        self._all_font_families = list(fontDatabase.families())
+        self.mainFontCard.addItems(self._all_font_families)
+        self.subFontCard.addItems(self._all_font_families)
 
         # 设置字体选项框最大显示数量
         self.mainFontCard.comboBox.setMaxVisibleItems(12)
         self.subFontCard.comboBox.setMaxVisibleItems(12)
+        self._refresh_preview_bg_status()
+        self._sync_layout_dependencies()
 
         # 获取样式目录下的所有txt文件名
         style_files = list_subtitle_styles()
@@ -470,6 +510,7 @@ class SubtitleStyleInterface(QWidget):
     def connectSignals(self):
         """连接所有设置变更的信号到预览更新函数"""
         # 字幕排布
+        self.layoutCard.currentTextChanged.connect(self._sync_layout_dependencies)
         self.layoutCard.currentTextChanged.connect(self.updatePreview)
         self.layoutCard.currentTextChanged.connect(
             lambda: cfg.set(cfg.subtitle_layout, self.layoutCard.comboBox.currentText())
@@ -526,6 +567,46 @@ class SubtitleStyleInterface(QWidget):
         cfg.subtitle_layout.value = layout
         self.layoutCard.setCurrentText(layout)
 
+    def _filter_font_lists(self, query: str):
+        needle = (query or "").strip().lower()
+        all_fonts = getattr(self, "_all_font_families", [])
+        if not all_fonts:
+            return
+        for card in (self.mainFontCard, self.subFontCard):
+            combo = card.comboBox
+            current = combo.currentText()
+            filtered = [f for f in all_fonts if not needle or needle in f.lower()]
+            if current and current not in filtered:
+                filtered.insert(0, current)
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItems(filtered)
+                if current:
+                    combo.setCurrentText(current)
+
+    def _sync_layout_dependencies(self, *_):
+        layout = self.layoutCard.comboBox.currentText()
+        is_single = layout in ("仅译文", "仅原文")
+        self.subGroup.setEnabled(not is_single)
+        self.verticalSpacingCard.setEnabled(not is_single)
+        self.verticalSpacingCard.setContent(
+            self.tr("当前为单语排布，副字幕样式与双语间距不生效")
+            if is_single
+            else self.tr("设置字幕的垂直间距")
+        )
+
+    def _refresh_preview_bg_status(self):
+        user_bg = str(cfg.get(cfg.subtitle_preview_image) or "").strip()
+        defaults = {str(Path(DEFAULT_BG_LANDSCAPE["path"])), str(Path(DEFAULT_BG_PORTRAIT["path"]))}
+        is_custom = bool(user_bg and user_bg not in defaults and Path(user_bg).is_file())
+        self.resetPreviewBgBtn.setVisible(is_custom)
+        self.previewImageCard.setContent(
+            self.tr("自定义背景：{0}").format(Path(user_bg).name) if is_custom else self.tr("使用默认预览背景")
+        )
+
+    def _reset_preview_background(self):
+        self.onOrientationChanged()
+
     def onOrientationChanged(self):
         """当预览方向改变时调用"""
         orientation = self.orientationCard.comboBox.currentText()
@@ -533,6 +614,7 @@ class SubtitleStyleInterface(QWidget):
             DEFAULT_BG_LANDSCAPE if orientation == "横屏" else DEFAULT_BG_PORTRAIT
         )
         cfg.set(cfg.subtitle_preview_image, str(Path(preview_image["path"])))
+        self._refresh_preview_bg_status()
         self.updatePreview()
 
     def onSettingChanged(self):
@@ -555,6 +637,7 @@ class SubtitleStyleInterface(QWidget):
         )
         if file_path:
             cfg.set(cfg.subtitle_preview_image, file_path)
+            self._refresh_preview_bg_status()
             self.updatePreview()
 
     def generateAssStyles(self) -> str:
@@ -674,6 +757,7 @@ class SubtitleStyleInterface(QWidget):
             height=height,
         )
         self.preview_thread = thread
+        self.previewBusyBar.show()
         thread.previewReady.connect(self.onPreviewReady)
         thread.previewError.connect(self.onPreviewError)
         thread.finished.connect(lambda: self._on_preview_finished(thread))
@@ -682,6 +766,8 @@ class SubtitleStyleInterface(QWidget):
     def _on_preview_finished(self, thread):
         if self.preview_thread is thread:
             self.preview_thread = None
+            if not self._preview_dirty:
+                self.previewBusyBar.hide()
         thread.deleteLater()
         if self._preview_dirty:
             self._preview_timer.start()
@@ -912,8 +998,11 @@ class StyleNameDialog(MessageBoxBase):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._existing = {item.casefold() for item in list_subtitle_styles()}
         self.titleLabel = BodyLabel(self.tr("新建样式"), self)
         self.nameLineEdit = LineEdit(self)
+        self.validationLabel = CaptionLabel("", self)
+        self.validationLabel.hide()
 
         self.nameLineEdit.setPlaceholderText(self.tr("输入样式名称"))
         self.nameLineEdit.setClearButtonEnabled(True)
@@ -921,6 +1010,7 @@ class StyleNameDialog(MessageBoxBase):
         # 添加控件到布局
         self.viewLayout.addWidget(self.titleLabel)
         self.viewLayout.addWidget(self.nameLineEdit)
+        self.viewLayout.addWidget(self.validationLabel)
 
         # 设置按钮文本
         self.yesButton.setText(self.tr("确定"))
@@ -931,4 +1021,22 @@ class StyleNameDialog(MessageBoxBase):
         self.nameLineEdit.textChanged.connect(self._validateInput)
 
     def _validateInput(self, text):
-        self.yesButton.setEnabled(valid_style_name(text.strip()))
+        cleaned = text.strip()
+        if not cleaned:
+            self.validationLabel.hide()
+            self.yesButton.setEnabled(False)
+            return
+        if not valid_style_name(cleaned):
+            self.validationLabel.setText(self.tr("名称包含不允许的文件名字符"))
+            self.validationLabel.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('warning')['text'])};")
+            self.validationLabel.show()
+            self.yesButton.setEnabled(False)
+            return
+        if cleaned.casefold() in self._existing:
+            self.validationLabel.setText(self.tr("已存在同名样式，请换一个名称"))
+            self.validationLabel.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('warning')['text'])};")
+            self.validationLabel.show()
+            self.yesButton.setEnabled(False)
+            return
+        self.validationLabel.hide()
+        self.yesButton.setEnabled(True)

@@ -13,11 +13,13 @@ from __future__ import annotations
 from typing import List, Optional
 
 from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QHBoxLayout,
     QHeaderView,
+    QShortcut,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -41,7 +43,10 @@ from app.components.page_style import (
     DesignTokens,
     SoftToggleButton,
     _connect_theme_listener,
+    apply_fluent_dialog_chrome,
     apply_table_polish,
+    mono_font,
+    rgba_css,
 )
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
 from app.core.bk_asr.asr_verifier import ASRVerifierReport
@@ -94,17 +99,23 @@ class ShadowVerifierDialog(QDialog):
         self.setObjectName("ShadowVerifierDialog")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setWindowTitle(self.tr("ASR 异常核查（Shadow 只读模式）"))
-        self.resize(1040, 640)
         self._init_ui()
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="shadow_verifier_dialog",
+            default_size=(1040, 640),
+            min_size=(720, 460),
+        )
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
         self._refresh_table()
 
     def _apply_theme_style(self) -> None:
-        self.setStyleSheet(
-            f"#ShadowVerifierDialog {{ background-color: {DesignTokens.surface_dialog().name()}; }}\n"
-            f"{FONT_STYLE}"
-        )
+        muted = rgba_css(DesignTokens.text_muted())
+        self.provenance_label.setStyleSheet(f"color: {muted};")
+        self.stats_label.setStyleSheet(f"color: {muted};")
+        if hasattr(self, "empty_label"):
+            self.empty_label.setStyleSheet(f"color: {muted};")
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -198,23 +209,34 @@ class ShadowVerifierDialog(QDialog):
         self.table.setColumnWidth(1, 174)
         self.table.setColumnWidth(4, 220)
         self.table.horizontalHeaderItem(3).setToolTip(self.tr("Qwen 独立复听参考（非正式字幕）"))
+        self.table.setWordWrap(True)
+        self.table.currentCellChanged.connect(lambda *_: self._sync_selection_buttons())
+        self.table.cellDoubleClicked.connect(lambda *_: self.audition_selected() if self.media_path else self.locate_selected())
         apply_table_polish(self.table, radius=RADIUS_MD)
         layout.addWidget(self.table, 1)
+
+        self.empty_label = CaptionLabel(self.tr("当前筛选条件下没有 ASR 异常记录。"), self)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.hide()
+        layout.addWidget(self.empty_label)
 
         # Read-only action bar (ONLY audition, locate, close — zero mutation actions!)
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
-        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听选中片段"), self)
-        self.audition_btn.setEnabled(bool(self.media_path))
+        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听选中片段 (Alt+P)"), self)
+        self.audition_btn.setEnabled(False)
         self.audition_btn.clicked.connect(self.audition_selected)
         action_row.addWidget(self.audition_btn)
 
         self.stop_audition_btn = TransparentPushButton(FIF.PAUSE, self.tr("停止试听"), self)
+        self.stop_audition_btn.setEnabled(False)
         self.stop_audition_btn.clicked.connect(self._audio_player.stop)
         action_row.addWidget(self.stop_audition_btn)
+        self._audio_player.state_changed.connect(lambda st: self.stop_audition_btn.setEnabled(st != "idle"))
 
         self.locate_btn = PushButton(FIF.SEARCH, self.tr("定位到字幕行"), self)
+        self.locate_btn.setEnabled(False)
         self.locate_btn.clicked.connect(self.locate_selected)
         action_row.addWidget(self.locate_btn)
 
@@ -224,6 +246,8 @@ class ShadowVerifierDialog(QDialog):
         self.close_btn.clicked.connect(self.accept)
         action_row.addWidget(self.close_btn)
         layout.addLayout(action_row)
+
+        QShortcut(QKeySequence("Alt+P"), self).activated.connect(self.audition_selected)
 
     def _format_stats_summary(self) -> str:
         by_cat = self.report.summary.get("by_error_category") or {}
@@ -260,15 +284,21 @@ class ShadowVerifierDialog(QDialog):
             out.append(ev)
         return out
 
+    def _sync_selection_buttons(self) -> None:
+        has_sel = self.selected_evidence() is not None
+        self.audition_btn.setEnabled(bool(self.media_path) and has_sel)
+        self.locate_btn.setEnabled(has_sel)
+
     def _refresh_table(self) -> None:
         items = self.filtered_evidence()
         self._visible_items = items
         self.table.setRowCount(len(items))
+        ts_font = mono_font(11)
         for row_idx, ev in enumerate(items):
             span_txt = f"{_fmt_ms(ev.start_ms)} – {_fmt_ms(ev.end_ms)}"
             cat_label = _CATEGORY_LABELS.get(ev.error_category, ev.error_category)
             dec_label = _DECISION_LABELS.get(ev.decision, ev.decision)
-            status_txt = f"{cat_label} ({ev.suspect_type})\n{dec_label}"
+            status_txt = f"{cat_label}\n{dec_label}"
             official_txt = ev.primary_text if ev.primary_text else "（该时段无正式字幕）"
             qwen_txt = ev.secondary_text if ev.secondary_text else "（未复听或空输出）"
             meta_parts = list(ev.reason_codes[:3])
@@ -281,8 +311,15 @@ class ShadowVerifierDialog(QDialog):
             for col_idx, text in enumerate((span_txt, status_txt, official_txt, qwen_txt, meta_txt)):
                 cell = QTableWidgetItem(text)
                 cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
-                cell.setToolTip(text)
+                cell.setToolTip(f"{text}\n({ev.suspect_type})" if col_idx == 1 else text)
+                if col_idx == 0:
+                    cell.setFont(ts_font)
                 self.table.setItem(row_idx, col_idx, cell)
+        self.table.resizeRowsToContents()
+        self.empty_label.setVisible(len(items) == 0)
+        if items:
+            self.table.setCurrentCell(0, 0)
+        self._sync_selection_buttons()
 
     def selected_evidence(self) -> Optional[ASRVerificationEvidence]:
         row = self.table.currentRow()

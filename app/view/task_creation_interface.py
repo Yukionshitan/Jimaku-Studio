@@ -9,9 +9,11 @@ from urllib.parse import urlparse
 from PyQt5.QtCore import QThread, QSize, QStandardPaths, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QIcon
 from PyQt5.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QFileDialog,
     QInputDialog,
+    QLineEdit,
     QMessageBox,
     QFrame,
     QHBoxLayout,
@@ -24,6 +26,7 @@ from qfluentwidgets import (
     Action,
     BodyLabel,
     CaptionLabel,
+    FlowLayout,
     FluentIcon,
     HyperlinkButton,
     IconWidget,
@@ -265,10 +268,18 @@ class DropZoneCard(QFrame):
         self._apply_style()
         super().leaveEvent(event)
 
+    def _is_interactive_child(self, child: QWidget | None) -> bool:
+        cur = child
+        while cur is not None and cur is not self:
+            if isinstance(cur, (QAbstractButton, QLineEdit, LineEdit, TaskErrorBar)):
+                return True
+            cur = cur.parentWidget()
+        return False
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             child = self.childAt(event.pos())
-            if not isinstance(child, (LineEdit, PrimaryPushButton, TransparentPushButton)):
+            if not self._is_interactive_child(child):
                 self.browse_requested.emit()
         super().mouseReleaseEvent(event)
 
@@ -311,7 +322,7 @@ class RecentTaskRow(QFrame):
 
         self.setObjectName("RecentTaskRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedHeight(36)
+        self.setMinimumHeight(36)
         self.setCursor(Qt.PointingHandCursor)
 
         layout = QHBoxLayout(self)
@@ -330,9 +341,9 @@ class RecentTaskRow(QFrame):
         self.icon_widget.setFixedSize(16, 16)
         layout.addWidget(self.icon_widget)
 
-        self.name_label = BodyLabel(entry.get("name") or Path(self.target_path).name, self)
+        self.name_label = ElidedStatusLabel(self, mode=Qt.ElideMiddle)
         setFont(self.name_label, 12, QFont.Medium)
-        self.name_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.name_label.setText(entry.get("name") or Path(self.target_path).name)
         self.name_label.setToolTip(self.target_path)
         layout.addWidget(self.name_label, 2)
 
@@ -340,9 +351,9 @@ class RecentTaskRow(QFrame):
             "在线链接" if self._is_url
             else (str(Path(self.target_path).parent) if self._exists else "文件已移动或不存在")
         )
-        self.meta_label = CaptionLabel(subtitle, self)
-        self.meta_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.meta_label = ElidedStatusLabel(self, mode=Qt.ElideLeft)
         self.meta_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.meta_label.setText(subtitle)
         self.meta_label.setToolTip(self.target_path)
         layout.addWidget(self.meta_label, 2)
 
@@ -397,8 +408,14 @@ class RecentTaskRow(QFrame):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            child = self.childAt(event.pos())
-            if child not in (self.run_btn, self.remove_btn):
+            cur = self.childAt(event.pos())
+            is_button = False
+            while cur is not None and cur is not self:
+                if isinstance(cur, QAbstractButton):
+                    is_button = True
+                    break
+                cur = cur.parentWidget()
+            if not is_button:
                 self.selected.emit(self.target_path)
         super().mouseReleaseEvent(event)
 
@@ -475,7 +492,7 @@ class TaskCreationInterface(QWidget):
     def _setup_resume_card(self):
         """Compact banner to resume the last reviewed subtitle project in one click."""
         self.resume_card = SurfaceCard(self.center_container, subtle=True, radius=RADIUS_MD)
-        self.resume_card.setFixedHeight(50)
+        self.resume_card.setMinimumHeight(50)
         layout = QHBoxLayout(self.resume_card)
         layout.setContentsMargins(14, 6, 10, 6)
         layout.setSpacing(10)
@@ -486,12 +503,12 @@ class TaskCreationInterface(QWidget):
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(1)
+        text_col.setSpacing(2)
         self.resume_title_label = BodyLabel(self.tr("继续上次审校"), self.resume_card)
         setFont(self.resume_title_label, 12, QFont.DemiBold)
-        self.resume_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.resume_subtitle_label = CaptionLabel("", self.resume_card)
-        self.resume_subtitle_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.resume_title_label.setWordWrap(True)
+        self.resume_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.resume_subtitle_label = ElidedStatusLabel(self.resume_card, mode=Qt.ElideLeft)
         text_col.addWidget(self.resume_title_label)
         text_col.addWidget(self.resume_subtitle_label)
         layout.addLayout(text_col, 1)
@@ -632,49 +649,52 @@ class TaskCreationInterface(QWidget):
     def _setup_preset_quick_bar(self):
         """Scenario preset quick-switch bar exposing live ASR preset & LLM service."""
         self.preset_bar = SurfaceCard(self.center_container, subtle=True, radius=RADIUS_MD)
-        self.preset_bar.setFixedHeight(46)
-        bar_layout = QHBoxLayout(self.preset_bar)
-        bar_layout.setContentsMargins(12, 6, 8, 6)
-        bar_layout.setSpacing(6)
+        self.preset_bar.setMinimumHeight(44)
+        outer = QHBoxLayout(self.preset_bar)
+        outer.setContentsMargins(12, 6, 8, 6)
+        outer.setSpacing(6)
 
-        self.preset_bar_caption = CaptionLabel(self.tr("当前预设"), self.preset_bar)
+        controls_wrap = QWidget(self.preset_bar)
+        bar_layout = FlowLayout(controls_wrap, needAni=False, isTight=True)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setHorizontalSpacing(6)
+        bar_layout.setVerticalSpacing(4)
+
+        self.preset_bar_caption = CaptionLabel(self.tr("当前预设"), controls_wrap)
+        self.preset_bar_caption.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         bar_layout.addWidget(self.preset_bar_caption)
 
         self.asr_preset_button = TransparentDropDownPushButton(
-            self.tr("ASR 预设"), self.preset_bar, FluentIcon.MICROPHONE
+            self.tr("ASR 预设"), controls_wrap, FluentIcon.MICROPHONE
         )
         self.asr_preset_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.asr_preset_button, 12)
         self.asr_preset_button.setToolTip(self.tr("选择语音识别引擎、场景预设或本次视频的硬字幕 OCR"))
         bar_layout.addWidget(self.asr_preset_button)
 
-        bar_layout.addWidget(VerticalSeparator(self.preset_bar, 16))
-
         self.llm_service_button = TransparentDropDownPushButton(
-            self.tr("LLM 服务"), self.preset_bar, FluentIcon.ROBOT
+            self.tr("LLM 服务"), controls_wrap, FluentIcon.ROBOT
         )
         self.llm_service_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.llm_service_button, 12)
         self.llm_service_button.setToolTip(self.tr("点击快捷切换大语言模型服务"))
         bar_layout.addWidget(self.llm_service_button)
 
-        bar_layout.addWidget(VerticalSeparator(self.preset_bar, 16))
-
         self.translate_quick_button = TransparentDropDownPushButton(
-            self.tr("翻译"), self.preset_bar, FluentIcon.LANGUAGE
+            self.tr("翻译"), controls_wrap, FluentIcon.LANGUAGE
         )
         self.translate_quick_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.translate_quick_button, 12)
         self.translate_quick_button.setToolTip(self.tr("点击切换字幕翻译开关或翻译服务"))
         bar_layout.addWidget(self.translate_quick_button)
 
-        bar_layout.addStretch(1)
+        outer.addWidget(controls_wrap, 1)
 
         self.open_settings_button = TransparentToolButton(FluentIcon.SETTING, self.preset_bar)
         self.open_settings_button.setFixedSize(COMPACT_CONTROL_HEIGHT, COMPACT_CONTROL_HEIGHT)
         self.open_settings_button.setToolTip(self.tr("打开详细设置"))
         self.open_settings_button.clicked.connect(self._open_settings_page)
-        bar_layout.addWidget(self.open_settings_button)
+        outer.addWidget(self.open_settings_button, 0, Qt.AlignTop)
 
         self.center_layout.addWidget(self.preset_bar)
 
@@ -768,6 +788,7 @@ class TaskCreationInterface(QWidget):
         self.drop_card.browse_requested.connect(self._browse_media_file)
         self.start_button.clicked.connect(self.on_start_clicked)
         self.search_input.textChanged.connect(self.on_search_input_changed)
+        self.search_input.returnPressed.connect(self._on_search_return_pressed)
         self.log_button.clicked.connect(self.show_log_window)
 
         self._suppress_preset_refresh = False
@@ -801,6 +822,10 @@ class TaskCreationInterface(QWidget):
         ]
         for item in self._cfg_listeners:
             item.valueChanged.connect(self._on_cfg_preset_changed)
+
+    def _on_search_return_pressed(self):
+        if self.search_input.text().strip():
+            self.on_start_clicked()
 
     def _on_cfg_preset_changed(self, *_):
         if not getattr(self, "_suppress_preset_refresh", False):
@@ -921,6 +946,7 @@ class TaskCreationInterface(QWidget):
             action.triggered.connect(lambda _checked=False, s=service: self.select_translator_service(s))
             tr_menu.addAction(action)
         if cfg.custom_prompt_text.value.strip():
+            self.translate_quick_button.setText(self.translate_quick_button.text() + " · 提示词")
             tr_menu.addSeparator()
             clear_prompt_action = Action(text=self.tr("清空已设文稿提示（避免串用旧片术语）"))
             clear_prompt_action.triggered.connect(lambda _checked=False: cfg.set(cfg.custom_prompt_text, ""))

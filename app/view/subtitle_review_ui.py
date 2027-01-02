@@ -58,7 +58,7 @@ def build_review_layout(page: SubtitleReviewInterface) -> None:
     """Build Qt controls once. The page owns the model, workers and action handlers."""
     page.main_layout = QVBoxLayout(page)
     page.main_layout.setContentsMargins(0, 0, 0, 0)
-    page.main_layout.setSpacing(10)
+    page.main_layout.setSpacing(8)
 
     page.page_header = PageHeader(
         page.tr("字幕审校"),
@@ -108,6 +108,7 @@ def _setup_header_actions(page: SubtitleReviewInterface) -> None:
     page.page_header.actions.addWidget(page.save_button)
 
     page.burn_in_btn = TransparentPushButton(FIF.VIDEO, page.tr("确认并压制"), page)
+    page.burn_in_btn.setFixedHeight(CONTROL_HEIGHT)
     page.burn_in_btn.setToolTip(page.tr("保存当前 OCR 字幕并压制到新视频，不更改默认合成设置"))
     page.burn_in_btn.clicked.connect(lambda: page.row_actions.confirm_and_proceed_to_synthesis(burn_in=True))
     page.burn_in_btn.hide()
@@ -172,9 +173,9 @@ def _setup_workflow_guide_bar(page: SubtitleReviewInterface) -> None:
 
 def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.command_bar = SurfaceCard(page, subtle=True, radius=RADIUS_MD)
-    bar_layout = FlowLayout(page.command_bar)
-    bar_layout.setContentsMargins(8, 5, 8, 5)
-    bar_layout.setHorizontalSpacing(6)
+    bar_layout = FlowLayout(page.command_bar, needAni=False, isTight=True)
+    bar_layout.setContentsMargins(8, 4, 8, 4)
+    bar_layout.setHorizontalSpacing(5)
     bar_layout.setVerticalSpacing(4)
 
     page.open_file_button = TransparentPushButton(FIF.FOLDER_ADD, page.tr("打开"), page.command_bar)
@@ -257,6 +258,8 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     bar_layout.addWidget(page.translate_untranslated_btn)
 
     page.link_video_button = TransparentPushButton(FIF.LINK, page.tr("关联视频"), page.command_bar)
+    page.link_video_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+    setFont(page.link_video_button, 12)
     page.link_video_button.clicked.connect(page._link_audition_media)
     page.link_video_button.hide()
     bar_layout.addWidget(page.link_video_button)
@@ -269,6 +272,8 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
     page.output_layout_button = TransparentDropDownPushButton(
         page.project_service.delivery_layout, page.command_bar, FIF.LAYOUT
     )
+    page.output_layout_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+    setFont(page.output_layout_button, 12)
     page.output_layout_button.setToolTip(page.tr("当前导出与合成使用的字幕排布"))
     page.output_layout_button.setMenu(page.output_layout_menu)
     bar_layout.addWidget(page.output_layout_button)
@@ -364,7 +369,7 @@ def _setup_command_bar(page: SubtitleReviewInterface) -> None:
 
 def _setup_filter_bar(page: SubtitleReviewInterface) -> None:
     page.filter_bar = QWidget(page)
-    row = FlowLayout(page.filter_bar)
+    row = FlowLayout(page.filter_bar, needAni=False, isTight=True)
     row.setContentsMargins(0, 0, 0, 0)
     row.setHorizontalSpacing(6)
     row.setVerticalSpacing(4)
@@ -441,10 +446,14 @@ def _setup_compact_review_actions(page: SubtitleReviewInterface) -> None:
     )
     for icon, label, callback in actions:
         button = PushButton(icon, label, page.compact_review_bar)
+        button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(button, 12)
         button.clicked.connect(callback)
         row.addWidget(button)
     row.addStretch(1)
     undo = PushButton(FIF.HISTORY, page.tr("撤销"), page.compact_review_bar)
+    undo.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+    setFont(undo, 12)
     undo.clicked.connect(lambda: page.undo_subtitle_shortcut.activated.emit())
     row.addWidget(undo)
     page.compact_review_bar.hide()
@@ -512,6 +521,7 @@ def _setup_subtitle_table(page: SubtitleReviewInterface) -> None:
     )
     empty_hint.setAlignment(Qt.AlignCenter)
     empty_hint.setWordWrap(True)
+    page.empty_hint_label = empty_hint
     empty_layout.addWidget(empty_title)
     empty_layout.addWidget(empty_hint)
     vp_layout = QVBoxLayout(page.subtitle_table.viewport())
@@ -639,7 +649,7 @@ def _setup_batch_actions(page: SubtitleReviewInterface, root_ins_layout: QVBoxLa
     batch_layout.addWidget(page.batch_summary_label)
 
     page.batch_actions_widget = QWidget(page.batch_selection_panel)
-    batch_btn_layout = FlowLayout(page.batch_actions_widget)
+    batch_btn_layout = FlowLayout(page.batch_actions_widget, needAni=False, isTight=True)
     batch_btn_layout.setContentsMargins(0, 2, 0, 2)
     batch_btn_layout.setHorizontalSpacing(6)
     batch_btn_layout.setVerticalSpacing(6)
@@ -803,7 +813,7 @@ def _setup_item_details(page: SubtitleReviewInterface, root_ins_layout: QVBoxLay
 
     # Primary contextual actions + compact "更多" overflow menu for secondary row actions
     page.detail_actions_widget = QWidget(page.single_inspector_widget)
-    act_layout = FlowLayout(page.detail_actions_widget)
+    act_layout = FlowLayout(page.detail_actions_widget, needAni=False, isTight=True)
     act_layout.setContentsMargins(0, 2, 0, 0)
     act_layout.setHorizontalSpacing(6)
     act_layout.setVerticalSpacing(4)
@@ -871,20 +881,6 @@ def _setup_bottom_bar(page: SubtitleReviewInterface) -> None:
     page.progress_bar = page.task_progress.progress_bar
     page.status_label = page.task_progress.status_label
 
-    # 常驻报错 / 试听状态显示区（原快捷键提示位，可鼠标选中复制）
-    page.bottom_error_label = CaptionLabel("", page.task_progress)
-    page.bottom_error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    page.bottom_error_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-    page.shortcut_hint_label = page.bottom_error_label
-    page.bottom_layout.addWidget(page.bottom_error_label, 1)
-
-    page.copy_error_btn = TransparentPushButton(FIF.COPY, page.tr("复制报错"), page.task_progress)
-    page.copy_error_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-    setFont(page.copy_error_btn, 11)
-    page.copy_error_btn.hide()
-    page.copy_error_btn.clicked.connect(page._copy_last_bottom_error)
-    page.bottom_layout.addWidget(page.copy_error_btn)
-
     page.cancel_button = PushButton(page.tr("取消"), page, icon=FIF.CANCEL)
     page.cancel_button.setFixedHeight(CONTROL_HEIGHT)
     page.cancel_button.hide()
@@ -892,3 +888,25 @@ def _setup_bottom_bar(page: SubtitleReviewInterface) -> None:
     page.bottom_layout.addWidget(page.cancel_button)
 
     page.main_layout.addWidget(page.task_progress)
+
+    # Dedicated collapsible row for persistent errors / audition status so progress_bar keeps full width
+    page.bottom_error_bar = QFrame(page)
+    page.bottom_error_bar.setObjectName("ReviewBottomNoticeBar")
+    page.bottom_error_bar.setAttribute(Qt.WA_StyledBackground, True)
+    err_layout = QHBoxLayout(page.bottom_error_bar)
+    err_layout.setContentsMargins(8, 3, 8, 3)
+    err_layout.setSpacing(8)
+    page.bottom_error_label = CaptionLabel("", page.bottom_error_bar)
+    page.bottom_error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    page.bottom_error_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    page.shortcut_hint_label = page.bottom_error_label
+    err_layout.addWidget(page.bottom_error_label, 1)
+
+    page.copy_error_btn = TransparentPushButton(FIF.COPY, page.tr("复制报错"), page.bottom_error_bar)
+    page.copy_error_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT - 4)
+    setFont(page.copy_error_btn, 11)
+    page.copy_error_btn.hide()
+    page.copy_error_btn.clicked.connect(page._copy_last_bottom_error)
+    err_layout.addWidget(page.copy_error_btn)
+    page.bottom_error_bar.hide()
+    page.main_layout.addWidget(page.bottom_error_bar)

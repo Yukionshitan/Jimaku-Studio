@@ -1,13 +1,25 @@
 """Unified design tokens, typography, surfaces, and shared controls for Fluent desktop pages."""
 
+import os
 import re
 import time
 import weakref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QRectF, Qt, QTimer
+from PyQt5.QtCore import QEvent, QObject, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPainter
-from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMessageBox,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     CaptionLabel,
     ExpandGroupSettingCard,
@@ -247,6 +259,205 @@ class DesignTokens:
 
 def apply_page_font(widget):
     widget.setStyleSheet(widget.styleSheet() + "\n" + FONT_STYLE)
+
+
+def set_window_dark_titlebar(widget: QWidget, dark: bool | None = None) -> None:
+    """Sync the native Windows DWM titlebar with the active Fluent dark/light theme."""
+    if os.name != "nt" or widget is None or sip.isdeleted(widget):
+        return
+    if widget.testAttribute(Qt.WA_DontShowOnScreen):
+        return
+    try:
+        hwnd = int(widget.winId())
+    except Exception:
+        return
+    if not hwnd:
+        return
+    try:
+        import ctypes
+
+        use_dark = ctypes.c_int(1 if (DesignTokens.is_dark() if dark is None else bool(dark)) else 0)
+        dwmapi = ctypes.windll.dwmapi
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11/Win10 20H1+, fallback 1903)
+            res = dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+def build_native_dialog_qss() -> str:
+    """Theme-adaptive Fluent QSS for native QMessageBox / QInputDialog dialogs."""
+    bg = rgba_css(DesignTokens.surface_dialog())
+    card = rgba_css(DesignTokens.surface_card())
+    subtle = rgba_css(DesignTokens.surface_subtle())
+    hover = rgba_css(DesignTokens.surface_hover())
+    border = rgba_css(DesignTokens.border_subtle())
+    border_strong = rgba_css(DesignTokens.border_strong())
+    primary = rgba_css(DesignTokens.text_primary())
+    secondary = rgba_css(DesignTokens.text_secondary())
+    accent = rgba_css(DesignTokens.accent())
+    accent_hover = rgba_css(DesignTokens.accent().lighter(112) if DesignTokens.is_dark() else DesignTokens.accent().darker(108))
+    return f"""
+        {FONT_STYLE}
+        QMessageBox, QInputDialog {{
+            background-color: {bg};
+            color: {primary};
+        }}
+        QMessageBox QLabel, QInputDialog QLabel {{
+            color: {primary};
+            background: transparent;
+            font-size: 13px;
+        }}
+        QMessageBox QTextEdit, QMessageBox QPlainTextEdit {{
+            background-color: {card};
+            color: {secondary};
+            border: 1px solid {border};
+            border-radius: {RADIUS_SM}px;
+            padding: 6px;
+        }}
+        QMessageBox QPushButton, QInputDialog QPushButton {{
+            background-color: {card};
+            color: {primary};
+            border: 1px solid {border_strong};
+            border-radius: {RADIUS_SM}px;
+            padding: 6px 14px;
+            min-height: 20px;
+            font-size: 13px;
+        }}
+        QMessageBox QPushButton:hover, QInputDialog QPushButton:hover {{
+            background-color: {hover};
+            border-color: {border_strong};
+        }}
+        QMessageBox QPushButton:default, QInputDialog QPushButton:default {{
+            background-color: {accent};
+            color: white;
+            border: 1px solid {accent};
+            font-weight: 600;
+        }}
+        QMessageBox QPushButton:default:hover, QInputDialog QPushButton:default:hover {{
+            background-color: {accent_hover};
+            border-color: {accent_hover};
+        }}
+        QMessageBox QPushButton:disabled, QInputDialog QPushButton:disabled {{
+            color: {rgba_css(DesignTokens.text_muted())};
+            background-color: {subtle};
+            border-color: {border};
+        }}
+        QInputDialog QLineEdit, QInputDialog QComboBox, QInputDialog QSpinBox, QInputDialog QDoubleSpinBox {{
+            background-color: {card};
+            color: {primary};
+            border: 1px solid {border_strong};
+            border-radius: {RADIUS_SM}px;
+            padding: 5px 8px;
+            min-height: 22px;
+        }}
+    """
+
+
+def style_fluent_native_dialog(dialog: QDialog) -> None:
+    """Apply Fluent styling and dark/light Windows titlebar to a QMessageBox or QInputDialog."""
+    if dialog is None or sip.isdeleted(dialog):
+        return
+    dialog.setStyleSheet(build_native_dialog_qss())
+    set_window_dark_titlebar(dialog)
+
+
+class _FluentNativeDialogPolisher(QObject):
+    """Application-level event filter keeping all QMessageBox/QInputDialog instances Fluent-styled."""
+
+    def __init__(self, app: QApplication):
+        super().__init__(app)
+        self._tracked: weakref.WeakSet[QDialog] = weakref.WeakSet()
+        qconfig.themeChanged.connect(self._refresh_tracked)
+        qconfig.themeColorChanged.connect(self._refresh_tracked)
+
+    def _refresh_tracked(self, *_):
+        for dlg in list(self._tracked):
+            if dlg is not None and not sip.isdeleted(dlg):
+                style_fluent_native_dialog(dlg)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show and isinstance(obj, (QMessageBox, QInputDialog)):
+            self._tracked.add(obj)
+            style_fluent_native_dialog(obj)
+        return super().eventFilter(obj, event)
+
+
+def install_fluent_dialog_polish(app: QApplication | None = None) -> None:
+    """Idempotently install global Fluent styling for native QMessageBox & QInputDialog windows."""
+    target = app or QApplication.instance()
+    if target is None or getattr(target, "_jimaku_fluent_dialog_polisher", None) is not None:
+        return
+    polisher = _FluentNativeDialogPolisher(target)
+    target.installEventFilter(polisher)
+    target._jimaku_fluent_dialog_polisher = polisher
+
+
+class _DialogChromeHelper(QObject):
+    """Syncs Windows dark titlebar on show and persists dialog geometry on close/hide."""
+
+    def __init__(self, dialog: QDialog, persist_key: str | None = None):
+        super().__init__(dialog)
+        self._dialog_ref = weakref.ref(dialog)
+        self._persist_key = persist_key
+
+    def eventFilter(self, obj, event):
+        dlg = self._dialog_ref()
+        if dlg is None or sip.isdeleted(dlg):
+            return False
+        etype = event.type()
+        if etype == QEvent.Show:
+            set_window_dark_titlebar(dlg)
+        elif etype in (QEvent.Close, QEvent.Hide) and self._persist_key:
+            from app.components.ui_state import save_widget_geometry
+
+            save_widget_geometry(self._persist_key, dlg, save_pos=False)
+        return super().eventFilter(obj, event)
+
+
+def apply_fluent_dialog_chrome(
+    dialog: QDialog,
+    *,
+    persist_key: str | None = None,
+    default_size: tuple[int, int] | None = None,
+    min_size: tuple[int, int] | None = None,
+    extra_qss_fn=None,
+):
+    """Standardize QDialog chrome: dark Windows titlebar, surface_dialog + FONT_STYLE, clamped size & persistence."""
+    from app.components.ui_state import clamp_size_to_screen, restore_widget_geometry
+
+    if min_size is not None:
+        mw, mh = clamp_size_to_screen(min_size[0], min_size[1], dialog, margin_w=64, margin_h=80)
+        dialog.setMinimumSize(mw, mh)
+    if default_size is not None:
+        dw, dh = clamp_size_to_screen(default_size[0], default_size[1], dialog, margin_w=48, margin_h=64)
+        dialog.resize(dw, dh)
+    if persist_key:
+        restore_widget_geometry(persist_key, dialog, restore_pos=False)
+
+    def _refresh(*_):
+        if sip.isdeleted(dialog):
+            return
+        bg = rgba_css(DesignTokens.surface_dialog())
+        fg = rgba_css(DesignTokens.text_primary())
+        extra = ""
+        if callable(extra_qss_fn):
+            extra = extra_qss_fn() or ""
+        dialog.setStyleSheet(
+            f"{FONT_STYLE}\n"
+            f"QDialog {{ background-color: {bg}; color: {fg}; }}\n"
+            f"{extra}"
+        )
+        set_window_dark_titlebar(dialog)
+
+    _refresh()
+    _connect_theme_listener(dialog, _refresh)
+
+    helper = _DialogChromeHelper(dialog, persist_key=persist_key)
+    dialog.installEventFilter(helper)
+    dialog._jimaku_dialog_chrome_helper = helper
+    return _refresh
 
 
 def apply_table_polish(table, *, radius: int = RADIUS_MD) -> None:
@@ -673,23 +884,42 @@ class ElidedStatusLabel(CaptionLabel):
         super().setText(self.fontMetrics().elidedText(line, self._mode, self.contentsRect().width()))
 
 
-class TaskErrorBar(QWidget):
+class TaskErrorBar(QFrame):
     """Keep the summary and full copyable error with the failed task."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("TaskErrorBar")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(10, 4, 8, 4)
+        layout.setSpacing(8)
         self.message = CaptionLabel("", self)
         self.message.setTextFormat(Qt.PlainText)
         self.message.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.copy_button = PushButton(self.tr("复制报错"), self)
+        self.copy_button.setFixedHeight(COMPACT_CONTROL_HEIGHT - 4)
         self.copy_button.clicked.connect(self._copy_error)
         layout.addWidget(self.message, 1)
         layout.addWidget(self.copy_button)
         self._error = ""
+        self._apply_style()
+        _connect_theme_listener(self, self._apply_style)
         self.hide()
+
+    def _apply_style(self):
+        pal = DesignTokens.semantic("danger")
+        self.setStyleSheet(
+            f"#TaskErrorBar {{"
+            f"  background-color: {rgba_css(pal['bg'])};"
+            f"  border: 1px solid {rgba_css(pal['border'])};"
+            f"  border-radius: {RADIUS_SM}px;"
+            f"}}"
+        )
+        self.message.setStyleSheet(
+            f"color: {rgba_css(pal['text'])}; font-size: 12px; font-weight: 500; background: transparent;"
+        )
 
     def show_error(self, error):
         self._error = str(error).strip()

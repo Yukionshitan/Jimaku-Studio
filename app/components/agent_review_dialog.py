@@ -25,7 +25,9 @@ from app.components.page_style import (
     DesignTokens,
     RADIUS_MD,
     SurfaceCard,
+    TaskBusyRing,
     _connect_theme_listener,
+    apply_fluent_dialog_chrome,
     apply_page_font,
     rgba_css,
 )
@@ -67,12 +69,15 @@ class AgentReviewConfigDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(self.tr("配置 Agent 字幕裁判后端"))
-        self.resize(640, 460)
-        self.setMinimumSize(580, 420)
         self._probe_thread = None
         self._cli_status = {}
         self._init_ui()
-        apply_page_font(self)
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="agent_review_config_dialog",
+            default_size=(640, 480),
+            min_size=(580, 420),
+        )
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
 
@@ -100,12 +105,17 @@ class AgentReviewConfigDialog(QDialog):
         env_hdr.setContentsMargins(0, 0, 0, 0)
         env_title = CaptionLabel(self.tr("本机 CLI 检测结果："), env_card)
         setFont(env_title, 12, QFont.DemiBold)
+        self.probe_busy_ring = TaskBusyRing(env_card, start=False)
+        self.probe_busy_ring.setFixedSize(16, 16)
+        self.probe_busy_ring.setStrokeWidth(2)
+        self.probe_busy_ring.hide()
         self.refresh_detect_btn = TransparentPushButton(FIF.SYNC, self.tr("刷新检测"), env_card)
         self.refresh_detect_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.refresh_detect_btn, 11)
         self.refresh_detect_btn.clicked.connect(self._refresh_cli_status)
         env_hdr.addWidget(env_title)
         env_hdr.addStretch(1)
+        env_hdr.addWidget(self.probe_busy_ring)
         env_hdr.addWidget(self.refresh_detect_btn)
         env_layout.addLayout(env_hdr)
 
@@ -129,6 +139,7 @@ class AgentReviewConfigDialog(QDialog):
         self.backend_combo.currentIndexChanged.connect(self._sync_custom_row)
         self.test_cli_btn = PushButton(FIF.PLAY, self.tr("测试连通性"), self)
         self.test_cli_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.test_cli_btn.setAutoDefault(False)
         self.test_cli_btn.clicked.connect(self._probe_selected_backend)
         row.addWidget(row_label)
         row.addWidget(self.backend_combo, 1)
@@ -164,6 +175,8 @@ class AgentReviewConfigDialog(QDialog):
             self,
         )
         self.boost_audio_checkbox.setChecked(bool(cfg.agent_review_boost_audio.value))
+        self.boost_audio_checkbox.setEnabled(self.slice_audio_checkbox.isChecked())
+        self.slice_audio_checkbox.toggled.connect(self.boost_audio_checkbox.setEnabled)
         layout.addWidget(self.slice_audio_checkbox)
         layout.addWidget(self.boost_audio_checkbox)
         self.high_priority_checkbox = CheckBox(self.tr("自动裁判仅发送高优先级项（手动多选不受限）"), self)
@@ -185,19 +198,25 @@ class AgentReviewConfigDialog(QDialog):
         self.save_btn = PrimaryPushButton(self.tr("保存配置"), self)
         self.cancel_btn.setFixedHeight(CONTROL_HEIGHT)
         self.save_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.cancel_btn.setAutoDefault(False)
+        self.save_btn.setAutoDefault(False)
+        self.refresh_detect_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self.reject)
         self.save_btn.clicked.connect(self._save_and_accept)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.save_btn)
         layout.addLayout(btn_row)
 
+        self._probe_ok = None
         self._refresh_cli_status()
         self._sync_custom_row()
 
     def _apply_theme_style(self) -> None:
-        self.setStyleSheet(
-            f"AgentReviewConfigDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
-        )
+        if getattr(self, "_probe_ok", None) is not None:
+            tone = "success" if self._probe_ok else "warning"
+            self.probe_result_label.setStyleSheet(
+                f"color: {rgba_css(DesignTokens.semantic(tone)['text'])}; font-weight: 500;"
+            )
 
     def _refresh_cli_status(self) -> None:
         self._start_probe()
@@ -211,9 +230,12 @@ class AgentReviewConfigDialog(QDialog):
             return
         self.refresh_detect_btn.setEnabled(False)
         self.test_cli_btn.setEnabled(False)
+        self.probe_busy_ring.show()
         if backend is None:
             self.env_status_label.setText(self.tr("正在检测本机 CLI…"))
         else:
+            self._probe_ok = None
+            self.probe_result_label.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
             self.probe_result_label.setText(self.tr("正在检测所选后端…"))
             self.probe_result_label.show()
         thread = _CliProbeThread(backend, template)
@@ -235,6 +257,7 @@ class AgentReviewConfigDialog(QDialog):
         if thread is None or thread is not self._probe_thread:
             return
         self._probe_thread = None
+        self.probe_busy_ring.hide()
         self.refresh_detect_btn.setEnabled(True)
         self.test_cli_btn.setEnabled(True)
         if thread.backend is not None:
@@ -243,7 +266,13 @@ class AgentReviewConfigDialog(QDialog):
                 self.probe_result_label.hide()
                 return
             ok, msg = thread.result or (False, thread.failure)
-            self.probe_result_label.setText(("✅ " if ok else "⚠ ") + msg)
+            self._probe_ok = bool(ok)
+            tone = "success" if ok else "warning"
+            prefix = self.tr("连通正常：") if ok else self.tr("检测异常：")
+            self.probe_result_label.setStyleSheet(
+                f"color: {rgba_css(DesignTokens.semantic(tone)['text'])}; font-weight: 500;"
+            )
+            self.probe_result_label.setText(prefix + msg)
             return
         if thread.failure:
             self.env_status_label.setText(self.tr("检测失败：") + thread.failure)

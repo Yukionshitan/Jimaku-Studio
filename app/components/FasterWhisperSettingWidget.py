@@ -254,7 +254,8 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
             # 显示已安装版本
             versions_text = " + ".join(installed_versions)
             program_status = BodyLabel(self.tr(f"已安装版本: {versions_text}"), self)
-            program_status.setStyleSheet("color: green")
+            from app.components.page_style import DesignTokens, rgba_css
+            program_status.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('success')['text'])};")
             layout.addWidget(program_status)
 
             # 添加说明标签
@@ -352,11 +353,18 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
     def _setup_progress_section(self, layout):
         """设置进度显示部分UI"""
         self.progress_bar = ProgressBar(self)
+        from app.components.page_style import DesignTokens, apply_table_polish
+        apply_table_polish(self.model_table)
+        self.model_table.verticalHeader().hide()
         self.progress_label = BodyLabel("", self)
         self.progress_bar.hide()
         self.progress_label.hide()
+        from app.components.page_style import TaskBusyBar
+        self.unzip_busy_bar = TaskBusyBar(self, start=False)
+        self.unzip_busy_bar.hide()
 
         layout.addWidget(self.progress_bar)
+        layout.addWidget(self.unzip_busy_bar)
         layout.addWidget(self.progress_label)
 
     def _populate_model_table(self):
@@ -367,13 +375,16 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
 
     def _add_model_row(self, row, model):
         """添加模型表格行"""
+        from app.components.page_style import DesignTokens
         # 模型名称
         name_item = QTableWidgetItem(model["label"])
         name_item.setTextAlignment(Qt.AlignCenter)
         self.model_table.setItem(row, 0, name_item)
 
         # 大小
-        size_item = QTableWidgetItem(f"{int(model['size'])/1024:.1f} MB")
+        size_mb = int(model["size"]) / 1024.0
+        size_text = f"{size_mb / 1024.0:.2f} GB" if size_mb >= 1024.0 else f"{size_mb:.0f} MB"
+        size_item = QTableWidgetItem(size_text)
         size_item.setTextAlignment(Qt.AlignCenter)
         self.model_table.setItem(row, 1, size_item)
 
@@ -386,7 +397,7 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
             self.tr("已下载") if is_downloaded else self.tr("未下载")
         )
         if is_downloaded:
-            status_item.setForeground(Qt.green)
+            status_item.setForeground(DesignTokens.semantic("success")["text"])
         status_item.setTextAlignment(Qt.AlignCenter)
         self.model_table.setItem(row, 2, status_item)
 
@@ -476,7 +487,9 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
                 self._finish_program_installation()
             else:
                 # GPU 版本需要解压
-                self.progress_label.setText(self.tr("正在解压文件..."))
+                self.progress_bar.hide()
+                self.unzip_busy_bar.show()
+                self.progress_label.setText(self.tr("正在解压文件，请稍候..."))
 
                 # 创建并启动解压线程
                 candidate_dir = Path(BIN_PATH) / f"XXL-r245.4-install-{time.time_ns()}"
@@ -534,8 +547,9 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
         def _on_model_download_finished():
             self._set_all_download_buttons_enabled(True)
             # 更新状态
+            from app.components.page_style import DesignTokens
             status_item = QTableWidgetItem(self.tr("已下载"))
-            status_item.setForeground(Qt.green)
+            status_item.setForeground(DesignTokens.semantic("success")["text"])
             status_item.setTextAlignment(Qt.AlignCenter)
             self.model_table.setItem(row, 2, status_item)
 
@@ -612,6 +626,8 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
 
     def _finish_program_installation(self):
         """完成程序安装"""
+        if hasattr(self, "unzip_busy_bar"):
+            self.unzip_busy_bar.hide()
         if getattr(self, "_pending_program", None):
             cfg.set(cfg.faster_whisper_program, str(self._pending_program))
             self._pending_program = None
@@ -626,6 +642,8 @@ class FasterWhisperDownloadDialog(DownloadDialogBase):
 
     def _on_unzip_error(self, error_msg):
         """处理解压错误"""
+        if hasattr(self, "unzip_busy_bar"):
+            self.unzip_busy_bar.hide()
         InfoBar.error(self.tr("安装失败"), error_msg, duration=3000, parent=self)
         self._cleanup_installation()
 
@@ -642,6 +660,7 @@ class FasterWhisperSettingWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._warned_missing_program = False
         self.setup_ui()
         self._connect_signals()
 
@@ -649,8 +668,11 @@ class FasterWhisperSettingWidget(QWidget):
         super().showEvent(a0)
         try:
             resolve_program(cfg.faster_whisper_program.value, cfg.faster_whisper_device.value)
+            self._warned_missing_program = False
         except EnvironmentError as error:
-            self.show_error_info(str(error))
+            if not self._warned_missing_program:
+                self._warned_missing_program = True
+                self.show_error_info(str(error))
         return
 
     def setup_ui(self):
@@ -664,7 +686,8 @@ class FasterWhisperSettingWidget(QWidget):
         )
 
         self.container = QWidget(self)
-        self.container.setStyleSheet("QWidget{background: transparent}")
+        self.container.setObjectName("FasterWhisperContainer")
+        self.container.setStyleSheet("#FasterWhisperContainer { background: transparent; }")
         self.containerLayout = QVBoxLayout(self.container)
         self.containerLayout.setContentsMargins(0, 0, 0, 0)
 
@@ -677,6 +700,10 @@ class FasterWhisperSettingWidget(QWidget):
             self.tr("指定完整 XXL 安装目录中的程序"),
             "faster-whisper-xxl.exe", self.setting_group,
         )
+        self.program_browse_btn = PushButton(self.tr("浏览"), self.program_card)
+        self.program_browse_btn.clicked.connect(self._browse_program_path)
+        self.program_card.hBoxLayout.addSpacing(8)
+        self.program_card.hBoxLayout.addWidget(self.program_browse_btn, 0, Qt.AlignRight)
         self.preset_card = MyComboBoxSettingCard(
             FIF.SETTING, self.tr("转录预设"),
             self.tr("可选通用或“轻声对白”场景预设，切换前请先下载对应模型"),
@@ -949,6 +976,20 @@ class FasterWhisperSettingWidget(QWidget):
         """VAD过滤开关状态改变时的处理"""
         self.vad_threshold_card.setEnabled(checked)
         self.vad_method_card.setEnabled(checked)
+
+    def _browse_program_path(self):
+        from PyQt5.QtWidgets import QFileDialog
+        current = cfg.faster_whisper_program.value or str(BIN_PATH)
+        start_dir = str(Path(current).parent) if current and Path(current).parent.exists() else str(BIN_PATH)
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("选择 Faster Whisper 可执行程序"),
+            start_dir,
+            self.tr("可执行文件 (*.exe);;所有文件 (*)"),
+        )
+        if file_path:
+            self.program_card.lineEdit.setText(file_path)
+            cfg.set(cfg.faster_whisper_program, file_path)
 
     def _show_model_manager(self):
         """显示模型管理对话框"""

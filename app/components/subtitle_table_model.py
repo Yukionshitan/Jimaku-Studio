@@ -114,64 +114,76 @@ class SubtitleTableDelegate(TableItemDelegate):
 
         if not is_selected:
             if is_pressed:
-                alpha = 10 if dark else 7
+                alpha = 12 if dark else 8
             elif is_hover:
-                alpha = 13 if dark else 10
+                alpha = 15 if dark else 11
             elif is_alternate:
-                alpha = 4 if dark else 4
+                alpha = 9 if dark else 7
             else:
                 alpha = 0
         else:
             if is_pressed:
-                alpha = 16 if dark else 10
+                alpha = 20 if dark else 13
             elif is_hover:
-                alpha = 24 if dark else 18
+                alpha = 28 if dark else 20
             else:
-                alpha = 17 if dark else 13
+                alpha = 22 if dark else 16
 
         cell_bg = index.data(Qt.BackgroundRole)
         if cell_bg is not None:
             painter.setBrush(cell_bg)
             self._drawBackground(painter, bg_opt, index)
             if is_selected or is_hover:
-                overlay_alpha = 14 if is_selected else 8
+                overlay_alpha = 22 if is_selected else 10
                 painter.setBrush(QColor(c, c, c, overlay_alpha))
                 self._drawBackground(painter, bg_opt, index)
         elif alpha > 0:
             painter.setBrush(QColor(c, c, c, alpha))
             self._drawBackground(painter, bg_opt, index)
 
-        # Left 3px semantic bar on column 0 (or clean selection indicator when no semantic state)
+        # Left 3px semantic bar on column 0 (plus crisp selection accent when selected)
         if index.column() == 0 and self.parent().horizontalScrollBar().value() == 0:
             row_tone = index.data(ROLE_ROW_SEMANTIC)
             if row_tone:
                 pal = DesignTokens.semantic(row_tone)
-                inset = 4 if is_selected else 7
+                inset = 3 if is_selected else 7
+                bar_w = 4.0 if is_selected else 3.0
                 bar_rect = QRectF(
-                    bg_opt.rect.left() + 4.0,
+                    bg_opt.rect.left() + 3.5,
                     bg_opt.rect.top() + inset,
-                    3.0,
+                    bar_w,
                     max(8.0, bg_opt.rect.height() - inset * 2.0),
                 )
                 painter.setBrush(pal["bar"])
-                painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+                painter.drawRoundedRect(bar_rect, bar_w / 2.0, bar_w / 2.0)
             elif is_selected:
                 self._drawIndicator(painter, bg_opt, index)
 
         painter.restore()
 
-        # Paint cell text with trailing space reserved for any micro-badge
+        # Paint cell text with dynamic trailing space reserved for any micro-badge
         badge = index.data(ROLE_CELL_BADGE)
         text_opt = QStyleOptionViewItem(option)
         text_opt.rect = option.rect.adjusted(0, self.margin, 0, -self.margin)
         if index.column() == 0:
-            text_opt.rect.adjust(6, 0, -2, 0)
+            text_opt.rect.adjust(7, 0, -2, 0)
         elif index.column() in (2, 3):
-            show_label = badge and (
-                text_opt.rect.width() >= 176
-                or (badge[0] == "neutral" and text_opt.rect.width() >= 70)
-            )
-            right_reserve = 66 if show_label else (20 if badge else 6)
+            if badge:
+                tone, label = badge
+                show_label = (
+                    text_opt.rect.width() >= 176
+                    or (tone == "neutral" and text_opt.rect.width() >= 70)
+                )
+                if show_label:
+                    badge_font = QFont(option.font)
+                    badge_font.setPixelSize(11)
+                    badge_font.setWeight(QFont.DemiBold)
+                    text_w = QFontMetrics(badge_font).horizontalAdvance(label)
+                    right_reserve = int(text_w + 34)
+                else:
+                    right_reserve = 20
+            else:
+                right_reserve = 6
             text_opt.rect.adjust(6, 0, -right_reserve, 0)
 
         # Suppress QStyledItemDelegate default background fill since we painted it above
@@ -498,7 +510,7 @@ class SubtitleTableModel(QAbstractTableModel):
                     self._mono_font = mono_font(12)
                 return self._mono_font
         elif role == Qt.ForegroundRole:
-            if col in (0, 1):
+            if col in (0, 1) or segment.get("review_status") == "ignored":
                 return QBrush(DesignTokens.text_muted())
         elif role == Qt.ToolTipRole:
             if col == 3 and segment.get("review_status") == "ignored":
@@ -522,7 +534,9 @@ class SubtitleTableModel(QAbstractTableModel):
             if col == 2 and segment.get("corrected_text"):
                 return self.tr("翻译采用的校正原文\n") + segment["corrected_text"]
             if col == 3 and segment.get("review_status") == "frozen":
-                return self.tr("已冻结，右键解冻后可重译。") + (segment.get("translation_note") or "")
+                note = (segment.get("translation_note") or "").strip()
+                base = self.tr("已冻结，右键解冻后可重译。")
+                return f"{base}\n{note}" if note else base
             if col == 3 and segment.get("translation_note"):
                 return self.tr("请复核这行译文\n") + segment["translation_note"]
             if col == 3 and segment.get("source_gap_id") and not (segment.get("translated_subtitle") or "").strip():
@@ -555,6 +569,8 @@ class SubtitleTableModel(QAbstractTableModel):
                 return ("warning", self.tr("复核"))
             if col == 3 and segment.get("source_gap_id") and not (segment.get("translated_subtitle") or "").strip():
                 return ("success", self.tr("待译"))
+            if col == 3 and segment.get("review_status") == "frozen":
+                return ("neutral", self.tr("已冻结"))
         elif role == Qt.TextAlignmentRole:
             if col in [0, 1]:
                 return Qt.AlignCenter

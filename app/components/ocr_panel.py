@@ -97,8 +97,11 @@ class OcrPanel(CardWidget):
         self.timer.timeout.connect(self._seek)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
-        scroll = QScrollArea(self)
+        from qfluentwidgets import SingleDirectionScrollArea
+        from app.components.page_style import mono_font
+        scroll = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea {border: none; background: transparent;}")
         scroll.viewport().setAutoFillBackground(False)
         outer.addWidget(scroll)
@@ -126,7 +129,8 @@ class OcrPanel(CardWidget):
         self.position.setRange(0, 0)
         self._resetting = False
         self.position.valueChanged.connect(self._moved)
-        self.time = CaptionLabel("00:00")
+        self.time = CaptionLabel("00:00 / 00:00")
+        self.time.setFont(mono_font(11))
         controls.addWidget(self.position, 1)
         controls.addWidget(self.time)
         left.addLayout(controls)
@@ -159,9 +163,18 @@ class OcrPanel(CardWidget):
         model_row.addWidget(CaptionLabel("本地模型目录"))
         self.path = LineEdit(self)
         self.path.setPlaceholderText("MangaOCR 模型文件夹")
+        self.browse_model_btn = PushButton("浏览", self)
+        self.browse_model_btn.clicked.connect(self._browse_model_dir)
         model_row.addWidget(self.path, 1)
+        model_row.addWidget(self.browse_model_btn)
         layout.addLayout(model_row)
         self.set_media(None)
+
+    def _browse_model_dir(self):
+        from PyQt5.QtWidgets import QFileDialog
+        folder = QFileDialog.getExistingDirectory(self, "选择 MangaOCR 模型文件夹", self.path.text().strip())
+        if folder:
+            self.path.setText(folder)
 
     def _selected(self, box):
         self.custom = box
@@ -179,8 +192,11 @@ class OcrPanel(CardWidget):
             bounds = OcrOptions(region=region).bounds(1280, 720)
             self.preview.box = tuple(v/s for v, s in zip(bounds, (1280, 720, 1280, 720)))
         self.preview.update()
-        self.result.setText("拖动时间条定位，在画面上框选字幕。试识别不会保存文件。"
-                            if region != "legacy" else "经典模式沿用原 720p 左下白描边双行布局，按画面比例缩放。")
+        if not self.media or not getattr(self.media, "width", 0):
+            self.result.setText("请先在上方选择本地视频文件，再拖动时间条预览并框选字幕区域。")
+        else:
+            self.result.setText("拖动时间条定位，在画面上框选字幕。试识别不会保存文件。"
+                                if region != "legacy" else "经典模式沿用原 720p 左下白描边双行布局，按画面比例缩放。")
 
     def settings(self, trial=False):
         region = self.REGIONS[self.region.currentIndex()]
@@ -218,17 +234,27 @@ class OcrPanel(CardWidget):
         self.try_button.setEnabled(bool(getattr(info, "width", 0)))
         self._changed()
 
+    @staticmethod
+    def _fmt_seconds(total_sec: int) -> str:
+        s = max(0, int(total_sec))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
     def _set_time(self):
-        seconds = self.start_ms() // 1000
-        self.time.setText(f"{seconds//60:02d}:{seconds%60:02d}")
+        cur_s = self.start_ms() // 1000
+        dur_s = int(getattr(self.media, "duration_seconds", 0) or 0)
+        if dur_s > 0:
+            self.time.setText(f"{self._fmt_seconds(cur_s)} / {self._fmt_seconds(dur_s)}")
+        else:
+            self.time.setText(self._fmt_seconds(cur_s))
 
     def _moved(self):
         if self._resetting:
             return
         self._set_time()
         self.stop()
-        self.preview.image = QPixmap()
-        self.preview.update()
+        # Keep the previous frame visible while debouncing/decoding to eliminate flicker.
         self.result.setToolTip("")
         self.result.setText("正在读取预览帧…")
         self.timer.start(220)

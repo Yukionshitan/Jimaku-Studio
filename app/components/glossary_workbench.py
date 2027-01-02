@@ -25,7 +25,7 @@ from app.components.glossary_table import (
     RuleTable, dnt_items, glossary_items, invoke_rule, render_dnt_controls, render_glossary_controls, rule_index,
 )
 from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QStandardItem
+from PyQt5.QtGui import QColor, QKeySequence, QStandardItem
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QPushButton,
@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QShortcut,
     QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
@@ -603,17 +604,18 @@ class GlossaryWorkbenchWidget(QWidget):
         gh.moveSection(8, 4)
         self.glossary_table.setColumnWidth(8, 110)
         self._glossary_empty = self._empty_label(self.glossary_table)
-        lay.addWidget(self.glossary_table, 1)
-
-        # Regex validation & live match test bar
-        test_card = SurfaceCard(page, subtle=True, radius=RADIUS_MD)
-        test_lay = QVBoxLayout(test_card)
-        test_lay.setContentsMargins(12, 8, 12, 8)
-        test_lay.setSpacing(6)
-        self.glossary_validation_label = CaptionLabel("", test_card)
+        self.glossary_validation_label = CaptionLabel("", page)
         self.glossary_validation_label.setVisible(False)
         self.glossary_validation_label.setWordWrap(True)
         self.glossary_validation_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(self.glossary_validation_label)
+        lay.addWidget(self.glossary_table, 1)
+
+        # Live match test bar
+        test_card = SurfaceCard(page, subtle=True, radius=RADIUS_MD)
+        test_lay = QVBoxLayout(test_card)
+        test_lay.setContentsMargins(12, 6, 12, 6)
+        test_lay.setSpacing(4)
         test_row = QHBoxLayout()
         test_row.setSpacing(8)
         test_row.addWidget(CaptionLabel(self.tr("命中测试："), test_card))
@@ -632,11 +634,18 @@ class GlossaryWorkbenchWidget(QWidget):
         self.glossary_test_result = CaptionLabel("", test_card)
         self.glossary_test_result.setWordWrap(True)
         self.glossary_test_result.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        test_lay.addWidget(self.glossary_validation_label)
         test_lay.addLayout(test_row)
         test_lay.addWidget(self.glossary_test_result)
         lay.addWidget(test_card)
+
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._save_shortcut.activated.connect(self._on_shortcut_save)
         return page
+
+    def _on_shortcut_save(self):
+        if self.isVisible() and self._ctx is not None:
+            self.save_changes(prompt_retranslate=True)
 
     def _build_dnt_page(self) -> QWidget:
         page = QWidget(self)
@@ -777,7 +786,7 @@ class GlossaryWorkbenchWidget(QWidget):
         self.context_preview_btn.clicked.connect(self.open_prompt_preview)
         self.clear_context_btn = TransparentPushButton(FIF.DELETE, self.tr("清空背景与风格"), page)
         self.clear_context_btn.setFixedHeight(28)
-        self.clear_context_btn.clicked.connect(self._clear_background_and_style)
+        self.clear_context_btn.clicked.connect(self._confirm_clear_background_and_style)
         bg_header.addWidget(self.context_preview_btn)
         bg_header.addWidget(self.clear_context_btn)
 
@@ -1451,12 +1460,14 @@ class GlossaryWorkbenchWidget(QWidget):
                                 for x in (e.source, *e.aliases)],
                        dnt=deepcopy(self._dnt_entries) if self.dnt_enable_check.isChecked() else [])
         self._extract_origin = origin
+        self._extract_kind = "web"
         self._extract_thread = ResearchThread(media, texts, self._current_language, options)
         self._extract_thread.ready.connect(self._on_web_result)
         self._extract_thread.error.connect(self._on_extract_error)
         self._extract_thread.finished.connect(self._on_extract_finished)
         self.extract_now_btn.setEnabled(False)
         self.web_research_btn.setEnabled(False)
+        self.cancel_extract_btn.setText(self.tr("取消调查"))
         self.cancel_extract_btn.setEnabled(True)
         self.extract_status_label.setText("正在核查来源、专名和错听别名…")
         self.glossary_guide_label.hide()
@@ -1515,8 +1526,10 @@ class GlossaryWorkbenchWidget(QWidget):
         dnt_rules = self._dnt_entries if self.dnt_enable_check.isChecked() else ()
         override = self._ctx.auto_glossary_prompt_override if self._ctx else ""
 
+        self._extract_kind = "extract"
         self.extract_now_btn.setEnabled(False)
         self.extract_now_btn.setText(self.tr("提取中…"))
+        self.cancel_extract_btn.setText(self.tr("取消提取"))
         self.cancel_extract_btn.setEnabled(True)
         self.extract_status_label.setText(
             self.tr(f"正在扫描 {len(texts)} 条字幕，提取人名与专有名词…")
@@ -1587,15 +1600,18 @@ class GlossaryWorkbenchWidget(QWidget):
     def _on_extract_error(self, message: str):
         if not self._accept_extraction_update():
             return
-        InfoBar.error(self.tr("提取术语失败"), message, duration=6000, parent=self)
+        title = self.tr("联网调查失败") if getattr(self, "_extract_kind", "extract") == "web" else self.tr("提取术语失败")
+        InfoBar.error(title, message, duration=6000, parent=self)
 
     def _on_extract_finished(self):
         if self.sender() is not self._extract_thread:
             return
         self._extract_thread = None
         self._extract_origin = None
+        self._extract_kind = "extract"
         self.glossary_guide_label.show()
         self.extract_progress_card.hide()
+        self.cancel_extract_btn.setText(self.tr("取消提取"))
         self.extract_now_btn.setEnabled(not self._using_global_scope)
         self.extract_now_btn.setText(self.tr("立即提取"))
         self.web_research_btn.setEnabled(not self._using_global_scope)
@@ -1653,7 +1669,16 @@ class GlossaryWorkbenchWidget(QWidget):
 
     def _export_json_file(self):
         self.commit_rule_editor()
-        if self._ctx is None or not self.stats.validate_all_regexes(all_languages=True)[0]:
+        if self._ctx is None:
+            return
+        ok, err_msg = self.stats.validate_all_regexes(all_languages=True)
+        if not ok:
+            InfoBar.warning(
+                self.tr("无法导出 JSON"),
+                err_msg or self.tr("存在无效的正则表达式，请先修正后再导出。"),
+                duration=5000,
+                parent=self,
+            )
             return
         self._sync_widgets_into_ctx()
         default_name = f"{self._ctx.project_label or 'glossary'}-术语禁翻表.json"
@@ -1668,6 +1693,24 @@ class GlossaryWorkbenchWidget(QWidget):
             InfoBar.success(self.tr("导出成功"), path, duration=3500, parent=self)
         except Exception as exc:
             InfoBar.error(self.tr("导出失败"), str(exc), duration=5000, parent=self)
+
+    def _confirm_clear_background_and_style(self):
+        has_content = any((
+            self.background_edit.toPlainText().strip(),
+            self.style_edit.toPlainText().strip(),
+            self.web_summary.toPlainText().strip(),
+        ))
+        if has_content:
+            ans = QMessageBox.question(
+                self,
+                self.tr("清空背景与风格"),
+                self.tr("确定清空本片背景、翻译风格及联网摘要吗？（保存前可放弃改动）"),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._clear_background_and_style()
 
     def _clear_background_and_style(self):
         self.background_edit.clear()

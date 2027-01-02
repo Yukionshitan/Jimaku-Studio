@@ -7,9 +7,15 @@ from dataclasses import dataclass
 from PyQt5.QtCore import QObject, Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import QDialog, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMessageBox, QShortcut
-from qfluentwidgets import CaptionLabel, ComboBox, LineEdit, InfoBar, PushButton
+from qfluentwidgets import CaptionLabel, CheckBox, ComboBox, LineEdit, InfoBar, PrimaryPushButton, PushButton
 
 from app.common.config import cfg
+from app.components.page_style import (
+    COMPACT_CONTROL_HEIGHT,
+    DesignTokens,
+    apply_fluent_dialog_chrome,
+    rgba_css,
+)
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.task_factory import clean_subtitle_stem
 from app.core.subtitle_processor.semantic_review import semantic_coverage
@@ -24,40 +30,102 @@ class SubtitleFindDialog(QDialog):
         super().__init__(view)
         self.view = view
         self.setWindowTitle(self.tr("查找、替换和定位字幕"))
-        self.setMinimumWidth(400)
         layout = QFormLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
         self.find_text = LineEdit(self)
+        self.find_text.setPlaceholderText(self.tr("输入要查找的原文或译文"))
+        self.find_text.setClearButtonEnabled(True)
         self.replace_text = LineEdit(self)
+        self.replace_text.setPlaceholderText(self.tr("替换内容（可留空以删除匹配文本）"))
+        self.replace_text.setClearButtonEnabled(True)
+
         self.scope = ComboBox(self)
         self.scope.addItem(self.tr("原文和译文"), userData=(2, 3))
         self.scope.addItem(self.tr("仅原文"), userData=(2,))
         self.scope.addItem(self.tr("仅译文"), userData=(3,))
+
+        options_row = QHBoxLayout()
+        options_row.setSpacing(12)
+        self.case_sensitive_checkbox = CheckBox(self.tr("区分大小写"), self)
+        self.regex_checkbox = CheckBox(self.tr("正则表达式"), self)
+        options_row.addWidget(self.case_sensitive_checkbox)
+        options_row.addWidget(self.regex_checkbox)
+        options_row.addStretch(1)
+
         self.jump_text = LineEdit(self)
         self.jump_text.setPlaceholderText(self.tr("行号或时间，例如 120 或 01:02:30.500"))
+        self.jump_text.setClearButtonEnabled(True)
         self.feedback = CaptionLabel("", self)
+        self.feedback.setWordWrap(True)
+
         layout.addRow(self.tr("查找"), self.find_text)
         layout.addRow(self.tr("替换为"), self.replace_text)
         layout.addRow(self.tr("范围"), self.scope)
+        layout.addRow(self.tr("选项"), options_row)
+
         actions = QHBoxLayout()
-        find_button = PushButton(self.tr("找下一处"), self)
-        find_button.clicked.connect(self.find_next)
-        replace_button = PushButton(self.tr("全部替换"), self)
-        replace_button.clicked.connect(self.replace_all)
-        actions.addWidget(find_button)
-        actions.addWidget(replace_button)
+        actions.setSpacing(6)
+        self.find_prev_button = PushButton(self.tr("找上一处"), self)
+        self.find_prev_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.find_prev_button.clicked.connect(self.find_prev)
+        self.find_next_button = PrimaryPushButton(self.tr("找下一处"), self)
+        self.find_next_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.find_next_button.clicked.connect(self.find_next)
+        self.replace_one_button = PushButton(self.tr("替换当前"), self)
+        self.replace_one_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.replace_one_button.clicked.connect(self.replace_current)
+        self.replace_all_button = PushButton(self.tr("全部替换"), self)
+        self.replace_all_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.replace_all_button.clicked.connect(self.replace_all)
+        actions.addWidget(self.find_prev_button)
+        actions.addWidget(self.find_next_button)
+        actions.addWidget(self.replace_one_button)
+        actions.addWidget(self.replace_all_button)
         layout.addRow(actions)
-        locate = PushButton(self.tr("跳转"), self)
-        locate.clicked.connect(self.jump_to)
-        layout.addRow(locate, self.jump_text)
+
+        jump_row = QHBoxLayout()
+        jump_row.setSpacing(6)
+        self.locate_button = PushButton(self.tr("跳转"), self)
+        self.locate_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.locate_button.clicked.connect(self.jump_to)
+        jump_row.addWidget(self.jump_text, 1)
+        jump_row.addWidget(self.locate_button)
+        layout.addRow(self.tr("定位"), jump_row)
         layout.addRow(self.feedback)
+
         self.find_text.returnPressed.connect(self.find_next)
         self.jump_text.returnPressed.connect(self.jump_to)
+        QShortcut(QKeySequence("F3"), self).activated.connect(self.find_next)
+        QShortcut(QKeySequence("Shift+F3"), self).activated.connect(self.find_prev)
 
-    def _matches(self):
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="subtitle_find_dialog",
+            default_size=(460, 260),
+            min_size=(420, 240),
+            extra_qss_fn=lambda: f"QLabel {{ color: {rgba_css(DesignTokens.text_secondary())}; }}",
+        )
+
+    def _compile_pattern(self):
         text = self.find_text.text()
         if not text:
+            return None, ""
+        flags = 0 if self.case_sensitive_checkbox.isChecked() else re.IGNORECASE
+        raw = text if self.regex_checkbox.isChecked() else re.escape(text)
+        try:
+            return re.compile(raw, flags), ""
+        except (re.error, OverflowError, RecursionError) as exc:
+            return None, self.tr("正则表达式无效：{0}").format(exc)
+
+    def _matches(self):
+        pattern, err = self._compile_pattern()
+        if err:
+            self.feedback.setText(err)
             return None, []
-        pattern = re.compile(re.escape(text), re.IGNORECASE)
+        if pattern is None:
+            return None, []
         keys = {2: "original_subtitle", 3: "translated_subtitle"}
         matches = [(row, column) for row, values in enumerate(self.view.model._data.values())
                    for column in self.scope.currentData() if pattern.search(values.get(keys[column]) or "")]
@@ -74,35 +142,94 @@ class SubtitleFindDialog(QDialog):
         table.scrollTo(index)
 
     def find_next(self):
-        _, matches = self._matches()
+        pattern, matches = self._matches()
+        if pattern is None:
+            return
         if not matches:
             self.feedback.setText(self.tr("找不到匹配的字幕"))
             return
         index = self.view.subtitle_table.currentIndex()
         row, column = next((item for item in matches if item > (index.row(), index.column())), matches[0])
         self._select(row, column)
-        self.feedback.setText(self.tr("第 {0} 行 · 共 {1} 处命中").format(row + 1, len(matches)))
+        pos = matches.index((row, column)) + 1
+        self.feedback.setText(self.tr("第 {0} 行 · 第 {1}/{2} 处命中").format(row + 1, pos, len(matches)))
+
+    def find_prev(self):
+        pattern, matches = self._matches()
+        if pattern is None:
+            return
+        if not matches:
+            self.feedback.setText(self.tr("找不到匹配的字幕"))
+            return
+        index = self.view.subtitle_table.currentIndex()
+        prev_items = [item for item in matches if item < (index.row(), index.column())]
+        row, column = prev_items[-1] if prev_items else matches[-1]
+        self._select(row, column)
+        pos = matches.index((row, column)) + 1
+        self.feedback.setText(self.tr("第 {0} 行 · 第 {1}/{2} 处命中").format(row + 1, pos, len(matches)))
+
+    def replace_current(self):
+        if self.view.workspace.is_processing:
+            return
+        pattern, matches = self._matches()
+        if pattern is None:
+            return
+        if not matches:
+            self.feedback.setText(self.tr("找不到匹配的字幕"))
+            return
+        index = self.view.subtitle_table.currentIndex()
+        cur = (index.row(), index.column())
+        if cur not in matches:
+            cur = next((item for item in matches if item >= cur), matches[0])
+            self._select(cur[0], cur[1])
+        row, column = cur
+        field = "original_subtitle" if column == 2 else "translated_subtitle"
+        seg = self.view.model._data.get(str(row + 1))
+        if not seg:
+            return
+        old_val = seg.get(field) or ""
+        repl = self.replace_text.text()
+        try:
+            new_val = pattern.sub(repl, old_val) if self.regex_checkbox.isChecked() else pattern.sub(lambda _m: repl, old_val)
+        except (re.error, IndexError, OverflowError) as exc:
+            self.feedback.setText(self.tr("替换模板无效：{0}").format(exc))
+            return
+        if new_val != old_val:
+            with self.view.edit_service.record_edit():
+                self.view.model.setData(self.view.model.index(row, column), new_val)
+            self.feedback.setText(self.tr("已替换第 {0} 行 · Ctrl+Z 可撤销").format(row + 1))
+        self.find_next()
 
     def replace_all(self):
         pattern, matches = self._matches()
-        if not matches or self.view.workspace.is_processing:
+        if pattern is None or self.view.workspace.is_processing:
             return
+        if not matches:
+            self.feedback.setText(self.tr("找不到匹配的字幕"))
+            return
+        generation = self.view.workspace.project_generation
         ok = QMessageBox.question(
             self, self.tr("全部替换"), self.tr("替换 {0} 个匹配的字幕单元格？").format(len(matches)),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if ok == QMessageBox.Yes:
-            count = self.view.edit_service.replace_subtitle_text(pattern, self.replace_text.text(), self.scope.currentData())
+        if ok == QMessageBox.Yes and generation == self.view.workspace.project_generation:
+            try:
+                count = self.view.edit_service.replace_subtitle_text(
+                    pattern, self.replace_text.text(), self.scope.currentData(), regex=self.regex_checkbox.isChecked()
+                )
+            except (re.error, IndexError, OverflowError) as exc:
+                self.feedback.setText(self.tr("替换模板无效：{0}").format(exc))
+                return
             self.feedback.setText(self.tr("已替换 {0} 处 · Ctrl+Z 可撤销").format(count))
 
     def jump_to(self):
         value = self.jump_text.text().strip()
         rows = list(self.view.model._data.values())
         row = -1
-        if value.isdecimal():
+        if value.isdecimal() and len(value) <= 9:
             row = int(value) - 1
         else:
-            match = re.fullmatch(r"(?:(\d+):)?([0-5]?\d):([0-5]\d)(?:[.,](\d{1,3}))?", value)
+            match = re.fullmatch(r"(?:(\d{1,9}):)?([0-5]?\d):([0-5]\d)(?:[.,](\d{1,3}))?", value)
             if match and rows:
                 hours, minutes, seconds, fraction = match.groups()
                 time_ms = ((int(hours or 0) * 60 + int(minutes)) * 60 + int(seconds)) * 1000
@@ -141,12 +268,25 @@ def bind_subtitle_edit_shortcuts(view):
         if not view.edit_service.undo_last_edit():
             InfoBar.info(view.tr("没有可撤销的字幕修改"), "", duration=1800, parent=view)
 
+    def redo_edit():
+        if view.workspace.is_processing:
+            return
+        view._commit_subtitle_editor()
+        if not view.edit_service.redo_last_edit():
+            InfoBar.info(view.tr("没有可重做的字幕修改"), "", duration=1800, parent=view)
+
     view.find_subtitle_shortcut = QShortcut(QKeySequence.Find, view)
     view.find_subtitle_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
     view.find_subtitle_shortcut.activated.connect(show_find)
     view.undo_subtitle_shortcut = QShortcut(QKeySequence.Undo, view)
     view.undo_subtitle_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
     view.undo_subtitle_shortcut.activated.connect(undo_edit)
+    view.redo_subtitle_shortcut = QShortcut(QKeySequence.Redo, view)
+    view.redo_subtitle_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+    view.redo_subtitle_shortcut.activated.connect(redo_edit)
+    view.redo_alt_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), view)
+    view.redo_alt_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+    view.redo_alt_shortcut.activated.connect(redo_edit)
 
 
 def prompt_shift_subtitle_rows(view, rows):

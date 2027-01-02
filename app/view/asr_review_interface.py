@@ -20,13 +20,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QFont
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtGui import QBrush, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QShortcut,
     QSizePolicy,
     QSplitter,
     QTableWidgetItem,
@@ -72,6 +73,7 @@ from app.components.page_style import (
 )
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
 from app.components.subtitle_table_model import SubtitleTableModel
+from app.components.ui_state import restore_splitter_sizes, save_splitter_sizes
 from app.core.subtitle_processor.review_assistant import (
     comparison_context,
     CATEGORY_ALIGNMENT,
@@ -118,13 +120,19 @@ def _fmt_ms_precise(ms: int) -> str:
 
 
 class _MetricTile(SurfaceCard):
-    """Compact summary tile displaying a single ASR review count."""
+    """Compact summary tile displaying a single ASR review count, optionally clickable to filter."""
 
-    def __init__(self, label: str, tone: str = "neutral", parent=None):
-        super().__init__(parent)
+    clicked = pyqtSignal()
+
+    def __init__(self, label: str, tone: str = "neutral", parent=None, *, clickable: bool = False):
         self._tone = tone
+        self._clickable = clickable
+        self._selected = False
+        super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(68)
+        self.setMinimumHeight(64)
+        if clickable:
+            self.setCursor(Qt.PointingHandCursor)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(2)
@@ -140,6 +148,29 @@ class _MetricTile(SurfaceCard):
 
     def set_value(self, count: int) -> None:
         self.value_label.setText(str(max(0, int(count))))
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != bool(selected):
+            self._selected = bool(selected)
+            self._apply_style()
+
+    def _apply_style(self):
+        if self._selected:
+            pal = DesignTokens.semantic(self._tone if self._tone != "neutral" else "accent")
+            self.setStyleSheet(
+                f"#DesignSurfaceCard {{"
+                f"  background-color: {rgba_css(pal['bg'])};"
+                f"  border: 1.5px solid {rgba_css(pal['border'])};"
+                f"  border-radius: {self._radius}px;"
+                f"}}"
+            )
+            return
+        super()._apply_style()
+
+    def mouseReleaseEvent(self, event):
+        if self._clickable and event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
     def _apply_metric_style(self) -> None:
         self.caption_label.setStyleSheet(f"color: {rgba_css(DesignTokens.text_muted())};")
@@ -187,6 +218,8 @@ class ASRReviewInterface(QWidget):
         )
 
         self._items: List[ReviewQueueItem] = []
+        self._all_active_items: List[ReviewQueueItem] = []
+        self._tile_filter: str = "all"
         self._selected_item: Optional[ReviewQueueItem] = None
         self._auto_fixed_count: int = 0
         self._queue_refresh_pending: bool = False
@@ -222,13 +255,16 @@ class ASRReviewInterface(QWidget):
         self._setup_header_actions()
         self.main_layout.addWidget(self.page_header)
 
-        # Top 3 metric summary tiles: 自动修复 / 建议复核 / 未解决
+        # Top 3 metric summary tiles: 自动修复 / 建议复核 / 未解决 (clickable to filter queue)
         metrics_row = QHBoxLayout()
         metrics_row.setContentsMargins(0, 0, 0, 0)
         metrics_row.setSpacing(10)
-        self.auto_fixed_tile = _MetricTile(self.tr("自动修复"), tone="success", parent=self)
-        self.suggested_review_tile = _MetricTile(self.tr("建议复核"), tone="warning", parent=self)
-        self.unresolved_tile = _MetricTile(self.tr("未解决"), tone="danger", parent=self)
+        self.auto_fixed_tile = _MetricTile(self.tr("自动修复"), tone="success", parent=self, clickable=True)
+        self.auto_fixed_tile.setToolTip(self.tr("已完成自动修复的源文时间轴问题数量；点击显示全部待核查项"))
+        self.suggested_review_tile = _MetricTile(self.tr("建议复核"), tone="warning", parent=self, clickable=True)
+        self.suggested_review_tile.setToolTip(self.tr("有二次候选或中风险提示的项；点击筛选/取消筛选"))
+        self.unresolved_tile = _MetricTile(self.tr("未解决"), tone="danger", parent=self, clickable=True)
+        self.unresolved_tile.setToolTip(self.tr("高风险或暂无自动候选的项；点击筛选/取消筛选"))
         self.auto_fixed_value_label = self.auto_fixed_tile.value_label
         self.suggested_review_value_label = self.suggested_review_tile.value_label
         self.unresolved_value_label = self.unresolved_tile.value_label
@@ -247,6 +283,7 @@ class ASRReviewInterface(QWidget):
             self.tr("智能核查"), self.page_header, FIF.ROBOT
         )
         self.mode_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.mode_button.setToolTip(self.tr("切换转录后的 ASR 自动核查策略（智能核查为推荐默认）"))
         self.mode_menu = RoundMenu(parent=self)
         for mode_key, label in (
             ("fast", self.tr("快速模式（基础检查后自动翻译）")),
@@ -259,31 +296,38 @@ class ASRReviewInterface(QWidget):
         self.mode_button.setMenu(self.mode_menu)
         self.page_header.actions.addWidget(self.mode_button)
 
+        # Retained hidden for backwards compatibility; primary CTA below covers proceeding directly.
         self.skip_to_translation_btn = TransparentPushButton(
             self.tr("跳过核查直接翻译"), self.page_header
         )
         self.skip_to_translation_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        self.page_header.actions.addWidget(self.skip_to_translation_btn)
+        self.skip_to_translation_btn.hide()
 
         # Single solid PrimaryPushButton on this page
         self.proceed_translation_btn = PrimaryPushButton(
             FIF.RIGHT_ARROW, self.tr("进入字幕翻译"), self.page_header
         )
         self.proceed_translation_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.proceed_translation_btn.setToolTip(self.tr("保存源文修改并进入下一步字幕翻译"))
         self.page_header.actions.addWidget(self.proceed_translation_btn)
 
     def _setup_action_bar(self) -> None:
         self.action_bar = QWidget(self)
-        flow = FlowLayout(self.action_bar, needAni=False)
+        flow = FlowLayout(self.action_bar, needAni=False, isTight=True)
         flow.setContentsMargins(0, 0, 0, 0)
         flow.setHorizontalSpacing(8)
         flow.setVerticalSpacing(6)
 
-        self.gap_scan_button = PushButton(FIF.SEARCH, self.tr("扫描漏句"), self.action_bar)
-        self.shadow_audit_button = PushButton(FIF.VIEW, self.tr("异常诊断"), self.action_bar)
+        self.gap_scan_button = PushButton(FIF.SEARCH, self.tr("漏句复查"), self.action_bar)
+        self.gap_scan_button.setToolTip(self.tr("扫描时间轴空档中的人声并进行双模型复听补漏"))
+        self.shadow_audit_button = PushButton(FIF.VIEW, self.tr("异常核查"), self.action_bar)
+        self.shadow_audit_button.setToolTip(self.tr("打开 Shadow ASR 异常诊断报告并检查高风险错听"))
         self.retranscribe_row_btn = PushButton(FIF.MICROPHONE, self.tr("重听当前行"), self.action_bar)
+        self.retranscribe_row_btn.setToolTip(self.tr("对当前选中的源文行进行本地多模型重听识别"))
         self.auto_fix_btn = PushButton(FIF.BROOM, self.tr("修复时间轴重叠"), self.action_bar)
+        self.auto_fix_btn.setToolTip(self.tr("自动修剪重叠或异常起止时间，支持 Ctrl+Z 撤销"))
         self.link_media_btn = TransparentPushButton(FIF.LINK, self.tr("关联原音视频"), self.action_bar)
+        self.link_media_btn.setToolTip(self.tr("为当前字幕手动指定原声媒体文件以便试听与复听"))
 
         for btn in (
             self.gap_scan_button,
@@ -321,6 +365,8 @@ class ASRReviewInterface(QWidget):
         self.queue_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_table.customContextMenuRequested.connect(self._show_queue_context_menu)
+        self.queue_table.installEventFilter(self)
+        self.queue_table.setToolTip(self.tr("Alt+↑/↓ 切换核查项 · 空格或 Alt+P 试听 · Alt+回车采纳候选 · Alt+退格保留原文"))
         self.queue_table.verticalHeader().setVisible(False)
         header = self.queue_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -339,7 +385,9 @@ class ASRReviewInterface(QWidget):
         # Right: Candidate comparison card (non-Japanese-friendly)
         self.detail_scroll = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self.splitter)
         self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.detail_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.detail_scroll.viewport().setAutoFillBackground(False)
 
         self.comparison_card = SurfaceCard(self.detail_scroll)
         card_layout = QVBoxLayout(self.comparison_card)
@@ -359,14 +407,18 @@ class ASRReviewInterface(QWidget):
 
         # Original ASR block
         self.orig_box = QFrame(self.comparison_card)
+        self.orig_box.setObjectName("AsrDetailBox")
+        self.orig_box.setAttribute(Qt.WA_StyledBackground, True)
         orig_layout = QVBoxLayout(self.orig_box)
         orig_layout.setContentsMargins(12, 10, 12, 10)
         orig_layout.setSpacing(4)
         self.orig_title_label = CaptionLabel(self.tr("原始 ASR"), self.orig_box)
         self.orig_asr_label = BodyLabel("—", self.orig_box)
         self.orig_asr_label.setWordWrap(True)
+        self.orig_asr_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.orig_zh_ref_label = CaptionLabel(self.tr("中文参考（临时诊断）：尚未生成"), self.orig_box)
         self.orig_zh_ref_label.setWordWrap(True)
+        self.orig_zh_ref_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         orig_layout.addWidget(self.orig_title_label)
         orig_layout.addWidget(self.orig_asr_label)
         orig_layout.addWidget(self.orig_zh_ref_label)
@@ -374,14 +426,18 @@ class ASRReviewInterface(QWidget):
 
         # Secondary candidate block
         self.cand_box = QFrame(self.comparison_card)
+        self.cand_box.setObjectName("AsrDetailBox")
+        self.cand_box.setAttribute(Qt.WA_StyledBackground, True)
         cand_layout = QVBoxLayout(self.cand_box)
         cand_layout.setContentsMargins(12, 10, 12, 10)
         cand_layout.setSpacing(4)
         self.cand_title_label = CaptionLabel(self.tr("二次识别候选"), self.cand_box)
         self.cand_asr_label = BodyLabel("—", self.cand_box)
         self.cand_asr_label.setWordWrap(True)
+        self.cand_asr_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.cand_zh_ref_label = CaptionLabel(self.tr("中文参考（临时诊断）：尚未生成"), self.cand_box)
         self.cand_zh_ref_label.setWordWrap(True)
+        self.cand_zh_ref_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         cand_layout.addWidget(self.cand_title_label)
         cand_layout.addWidget(self.cand_asr_label)
         cand_layout.addWidget(self.cand_zh_ref_label)
@@ -389,6 +445,8 @@ class ASRReviewInterface(QWidget):
 
         # AI opinion block
         self.opinion_box = QFrame(self.comparison_card)
+        self.opinion_box.setObjectName("AsrDetailBox")
+        self.opinion_box.setAttribute(Qt.WA_StyledBackground, True)
         opinion_layout = QVBoxLayout(self.opinion_box)
         opinion_layout.setContentsMargins(12, 10, 12, 10)
         opinion_layout.setSpacing(4)
@@ -401,19 +459,24 @@ class ASRReviewInterface(QWidget):
             self.opinion_box,
         )
         self.ai_opinion_label.setWordWrap(True)
+        self.ai_opinion_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         opinion_layout.addWidget(self.opinion_title_label)
         opinion_layout.addWidget(self.ai_opinion_label)
         card_layout.addWidget(self.opinion_box)
 
         # Action buttons row
-        btn_row = FlowLayout(needAni=False)
+        btn_row = FlowLayout(needAni=False, isTight=True)
         btn_row.setContentsMargins(0, 4, 0, 0)
         btn_row.setHorizontalSpacing(8)
         btn_row.setVerticalSpacing(6)
-        self.compare_chinese_btn = PushButton(FIF.LANGUAGE, self.tr("AI 中文诊断对比"), self.comparison_card)
-        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听对比"), self.comparison_card)
+        self.compare_chinese_btn = PushButton(FIF.LANGUAGE, self.tr("中文对比"), self.comparison_card)
+        self.compare_chinese_btn.setToolTip(self.tr("调用当前翻译 LLM 生成临时中文诊断对比（不改写字幕与正式缓存）"))
+        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听此段"), self.comparison_card)
+        self.audition_btn.setToolTip(self.tr("播放当前核查项对应时间段的原声（Space / Alt+P，Esc 停止）"))
         self.keep_original_btn = PushButton(FIF.ACCEPT, self.tr("保留原文"), self.comparison_card)
+        self.keep_original_btn.setToolTip(self.tr("保留当前原文并忽略此条提醒（Alt+Backspace）"))
         self.adopt_candidate_btn = PushButton(FIF.EDIT, self.tr("采纳候选"), self.comparison_card)
+        self.adopt_candidate_btn.setToolTip(self.tr("用二次识别候选替换当前原文（Alt+Enter，支持 Ctrl+Z 撤销）"))
         for btn in (
             self.compare_chinese_btn,
             self.audition_btn,
@@ -430,18 +493,26 @@ class ASRReviewInterface(QWidget):
         card_layout.addStretch(1)
 
         self.detail_scroll.setWidget(self.comparison_card)
+        self.comparison_card.setAutoFillBackground(False)
         self.splitter.addWidget(left_panel)
         self.splitter.addWidget(self.detail_scroll)
         self.splitter.setStretchFactor(0, 4)
         self.splitter.setStretchFactor(1, 5)
+        self.splitter.setSizes([380, 520])
+        restore_splitter_sizes("asr_review_splitter", self.splitter)
+        self.splitter.splitterMoved.connect(
+            lambda *_: save_splitter_sizes("asr_review_splitter", self.splitter)
+        )
         self.main_layout.addWidget(self.splitter, 1)
 
     def _apply_theme_style(self) -> None:
         subtle_bg = rgba_css(DesignTokens.surface_subtle())
         border = rgba_css(DesignTokens.border_subtle())
         muted = rgba_css(DesignTokens.text_muted())
+        divider = rgba_css(DesignTokens.divider())
+        self.splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {divider}; }}")
         box_qss = (
-            f"QFrame {{"
+            f"#AsrDetailBox {{"
             f"  background-color: {subtle_bg};"
             f"  border: 1px solid {border};"
             f"  border-radius: {RADIUS_SM}px;"
@@ -458,6 +529,12 @@ class ASRReviewInterface(QWidget):
             self.empty_queue_label,
         ):
             lbl.setStyleSheet(f"color: {muted};")
+        for idx, item in enumerate(self._items):
+            cell = self.queue_table.item(idx, 0)
+            if cell is not None:
+                colors = DesignTokens.semantic(_PRIORITY_TONES.get(item.priority, "neutral"))
+                cell.setForeground(QBrush(colors["text"]))
+                cell.setBackground(QBrush(colors["bg"]))
         self._refresh_badge_style()
 
     def _refresh_badge_style(self) -> None:
@@ -490,6 +567,10 @@ class ASRReviewInterface(QWidget):
         self.queue_table.currentCellChanged.connect(self._on_queue_row_changed)
         self.queue_table.itemSelectionChanged.connect(self._on_queue_selection_changed)
 
+        self.auto_fixed_tile.clicked.connect(lambda: self._set_tile_filter("all"))
+        self.suggested_review_tile.clicked.connect(lambda: self._toggle_tile_filter("suggested"))
+        self.unresolved_tile.clicked.connect(lambda: self._toggle_tile_filter("unresolved"))
+
         self.workspace.project_loaded.connect(self._on_project_loaded)
         self.workspace.project_context_loaded.connect(self._sync_original_audio_checkbox)
         self.audition_controller.use_original_audio_changed.connect(self._sync_original_audio_checkbox)
@@ -500,6 +581,92 @@ class ASRReviewInterface(QWidget):
         self.workspace.source_revisions_changed.connect(self._schedule_or_refresh_queue)
         self.model.modelReset.connect(self._schedule_or_refresh_queue)
         cfg.asr_review_mode.valueChanged.connect(self._sync_mode_label)
+
+        self._setup_shortcuts()
+
+    def _setup_shortcuts(self) -> None:
+        self._audition_shortcut = QShortcut(QKeySequence("Alt+P"), self)
+        self._audition_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._audition_shortcut.activated.connect(self._on_audition_clicked)
+
+        self._stop_audition_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._stop_audition_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._stop_audition_shortcut.activated.connect(self.audition_controller.stop)
+
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._save_shortcut.activated.connect(self._on_shortcut_save)
+
+        self._undo_shortcut = QShortcut(QKeySequence.Undo, self)
+        self._undo_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._undo_shortcut.activated.connect(self._on_shortcut_undo)
+
+        self._redo_shortcut = QShortcut(QKeySequence.Redo, self)
+        self._redo_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._redo_shortcut.activated.connect(self._on_shortcut_redo)
+
+        for key, callback in (
+            ("Alt+Up", lambda: self._step_queue_row(-1)),
+            ("Alt+Down", lambda: self._step_queue_row(1)),
+            ("Alt+Return", self.adopt_selected_candidate),
+            ("Alt+Enter", self.adopt_selected_candidate),
+            ("Alt+Backspace", self.keep_selected_original),
+        ):
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(callback)
+
+    def _on_shortcut_save(self) -> None:
+        if not self.isVisible() or self.is_processing:
+            return
+        if self.workspace.dirty and self.workspace.editing_source_subtitle:
+            if self.save_source_subtitle():
+                InfoBar.success(self.tr("已保存源文"), "", duration=1800, parent=self)
+        elif self.workspace.review_metadata_dirty:
+            if self.save_review_dismissals():
+                InfoBar.success(self.tr("已保存核查状态"), "", duration=1800, parent=self)
+
+    def _on_shortcut_undo(self) -> None:
+        if self.is_processing:
+            return
+        if not self.edit_service.undo_last_edit():
+            InfoBar.info(self.tr("没有可撤销的修改"), "", duration=1800, parent=self)
+
+    def _on_shortcut_redo(self) -> None:
+        if self.is_processing:
+            return
+        redo = getattr(self.edit_service, "redo_last_edit", None)
+        if not callable(redo) or not redo():
+            InfoBar.info(self.tr("没有可重做的修改"), "", duration=1800, parent=self)
+
+    def _step_queue_row(self, step: int) -> None:
+        if self.is_processing or not self._items:
+            return
+        row = (self.queue_table.currentRow() + step) % len(self._items)
+        self.queue_table.setCurrentCell(row, 0)
+        self.queue_table.scrollToItem(self.queue_table.currentItem())
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            obj is getattr(self, "queue_table", None)
+            and event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Space
+            and event.modifiers() == Qt.NoModifier
+            and self._selected_item is not None
+        ):
+            self._on_audition_clicked()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_tile_filter(self, mode: str) -> None:
+        self._set_tile_filter("all" if self._tile_filter == mode else mode)
+
+    def _set_tile_filter(self, mode: str) -> None:
+        self._tile_filter = mode if mode in ("all", "suggested", "unresolved") else "all"
+        self.auto_fixed_tile.set_selected(False)
+        self.suggested_review_tile.set_selected(self._tile_filter == "suggested")
+        self.unresolved_tile.set_selected(self._tile_filter == "unresolved")
+        self._refresh_queue()
 
     # ------------------------------------------------------------------ Workflow & Modes
 
@@ -754,31 +921,45 @@ class ASRReviewInterface(QWidget):
         prev_id = self._selected_item.item_id if self._selected_item else None
         all_source = self.review_service.build_queue(scope="source")
         active = [it for it in all_source if not it.is_dismissed]
-        self._items = active
+        self._all_active_items = active
 
-        suggested = sum(
-            1
-            for it in active
-            if not it.is_verification_region and (self._candidate_text_for(it) or it.priority == PRIORITY_MEDIUM)
-        )
-        unresolved = max(0, len(active) - suggested)
+        def _is_suggested(it: ReviewQueueItem) -> bool:
+            return not it.is_verification_region and bool(
+                self._candidate_text_for(it) or it.priority == PRIORITY_MEDIUM
+            )
+
+        suggested_items = [it for it in active if _is_suggested(it)]
+        unresolved_items = [it for it in active if not _is_suggested(it)]
         self.auto_fixed_tile.set_value(self._auto_fixed_count)
-        self.suggested_review_tile.set_value(suggested)
-        self.unresolved_tile.set_value(unresolved)
+        self.suggested_review_tile.set_value(len(suggested_items))
+        self.unresolved_tile.set_value(len(unresolved_items))
 
+        if self._tile_filter == "suggested":
+            visible = suggested_items
+        elif self._tile_filter == "unresolved":
+            visible = unresolved_items
+        else:
+            visible = active
+        self._items = visible
+
+        time_font = mono_font(11)
         self.queue_table.blockSignals(True)
         self.queue_table.setUpdatesEnabled(False)
         try:
-            self.queue_table.setRowCount(len(active))
+            self.queue_table.setRowCount(len(visible))
             select_row = -1
-            for idx, item in enumerate(active):
+            for idx, item in enumerate(visible):
                 prio_text = PRIORITY_LABELS.get(item.priority, item.priority)
                 prio_item = QTableWidgetItem(prio_text)
                 colors = DesignTokens.semantic(_PRIORITY_TONES.get(item.priority, "neutral"))
                 prio_item.setForeground(QBrush(colors["text"]))
                 prio_item.setBackground(QBrush(colors["bg"]))
-                span_item = QTableWidgetItem(f"{_fmt_ms_precise(item.start_ms)[:8]}")
+                span_text = _fmt_ms_precise(item.start_ms)
+                span_item = QTableWidgetItem(span_text)
+                span_item.setFont(time_font)
+                span_item.setToolTip(f"{_fmt_ms_precise(item.start_ms)} → {_fmt_ms_precise(item.end_ms)}")
                 title_item = QTableWidgetItem(item.title)
+                title_item.setToolTip(item.title)
                 self.queue_table.setItem(idx, 0, prio_item)
                 self.queue_table.setItem(idx, 1, span_item)
                 self.queue_table.setItem(idx, 2, title_item)
@@ -788,11 +969,15 @@ class ASRReviewInterface(QWidget):
             self.queue_table.setUpdatesEnabled(True)
             self.queue_table.blockSignals(False)
 
-        self.empty_queue_label.setVisible(len(active) == 0)
-        if active:
+        if not visible and active and self._tile_filter != "all":
+            self.empty_queue_label.setText(self.tr("当前筛选分类下暂无项目，点击上方卡片可返回全部。"))
+        else:
+            self.empty_queue_label.setText(self.tr("当前未发现待处理的 ASR 源文异常，可直接进入字幕翻译。"))
+        self.empty_queue_label.setVisible(len(visible) == 0)
+        if visible:
             target = select_row if select_row >= 0 else 0
             self.queue_table.setCurrentCell(target, 0)
-            self._render_item(active[target])
+            self._render_item(visible[target])
         else:
             self._selected_item = None
             self._render_empty_detail()
@@ -1130,6 +1315,12 @@ class ASRReviewInterface(QWidget):
             (item.dismissal_key or item.item_id for item in selected),
             gaps=((item.gap_id, item.raw_ref) for item in selected if item.source == "gap" and item.gap_id),
         )
+        InfoBar.success(
+            self.tr("已保留原文"),
+            self.tr("已忽略 {0} 条核查提醒").format(len(selected)),
+            duration=1800,
+            parent=self,
+        )
         return True
 
     def adopt_selected_candidate(self) -> bool:
@@ -1137,35 +1328,44 @@ class ASRReviewInterface(QWidget):
         selected = self._selected_queue_items()
         if self.is_processing or not selected:
             return False
-        adopted_any = False
+        adopted_count = 0
         dismiss_keys: List[str] = []
-        for item in selected:
-            cand_text = self._candidate_text_for(item)
-            if not cand_text:
-                continue
-            if item.source == "gap":
-                if not self._can_adopt_gap(item):
+        has_gap = any(item.source == "gap" and self._can_adopt_gap(item) for item in selected)
+        with self.edit_service.record_edit(structural=has_gap):
+            for item in selected:
+                cand_text = self._candidate_text_for(item)
+                if not cand_text:
                     continue
-                self.review_service.accept_gap_cue(
-                    cue=item.raw_ref,
-                    text=cand_text,
-                    start_ms=item.start_ms,
-                    end_ms=item.end_ms,
-                    gap_id=item.gap_id,
-                )
-                dismiss_keys.append(item.dismissal_key or item.item_id)
-                adopted_any = True
-                continue
-            live_row = self._resolve_live_row(item)
-            if live_row < 0:
-                continue
-            if self.edit_service.update_original(live_row, cand_text):
-                dismiss_keys.append(item.dismissal_key or item.item_id)
-                adopted_any = True
-        if dismiss_keys:
-            self.review_service.dismiss_review_items(dismiss_keys)
+                if item.source == "gap":
+                    if not self._can_adopt_gap(item):
+                        continue
+                    self.review_service.accept_gap_cue(
+                        cue=item.raw_ref,
+                        text=cand_text,
+                        start_ms=item.start_ms,
+                        end_ms=item.end_ms,
+                        gap_id=item.gap_id,
+                    )
+                    dismiss_keys.append(item.dismissal_key or item.item_id)
+                    adopted_count += 1
+                    continue
+                live_row = self._resolve_live_row(item)
+                if live_row < 0:
+                    continue
+                if self.edit_service.update_original(live_row, cand_text):
+                    dismiss_keys.append(item.dismissal_key or item.item_id)
+                    adopted_count += 1
+            if dismiss_keys:
+                self.review_service.dismiss_review_items(dismiss_keys)
         self._refresh_queue()
-        return adopted_any
+        if adopted_count:
+            InfoBar.success(
+                self.tr("已采纳候选"),
+                self.tr("已更新 {0} 条原文 · Ctrl+Z 可撤销").format(adopted_count),
+                duration=2000,
+                parent=self,
+            )
+        return adopted_count > 0
 
     def _context_neighbors(self, item: ReviewQueueItem):
         context = comparison_context(self.model._data, item)
@@ -1262,6 +1462,7 @@ class ASRReviewInterface(QWidget):
         self.ai_opinion_label.setText(self.tr("临时中文诊断生成失败：") + str(err))
 
     def closeEvent(self, event) -> None:
+        save_splitter_sizes("asr_review_splitter", self.splitter)
         self._shadow_jobs.stop()
         self.stop_audition()
         self._cancel_compare_worker()

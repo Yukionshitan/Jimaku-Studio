@@ -261,10 +261,10 @@ class WhisperCppDownloadDialog(DownloadDialogBase):
         has_program, installed_versions = check_whisper_cpp_exists()
 
         if has_program:
-            # 显示已安装版本
-            versions_text = " + ".join(installed_versions)
-            program_status = BodyLabel(self.tr(f"已安装版本: {versions_text}"), self)
-            program_status.setStyleSheet("color: green")
+            from app.components.page_style import DesignTokens, rgba_css
+            versions_text = " + ".join(installed_versions) if installed_versions else self.tr("已内置运行时")
+            program_status = BodyLabel(self.tr("程序状态：{0}").format(versions_text), self)
+            program_status.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('success')['text'])};")
             layout.addWidget(program_status)
         else:
             desc_label = BodyLabel(self.tr("未下载 WhisperCpp 程序"), self)
@@ -290,7 +290,10 @@ class WhisperCppDownloadDialog(DownloadDialogBase):
         layout.addSpacing(8)
 
         # 模型表格
+        from app.components.page_style import apply_table_polish
         self.model_table = self._create_model_table()
+        apply_table_polish(self.model_table)
+        self.model_table.verticalHeader().hide()
         self._populate_model_table()
         layout.addWidget(self.model_table)
 
@@ -361,12 +364,13 @@ class WhisperCppDownloadDialog(DownloadDialogBase):
         self.model_table.setItem(row, 1, size_item)
 
         # 状态
+        from app.components.page_style import DesignTokens
         model_bin_path = os.path.join(MODEL_PATH, model["value"])
         status_item = QTableWidgetItem(
             self.tr("已下载") if os.path.exists(model_bin_path) else self.tr("未下载")
         )
         if os.path.exists(model_bin_path):
-            status_item.setForeground(Qt.green)
+            status_item.setForeground(DesignTokens.semantic("success")["text"])
         status_item.setTextAlignment(Qt.AlignCenter)
         self.model_table.setItem(row, 2, status_item)
 
@@ -419,8 +423,9 @@ class WhisperCppDownloadDialog(DownloadDialogBase):
         def _on_model_download_finished():
             self._set_all_download_buttons_enabled(True)
             # 更新状态
+            from app.components.page_style import DesignTokens
             status_item = QTableWidgetItem(self.tr("已下载"))
-            status_item.setForeground(Qt.green)
+            status_item.setForeground(DesignTokens.semantic("success")["text"])
             status_item.setTextAlignment(Qt.AlignCenter)
             self.model_table.setItem(row, 2, status_item)
 
@@ -513,12 +518,13 @@ class WhisperCppSettingWidget(QWidget):
         )
 
         self.container = QWidget(self)
-        self.container.setStyleSheet("QWidget{background: transparent}")
+        self.container.setObjectName("WhisperCppContainer")
+        self.container.setStyleSheet("#WhisperCppContainer { background: transparent; }")
         self.containerLayout = QVBoxLayout(self.container)
         self.containerLayout.setContentsMargins(0, 0, 0, 0)
 
         self.setting_group = SettingCardGroup(
-            self.tr("Whisper CPP 设置（不稳定 🤔）"), self
+            self.tr("Whisper CPP 设置（实验性）"), self
         )
 
         # 模型选择
@@ -541,6 +547,9 @@ class WhisperCppSettingWidget(QWidget):
             if model_config and (MODEL_PATH / model_config["value"]).exists():
                 continue
             self.model_card.comboBox.removeItem(i)
+
+        if self.model_card.comboBox.count() == 0:
+            self.model_card.comboBox.setPlaceholderText(self.tr("请先在下方「模型管理」下载模型"))
 
         # 语言选择
         self.language_card = ComboBoxSettingCard(
@@ -590,6 +599,13 @@ class WhisperCppSettingWidget(QWidget):
 
     def show_download_dialog(self):
         """显示下载对话框"""
+        existing = getattr(self, "_download_dialog", None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
         download_dialog = WhisperCppDownloadDialog(self.window(), self)
+        self._download_dialog = download_dialog
+        download_dialog.finished.connect(lambda *_: setattr(self, "_download_dialog", None))
         download_dialog.finished.connect(download_dialog.deleteLater)
         download_dialog.show()

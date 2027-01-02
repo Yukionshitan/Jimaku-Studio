@@ -104,7 +104,13 @@ class HallucinationRecordsDialog(MessageBoxBase):
         self.current_decisions = []
         if not self.reports or index < 0:
             self.summary.setText(self.tr("暂无检查记录。完成一次新的 Faster Whisper 转录后可在这里查看。"))
+            self.report_combo.hide()
+            self.table.hide()
+            self.details.hide()
             return
+        self.report_combo.show()
+        self.table.show()
+        self.details.show()
         self.current_report = self.reports[index]
         report = self.current_report
         self.current_decisions = report.get("decisions", [])
@@ -158,6 +164,12 @@ class HallucinationRecordsDialog(MessageBoxBase):
             verification_line = f"复转写候选：{evidence['retry_text']}\n"
         refiner = self.current_report.get("refiner_version", "")
         refiner_text = f"；断句重整：{refiner}" if refiner else ""
+        phrase_versions = self.current_report.get("phrase_versions") or {}
+        phrase_text = (
+            "、".join(f"{lang}:{ver}" for lang, ver in phrase_versions.items())
+            if isinstance(phrase_versions, dict) and phrase_versions
+            else "无"
+        )
         self.details.setPlainText(
             f"判断依据：{REASONS.get(decision.get('reason'), decision.get('reason', ''))}\n"
             f"{verification_line}"
@@ -172,7 +184,7 @@ class HallucinationRecordsDialog(MessageBoxBase):
             f"压缩比：{number('compression_ratio')}；重复次数：{evidence.get('repetition_count', 1)}\n"
             f"匹配原字幕 {decision.get('matched_cues', 0)} 条，未匹配 {decision.get('unmatched_cues', 0)} 条，"
             f"回填 {decision.get('replacement_cues', 0)} 条\n"
-            f"规则：{self.current_report.get('rule_version', '')}{refiner_text}；短语表：{self.current_report.get('phrase_versions', {})}"
+            f"规则：{self.current_report.get('rule_version', '')}{refiner_text}；短语表：{phrase_text}"
         )
 
 
@@ -271,6 +283,7 @@ class HallucinationSettingGroup(SettingCardGroup):
         self.advanced.setEnabled(enabled)
         for name, card in self.controls.items():
             card.setEnabled(enabled)
+        self.reset_card.setEnabled(enabled)
         for name in ("tail_window_seconds", "tail_gap_seconds"):
             self.controls[name].setEnabled(enabled and cfg.hallucination_tail_relaxation.value)
         for name in ("compression_ratio_threshold", "repeat_min_count"):

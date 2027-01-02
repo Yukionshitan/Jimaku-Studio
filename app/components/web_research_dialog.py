@@ -4,12 +4,21 @@ from urllib.parse import urlsplit
 
 from PyQt5.QtCore import Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtWidgets import QFormLayout, QLineEdit, QListWidget, QListWidgetItem
-from qfluentwidgets import (CaptionLabel, CheckBox, ComboBox, LineEdit, MessageBoxBase,
-                            StrongBodyLabel, TextEdit)
+from PyQt5.QtWidgets import QFormLayout, QHBoxLayout, QListWidget, QListWidgetItem
+from qfluentwidgets import (
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    MessageBoxBase,
+    PasswordLineEdit,
+    StrongBodyLabel,
+    TextEdit,
+    TransparentPushButton,
+)
 
 from app.common.config import cfg
-from app.components.page_style import DesignTokens, rgba_css
+from app.components.page_style import DesignTokens, _connect_theme_listener, rgba_css
 from app.core.subtitle_processor.web_research import clean_media_title, trust_candidates
 from app.core.subtitle_processor.web_search_providers import SearchSettings, http_url
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
@@ -22,14 +31,19 @@ def open_source(url):
 
 def _source_list(parent):
     items = QListWidget(parent)
-    items.setStyleSheet(
-        f"QListWidget {{ color: {DesignTokens.text_primary().name()};"
-        f" background: {rgba_css(DesignTokens.surface_card())};"
-        f" border: 1px solid {rgba_css(DesignTokens.border_subtle())}; border-radius: 6px; }}"
-        "QListWidget::item { padding: 4px; }"
-        f"QListWidget::item:selected {{ background: {rgba_css(DesignTokens.surface_hover())};"
-        f" color: {DesignTokens.text_primary().name()}; }}"
-    )
+
+    def _apply():
+        items.setStyleSheet(
+            f"QListWidget {{ color: {DesignTokens.text_primary().name()};"
+            f" background: {rgba_css(DesignTokens.surface_card())};"
+            f" border: 1px solid {rgba_css(DesignTokens.border_subtle())}; border-radius: 6px; }}"
+            "QListWidget::item { padding: 4px; }"
+            f"QListWidget::item:selected {{ background: {rgba_css(DesignTokens.surface_hover())};"
+            f" color: {DesignTokens.text_primary().name()}; }}"
+        )
+
+    _apply()
+    _connect_theme_listener(items, _apply)
     return items
 
 
@@ -44,29 +58,47 @@ class WebSettingsDialog(MessageBoxBase):
         self.providers = ["manual", "searxng", "tavily", "brave"]
         self.provider = ComboBox(self)
         self.provider.addItems(["仅手动粘贴网址", "SearXNG", "Tavily", "Brave Search"])
-        self.provider.setCurrentIndex(self.providers.index(cfg.web_search_provider.value))
+        cur_provider = str(cfg.web_search_provider.value or "manual")
+        self.provider.setCurrentIndex(
+            self.providers.index(cur_provider) if cur_provider in self.providers else 0
+        )
         form.addRow("搜索服务", self.provider)
         self.fields = []
-        for label, item in [("SearXNG 公网地址", cfg.web_searxng_endpoint),
-                            ("Tavily API Key", cfg.web_tavily_key), ("Brave API Key", cfg.web_brave_key),
-                            ("额外可信官网域名", cfg.web_official_domains)]:
-            edit = LineEdit(self)
+        self._provider_rows = {}
+        for key, label, item in [
+            ("searxng", "SearXNG 公网地址", cfg.web_searxng_endpoint),
+            ("tavily", "Tavily API Key", cfg.web_tavily_key),
+            ("brave", "Brave API Key", cfg.web_brave_key),
+            ("domains", "额外可信官网域名", cfg.web_official_domains),
+        ]:
+            edit = PasswordLineEdit(self) if "Key" in label else LineEdit(self)
             edit.setText(item.value)
-            if "Key" in label:
-                edit.setEchoMode(QLineEdit.Password)
             if item is cfg.web_official_domains:
                 edit.setPlaceholderText("仅填写你信任的域名，多个用逗号分隔")
-            form.addRow(label, edit)
+            row_label = CaptionLabel(label, self)
+            form.addRow(row_label, edit)
             self.fields.append((item, edit))
+            self._provider_rows[key] = (row_label, edit)
         self.viewLayout.addLayout(form)
         hint = CaptionLabel("自动调查会向搜索服务发送清洗后的标题和少量查询词，将网页摘录、项目背景与字幕例句"
                             "发送给当前翻译模型，可能产生费用。手动网址模式不使用搜索服务。"
                             "密钥随本机配置保存，可信域名包含其子域名。", self)
         hint.setWordWrap(True)
-        hint.setFixedWidth(460)
+        hint.setMinimumWidth(360)
+        hint.setMaximumWidth(480)
         self.viewLayout.addWidget(hint)
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
+        self.provider.currentIndexChanged.connect(self._sync_provider_fields)
+        self._sync_provider_fields()
+
+    def _sync_provider_fields(self, *_):
+        active = self.providers[self.provider.currentIndex()]
+        for key in ("searxng", "tavily", "brave"):
+            lbl, edit = self._provider_rows[key]
+            show = active == key
+            lbl.setVisible(show)
+            edit.setVisible(show)
 
     def validate(self):
         cfg.set(cfg.web_search_provider, self.providers[self.provider.currentIndex()])
@@ -85,18 +117,23 @@ class QueryDialog(MessageBoxBase):
         self.keyword.setPlaceholderText("补充关键词，可留空")
         self.keyword.setText(keyword)
         self.urls = TextEdit(self)
-        self.urls.setFixedSize(480, 110)
+        self.urls.setMinimumSize(360, 96)
+        self.urls.setMaximumHeight(130)
         self.urls.setPlaceholderText("粘贴节目或产品页网址，每行一个，最多 5 个。填写后只读取这些页面。")
+        self.validation_label = CaptionLabel("", self)
+        self.validation_label.setWordWrap(True)
+        self.validation_label.hide()
         self.trusted = CheckBox("我已核实以上网址是本片官网，仅本次信任", self)
         hint = CaptionLabel("", self)
         hint.setTextFormat(Qt.PlainText)
         hint.setWordWrap(True)
-        hint.setFixedWidth(480)
+        hint.setMinimumWidth(360)
         hint.setText(("搜索服务将收到标题和查询词。当前标题为 " + clean_media_title(media)
                       if self.settings.searchable else "尚未配置搜索服务，请粘贴网页链接，或前往设置中的「联网术语调查」。")
                      + "\n将向当前翻译模型发送网页摘录、项目背景和字幕例句。")
-        for widget in (hint, self.keyword, self.urls, self.trusted):
+        for widget in (hint, self.keyword, self.urls, self.validation_label, self.trusted):
             self.viewLayout.addWidget(widget)
+        self.widget.setMinimumWidth(min(520, max(400, parent.width() - 48)) if parent else 480)
         self.yesButton.setText("开始核查")
         self.cancelButton.setText("取消")
         self.urls.textChanged.connect(self._check)
@@ -104,8 +141,24 @@ class QueryDialog(MessageBoxBase):
 
     def _check(self):
         self.links = tuple(x.strip() for x in self.urls.toPlainText().splitlines() if x.strip())
-        self.yesButton.setEnabled(bool(self.links or self.settings.searchable)
-                                  and len(self.links) <= 5 and all(http_url(x) for x in self.links))
+        self.trusted.setEnabled(bool(self.links))
+        if not self.links:
+            self.trusted.setChecked(False)
+        invalid = [x for x in self.links if not http_url(x)]
+        error = ""
+        if len(self.links) > 5:
+            error = f"最多填写 5 个网页链接（当前 {len(self.links)} 个）。"
+        elif invalid:
+            error = f"存在无效的 HTTP/HTTPS 链接：{invalid[0]}"
+        elif not self.links and not self.settings.searchable:
+            error = "请至少粘贴一个有效网址，或先在设置中配置搜索服务。"
+        if error:
+            self.validation_label.setText(error)
+            self.validation_label.setStyleSheet(f"color: {rgba_css(DesignTokens.semantic('warning')['text'])};")
+            self.validation_label.show()
+        else:
+            self.validation_label.hide()
+        self.yesButton.setEnabled(not error)
 
     def options(self):
         settings = self.settings
@@ -120,10 +173,28 @@ class ResultDialog(MessageBoxBase):
         super().__init__(parent)
         self.result = result
         self.viewLayout.addWidget(StrongBodyLabel("核查结果", self))
-        hint = CaptionLabel("勾选要加入的词。待确认项默认停用，勾选后视为人工确认。双击词条查看来源。", self)
+        hint = CaptionLabel(
+            "勾选「联网核实」以启用加入，「待确认」勾选后视为人工确认，未勾选的待确认项将以停用草稿保留。双击词条查看来源。",
+            self,
+        )
+        hint.setWordWrap(True)
         self.viewLayout.addWidget(hint)
+        if result.entries:
+            sel_row = QHBoxLayout()
+            sel_row.setContentsMargins(0, 0, 0, 0)
+            sel_row.setSpacing(6)
+            sel_all = TransparentPushButton("全选", self)
+            sel_none = TransparentPushButton("全不选", self)
+            sel_all.setFixedHeight(26)
+            sel_none.setFixedHeight(26)
+            sel_all.clicked.connect(lambda: self._set_all_checked(True))
+            sel_none.clicked.connect(lambda: self._set_all_checked(False))
+            sel_row.addWidget(sel_all)
+            sel_row.addWidget(sel_none)
+            sel_row.addStretch(1)
+            self.viewLayout.addLayout(sel_row)
         self.items = _source_list(self)
-        self.items.setMinimumWidth(540)
+        self.items.setMinimumWidth(min(540, max(400, parent.width() - 60)) if parent else 540)
         self.items.setWordWrap(True)
         for e in result.entries:
             forms = "  ←  " + " / ".join(e.aliases) if e.aliases else ""
@@ -161,16 +232,23 @@ class ResultDialog(MessageBoxBase):
                 item.setData(Qt.UserRole, (host, url))
                 item.setToolTip(url)
             self.domain_items.itemDoubleClicked.connect(lambda item: open_source(item.data(Qt.UserRole)[1]))
-            self.domain_items.setFixedHeight(min(3, len(candidates)) * self.domain_items.sizeHintForRow(0) + 8)
+            row_h = max(28, self.domain_items.sizeHintForRow(0))
+            self.domain_items.setFixedHeight(min(3, len(candidates)) * row_h + 10)
             self.viewLayout.addWidget(self.domain_items)
         else:
             self.domain_items.hide()
-        reserved = 210 + (180 if result.background or result.cast_pairs else 0)
+        reserved = 220 + (180 if result.background or result.cast_pairs else 0)
         if candidates:
             reserved += self.domain_items.height() + 50
-        self.items.setFixedHeight(max(88, min(208, parent.height() - reserved)))
+        parent_h = parent.height() if parent is not None else 720
+        self.items.setFixedHeight(max(96, min(320, parent_h - reserved)))
         self.yesButton.setText(("保存并查看受影响行" if save else "加入术语草稿") if result else "保存可信域名")
         self.cancelButton.setText("取消")
+
+    def _set_all_checked(self, checked: bool):
+        state = Qt.Checked if checked else Qt.Unchecked
+        for i in range(self.items.count()):
+            self.items.item(i).setCheckState(state)
 
     def validate(self):
         domains = list(SearchSettings.configured().domains)
@@ -216,4 +294,6 @@ class ResearchThread(CancellableThread):
                 self.ready.emit(result)
         except Exception as exc:
             if not self.cancel_token.event.is_set():
-                self.error.emit(f"联网核查失败（{type(exc).__name__}），请检查网络和模型设置。")
+                detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+                tail = f"：{detail[:140]}" if detail else ""
+                self.error.emit(f"联网核查失败（{type(exc).__name__}{tail}），请检查网络和模型设置。")

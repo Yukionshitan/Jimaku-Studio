@@ -693,9 +693,6 @@ class SubtitleRowActions(QObject):
         if not rows:
             return
         menu = RoundMenu(parent=self.view)
-        shift_action = Action(FIF.HISTORY, self.view.tr("平移选中行时间轴"))
-        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self.view, rows))
-        menu.addAction(shift_action)
         has_corrected = any(self.model._data.get(str(r + 1), {}).get("corrected_text") for r in rows)
         has_note = any(self.model._data.get(str(r + 1), {}).get("translation_note") for r in rows)
 
@@ -708,18 +705,18 @@ class SubtitleRowActions(QObject):
         mp_act.triggered.connect(lambda: self.view.retranscribe_selected_rows(rows, multipass_mode=True, auto_chinese_gloss=False))
         menu.addAction(mp_act)
 
+        rt_act = Action(FIF.SYNC, self.view.tr("重新翻译选中行"))
+        rt_act.setShortcut("Ctrl+R")
+        rt_act.triggered.connect(lambda: self.view.retranslate_selected_rows(rows))
+        menu.addAction(rt_act)
+        self.view._add_reopen_action(menu, rows)
+
         link_act = Action(FIF.FOLDER, self.view.tr("关联原音视频"))
         link_act.setEnabled(bool(self.workspace.subtitle_path))
         link_act.triggered.connect(self.view._link_audition_media)
         menu.addAction(link_act)
 
         menu.addSeparator()
-
-        rt_act = Action(FIF.SYNC, self.view.tr("重新翻译选中行"))
-        rt_act.setShortcut("Ctrl+R")
-        rt_act.triggered.connect(lambda: self.view.retranslate_selected_rows(rows))
-        menu.addAction(rt_act)
-        self.view._add_reopen_action(menu, rows)
 
         add_glossary_act = Action(FIF.DICTIONARY_ADD, self.view.tr("添加到术语表…"))
         add_glossary_act.setEnabled(bool(self.workspace.subtitle_path))
@@ -772,6 +769,10 @@ class SubtitleRowActions(QObject):
         merge_act.setEnabled(len(rows) > 1)
         merge_act.triggered.connect(lambda: self.merge_selected_rows(rows))
         menu.addAction(merge_act)
+
+        shift_action = Action(FIF.HISTORY, self.view.tr("平移选中行时间轴…"))
+        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self.view, rows))
+        menu.addAction(shift_action)
 
         ins_act = Action(FIF.ADD, self.view.tr("在下方插入空行"))
         ins_act.triggered.connect(lambda: self.insert_row_below(rows[-1]))

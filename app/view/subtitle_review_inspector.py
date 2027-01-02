@@ -305,7 +305,7 @@ class ReviewInspector(QObject):
                 fold_hint += " · 未复听空档见「漏句候选」"
             tier_counts = summarize_review_tiers(active_items)
             tier_hint = (
-                f"（🔴 {tier_counts[TIER_MUST_FIX]} · 🟠 {tier_counts[TIER_SUGGEST_REVIEW]} · 🟢 {tier_counts[TIER_INFO]}）"
+                f"（必看 {tier_counts[TIER_MUST_FIX]} · 建议 {tier_counts[TIER_SUGGEST_REVIEW]} · 参考 {tier_counts[TIER_INFO]}）"
             )
             self.view.queue_summary_label.setText(
                 self.view.tr(f"待核查 {len(active_items)} 项 {tier_hint}{fold_hint}")
@@ -776,7 +776,7 @@ class ReviewInspector(QObject):
             has_two = bool(item.candidate_a_text and item.candidate_b_text and item.candidate_a_text != item.candidate_b_text)
             if has_two:
                 self.view.compare_result_label.setText(
-                    self.view.tr("检测到两版不同原文，点击「用中文对比」可结合前后中文剧情查看两版大概意思与倾向建议。")
+                    self.view.tr("检测到两版不同原文，点击「中文对比」可结合前后中文剧情查看两版大概意思与倾向建议。")
                 )
             elif item.official_text or item.candidate_a_text or item.candidate_b_text:
                 self.view.compare_result_label.setText(

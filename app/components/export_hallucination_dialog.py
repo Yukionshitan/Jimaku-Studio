@@ -1,15 +1,24 @@
 """A short, explicit decision list for likely ASR hallucinations before publication."""
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QKeySequence
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QPlainTextEdit,
-    QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QShortcut,
+    QSplitter, QTableWidgetItem, QVBoxLayout,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, FluentIcon as FIF, PrimaryPushButton, PushButton,
-    SubtitleLabel, TableWidget, isDarkTheme,
+    BodyLabel, CaptionLabel, FluentIcon as FIF, PlainTextEdit, PrimaryPushButton,
+    PushButton, SubtitleLabel, TableWidget, TransparentPushButton, isDarkTheme,
 )
 
+from app.components.page_style import (
+    DesignTokens,
+    RADIUS_MD,
+    _connect_theme_listener,
+    apply_fluent_dialog_chrome,
+    apply_table_polish,
+    mono_font,
+    rgba_css,
+)
 from app.core.bk_asr.row_retranscriber import RELISTEN_DISPLAY_MODES, relisten_span_key
 
 
@@ -47,38 +56,42 @@ class ExportHallucinationDialog(QDialog):
         self.risks = risks
         self.actions = ["待决定"] * len(risks)
         self.setWindowTitle("导出前核查 · 疑似幻觉")
-        self.resize(1000, 590)
-        self.setMinimumSize(700, 470)
-        self.setStyleSheet("QDialog { background: #202020; }" if isDarkTheme()
-                           else "QDialog { background: #f8f9fb; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(10)
         layout.addWidget(SubtitleLabel(f"有 {len(risks)} 行疑似幻觉待确认", self))
-        hint = BodyLabel("核对高风险套话、静音误识、异常复读和连续错听。可按 Ctrl 或 Shift 多选。", self)
+        hint = BodyLabel("核对高风险套话、静音误识、异常复读和连续错听。可按 Ctrl/Shift 多选，快捷键：Alt+P 试听 · K 保留 · D 删除 · R 重识。", self)
         hint.setWordWrap(True)
         layout.addWidget(hint)
         tools = QHBoxLayout()
         self.keep = PushButton("保留选中", self)
         self.remove = PushButton("删除选中", self)
         self.retry = PushButton("重新识别选中", self)
+        self.reset_action_btn = TransparentPushButton("重置待决定", self)
         self.rest = PushButton("其余全部保留", self)
         self.listen = PushButton(FIF.VOLUME, "试听当前行", self)
+        self.stop_listen = TransparentPushButton(FIF.PAUSE, "停止试听", self)
         self.select_group = PushButton("选中整组错听", self)
         self.select_group.setVisible(any(risk.group_rows for risk in risks))
         self.select_group.clicked.connect(self._select_group)
         self.keep.clicked.connect(lambda: self._mark("保留"))
         self.remove.clicked.connect(lambda: self._mark("删除"))
         self.retry.clicked.connect(lambda: self._mark("重新识别"))
+        self.reset_action_btn.clicked.connect(lambda: self._mark("待决定"))
         self.rest.clicked.connect(lambda: self._mark("保留", remaining=True))
         self.listen.clicked.connect(self._listen)
-        for button in (self.select_group, self.keep, self.remove, self.retry, self.rest):
+        self.stop_listen.clicked.connect(self.view.stop_audition)
+        for button in (self.select_group, self.keep, self.remove, self.retry, self.reset_action_btn, self.rest):
             tools.addWidget(button)
         tools.addStretch()
         tools.addWidget(self.listen)
+        tools.addWidget(self.stop_listen)
         layout.addLayout(tools)
 
-        table = self.table = TableWidget(self)
+        self.splitter = QSplitter(Qt.Vertical, self)
+        self.splitter.setChildrenCollapsible(False)
+
+        table = self.table = TableWidget(self.splitter)
         table.setColumnCount(6)
         table.setHorizontalHeaderLabels(["处理", "行号", "开始时间", "命中原因", "当前原文", "当前译文"])
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -86,6 +99,7 @@ class ExportHallucinationDialog(QDialog):
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setWordWrap(False)
         table.verticalHeader().hide()
+        apply_table_polish(table, radius=RADIUS_MD)
         for col, width in enumerate((96, 64, 128, 194)):
             table.setColumnWidth(col, width)
         header = table.horizontalHeader()
@@ -95,24 +109,25 @@ class ExportHallucinationDialog(QDialog):
         table.setRowCount(len(risks))
         cache = view.workspace.project_service.load_relisten_cache(read_only=True)
         self.readings = []
+        ts_font = mono_font(11)
         for i, risk in enumerate(risks):
             self.readings.append(_readings(risk, cache))
             for col, value in enumerate((self.actions[i], str(risk.row + 1), _timestamp(risk.start),
                                          " · ".join(risk.reasons), risk.text, risk.translation)):
                 cell = QTableWidgetItem(value.replace("\n", " "))
                 cell.setToolTip(value)
+                if col in (1, 2):
+                    cell.setFont(ts_font)
                 table.setItem(i, col, cell)
-        layout.addWidget(table, 3)
+        self.splitter.addWidget(table)
 
-        self.detail = QPlainTextEdit(self)
+        self.detail = PlainTextEdit(self.splitter)
         self.detail.setReadOnly(True)
         self.detail.setMinimumHeight(96)
-        self.detail.setStyleSheet(
-            "QPlainTextEdit { border: 1px solid rgba(128,128,128,65); border-radius: 7px; padding: 6px;"
-            + (" color: #eee; background: #292929;" if isDarkTheme() else " color: #243444; background: white;")
-            + " font-size: 14px; }"
-        )
-        layout.addWidget(self.detail, 2)
+        self.splitter.addWidget(self.detail)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.splitter, 1)
         self.help = CaptionLabel(self)
         self.help.setWordWrap(True)
         layout.addWidget(self.help)
@@ -126,14 +141,43 @@ class ExportHallucinationDialog(QDialog):
         self.confirm.clicked.connect(self.accept)
         for button in (self.cancel, self.confirm):
             footer.addWidget(button)
-        for button in (self.select_group, self.keep, self.remove, self.retry, self.rest, self.listen, self.cancel, self.confirm):
+        for button in (self.select_group, self.keep, self.remove, self.retry, self.reset_action_btn, self.rest, self.listen, self.stop_listen, self.cancel, self.confirm):
             button.setAutoDefault(False)
         layout.addLayout(footer)
         self.finished.connect(lambda _: self.view.stop_audition())
         table.currentCellChanged.connect(self._show_detail)
         table.setCurrentCell(0, 0)
         table.selectRow(0)
+        QShortcut(QKeySequence("Alt+P"), self).activated.connect(self._listen)
+        QShortcut(QKeySequence("K"), self).activated.connect(lambda: self._mark("保留"))
+        QShortcut(QKeySequence("D"), self).activated.connect(lambda: self._mark("删除"))
+        QShortcut(QKeySequence("R"), self).activated.connect(lambda: self._mark("重新识别"))
+        apply_fluent_dialog_chrome(
+            self,
+            persist_key="export_hallucination_dialog",
+            default_size=(1000, 590),
+            min_size=(700, 470),
+        )
+        self._apply_theme_style()
+        _connect_theme_listener(self, self._apply_theme_style)
         self._refresh()
+
+    def _apply_theme_style(self):
+        divider = rgba_css(DesignTokens.divider())
+        self.splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {divider}; }}")
+        self._recolor_actions()
+
+    def _recolor_actions(self):
+        tone_map = {"保留": "success", "删除": "danger", "重新识别": "info"}
+        for i, action in enumerate(self.actions):
+            cell = self.table.item(i, 0)
+            if cell is None:
+                continue
+            tone = tone_map.get(action)
+            if tone:
+                cell.setForeground(DesignTokens.semantic(tone)["text"])
+            else:
+                cell.setForeground(DesignTokens.text_muted())
 
     def _select_group(self):
         from PyQt5.QtCore import QItemSelectionModel
@@ -177,9 +221,7 @@ class ExportHallucinationDialog(QDialog):
             self.actions[i] = action
             cell = self.table.item(i, 0)
             cell.setText(action)
-            colors = {"保留": ("#10734a", "#75e1af"), "删除": ("#b42318", "#ff998f"),
-                      "重新识别": ("#1763a5", "#87caff")}
-            cell.setForeground(QColor(colors[action][int(isDarkTheme())]))
+        self._recolor_actions()
         self._refresh()
 
     def _refresh(self):

@@ -40,8 +40,21 @@ class SubtitleEditService:
     def __init__(self, workspace: SubtitleWorkspace):
         self.workspace = workspace
         self._undo = deque(maxlen=25)
+        self._redo = deque(maxlen=25)
         self._recording = False
-        self.workspace.project_loaded.connect(lambda _path: self._undo.clear())
+        self.workspace.project_loaded.connect(lambda _path: self._clear_history())
+
+    def _clear_history(self) -> None:
+        self._undo.clear()
+        self._redo.clear()
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo) and not self.workspace.is_processing
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo) and not self.workspace.is_processing
 
     def _row_signature(self) -> bytes:
         rows = {
@@ -80,6 +93,8 @@ class SubtitleEditService:
             after = self._row_signature()
             dismissed = saved.get("dismissals", set()) & self.workspace.dismissed_review_ids
             if before != after or dismissed:
+                if "dismissals" in saved:
+                    saved["dismissals"] = dismissed
                 saved["after"] = after
                 if advisory_id:
                     self.workspace.agent_advisories.pop(advisory_id, None)
@@ -90,6 +105,42 @@ class SubtitleEditService:
                     saved["gap_after"] = deepcopy(self.workspace.gap_records)
                     saved["scan_after"] = deepcopy(self.workspace.gap_scan_rows)
                 self._undo.append(saved)
+                self._redo.clear()
+
+    def _snapshot_state(self, *, structural: bool = False, dismissals=(), advice=None) -> dict:
+        snap = {
+            "generation": self.workspace.project_generation,
+            "rows": zlib.compress(json.dumps(self.model._data, ensure_ascii=False).encode(), level=1),
+            "errors": deepcopy(self.model._row_errors),
+        }
+        if dismissals:
+            snap["dismissals"] = set(dismissals)
+        if advice is not None:
+            snap["advice"] = advice
+        if structural:
+            snap["processing"] = deepcopy(self.workspace.snapshot_processing_rows())
+            snap["gaps"] = deepcopy(self.workspace.gap_records)
+            snap["scan"] = deepcopy(self.workspace.gap_scan_rows)
+        return snap
+
+    def _apply_history_snapshot(self, rows: dict, errors: dict, *, structural: bool = False,
+                                processing=None, gaps=None, scan=None) -> None:
+        previous = {row.get("segment_id"): row for row in self.model._data.values()}
+        self.model.replace_review_rows(rows, errors)
+        for row in rows.values():
+            sid = row.get("segment_id")
+            if sid and row != previous.get(sid):
+                old_version = (previous.get(sid) or {}).get("row_version", 0)
+                row["row_version"] = max(int(row.get("row_version") or 0), int(old_version or 0))
+                self.workspace.bump_source_revision(sid, row=row, emit_signal=False)
+                self.workspace.bump_translation_revision(sid, row=row, emit_signal=False)
+        if structural:
+            if processing is not None:
+                self.workspace.processing_rows_restored.emit(processing)
+            self.workspace.set_gap_review_state(gaps, scan_rows=scan)
+        self.workspace.dirty = True
+        self.workspace.source_revisions_changed.emit()
+        self.workspace.revisions_changed.emit()
 
     def undo_last_edit(self) -> bool:
         if self.workspace.is_processing or not self._undo:
@@ -99,36 +150,90 @@ class SubtitleEditService:
         if (saved["generation"] != self.workspace.project_generation or saved["after"] != self._row_signature()
                 or (structural and (saved["gap_after"] != self.workspace.gap_records
                                     or saved["scan_after"] != self.workspace.gap_scan_rows))):
-            self._undo.clear()
+            self._clear_history()
             return False
         self._undo.pop()
+
+        redo_entry = self._snapshot_state(
+            structural=structural,
+            dismissals=saved.get("dismissals", ()),
+            advice=saved.get("advice"),
+        )
         if "advice" in saved:
             iid, advice, receipt_id, receipt = saved["advice"]
+            redo_entry["advice_after_receipt"] = deepcopy(self.workspace.review_receipts.get(receipt_id))
             self.workspace.agent_advisories.setdefault(iid, advice)
             if receipt:
                 self.workspace.review_receipts[receipt_id] = receipt
         rows = json.loads(zlib.decompress(saved["rows"]))
-        previous = {row.get("segment_id"): row for row in self.model._data.values()}
         if saved.get("dismissals"):
             self.workspace.dismissed_review_ids.difference_update(saved["dismissals"])
             self.workspace.review_metadata_dirty = True
-        self.model.replace_review_rows(rows, saved["errors"])
+        self._apply_history_snapshot(
+            rows,
+            saved["errors"],
+            structural=structural,
+            processing=saved.get("processing"),
+            gaps=saved.get("gaps"),
+            scan=saved.get("scan"),
+        )
         if saved.get("dismissals"):
             self.workspace.review_state_changed.emit()
-        for row in rows.values():
-            sid = row.get("segment_id")
-            if sid and row != previous.get(sid):
-                old_version = (previous.get(sid) or {}).get("row_version", 0)
-                row["row_version"] = max(int(row.get("row_version") or 0), int(old_version or 0))
-                self.workspace.bump_source_revision(sid, row=row, emit_signal=False)
-                self.workspace.bump_translation_revision(sid, row=row, emit_signal=False)
+        redo_entry["expected_before"] = self._row_signature()
         if structural:
-            if saved["processing"] is not None:
-                self.workspace.processing_rows_restored.emit(saved["processing"])
-            self.workspace.set_gap_review_state(saved["gaps"], scan_rows=saved["scan"])
-        self.workspace.dirty = True
-        self.workspace.source_revisions_changed.emit()
-        self.workspace.revisions_changed.emit()
+            redo_entry["gap_before"] = deepcopy(self.workspace.gap_records)
+            redo_entry["scan_before"] = deepcopy(self.workspace.gap_scan_rows)
+        self._redo.append(redo_entry)
+        return True
+
+    def redo_last_edit(self) -> bool:
+        if self.workspace.is_processing or not self._redo:
+            return False
+        entry = self._redo[-1]
+        structural = "gaps" in entry
+        if (entry["generation"] != self.workspace.project_generation
+                or entry["expected_before"] != self._row_signature()
+                or (structural and (entry["gap_before"] != self.workspace.gap_records
+                                    or entry["scan_before"] != self.workspace.gap_scan_rows))):
+            self._redo.clear()
+            return False
+        if "advice" in entry:
+            iid, advice, receipt_id, receipt = entry["advice"]
+            if (self.workspace.agent_advisories.get(iid) != advice
+                    or self.workspace.review_receipts.get(receipt_id) != receipt):
+                self._redo.clear()
+                return False
+        self._redo.pop()
+        undo_entry = self._snapshot_state(
+            structural=structural, dismissals=entry.get("dismissals", ()), advice=entry.get("advice"),
+        )
+
+        if "advice" in entry:
+            iid, _advice, receipt_id, _receipt = entry["advice"]
+            self.workspace.agent_advisories.pop(iid, None)
+            after_receipt = entry.get("advice_after_receipt")
+            if after_receipt is not None:
+                self.workspace.review_receipts[receipt_id] = deepcopy(after_receipt)
+        rows = json.loads(zlib.decompress(entry["rows"]))
+        if entry.get("dismissals"):
+            self.workspace.dismissed_review_ids.update(entry["dismissals"])
+            self.workspace.review_metadata_dirty = True
+        self._apply_history_snapshot(
+            rows,
+            entry["errors"],
+            structural=structural,
+            processing=entry.get("processing"),
+            gaps=entry.get("gaps"),
+            scan=entry.get("scan"),
+        )
+        if entry.get("dismissals"):
+            self.workspace.review_state_changed.emit()
+
+        undo_entry["after"] = self._row_signature()
+        if structural:
+            undo_entry["gap_after"] = deepcopy(self.workspace.gap_records)
+            undo_entry["scan_after"] = deepcopy(self.workspace.gap_scan_rows)
+        self._undo.append(undo_entry)
         return True
 
     def _replace_structural_rows(self, rows, mapping):
@@ -185,16 +290,20 @@ class SubtitleEditService:
                 self.workspace.dirty = True
         return len(changed)
 
-    def replace_subtitle_text(self, pattern, replacement, columns) -> int:
+    def replace_subtitle_text(self, pattern, replacement, columns, *, regex=False) -> int:
         if self.workspace.is_processing or self.model is None:
             return 0
         keys = {2: "original_subtitle", 3: "translated_subtitle"}
+        substitute = replacement if regex else lambda _match: replacement
+        # Compile the template even if the first matching cell is far down the table.
+        if regex:
+            pattern.sub(substitute, "")
         count = 0
         with self.record_edit(), self.model.batch_text_changes():
             for row, item in enumerate(self.model._data.values()):
                 for column in columns:
                     original = item.get(keys[column]) or ""
-                    replaced = pattern.sub(lambda _match: replacement, original)
+                    replaced = pattern.sub(substitute, original)
                     if replaced != original and self.model.setData(self.model.index(row, column), replaced):
                         count += 1
         if count:

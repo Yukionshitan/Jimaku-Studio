@@ -40,6 +40,12 @@ def configure_application(app, locale):
     if translator.load(str(ROOT_PATH / "translations" / f"{APP_NAME}_{language}.qm")):
         app.installTranslator(translator)
     app._studio_translator = translator
+    try:
+        from app.components.page_style import install_fluent_dialog_polish
+
+        install_fluent_dialog_polish(app)
+    except Exception:
+        pass
 
 
 def enable_gui_fault_log():

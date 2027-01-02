@@ -1,6 +1,7 @@
 from PyQt5.QtCore import Qt, pyqtSignal
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
-from PyQt5.QtWidgets import QFileDialog, QWidget
+from PyQt5.QtGui import QKeySequence
+from PyQt5.QtWidgets import QFileDialog, QShortcut, QWidget
 from qfluentwidgets import (
     ComboBoxSettingCard,
     CustomColorSettingCard,
@@ -11,6 +12,7 @@ from qfluentwidgets import (
     PushSettingCard,
     RangeSettingCard,
     ScrollArea,
+    SearchLineEdit,
     SettingCard,
     SettingCardGroup,
     SwitchSettingCard,
@@ -22,7 +24,13 @@ from app.common.config import cfg
 from app.common.signal_bus import signalBus
 from app.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from app.components.LineEditSettingCard import LineEditSettingCard
-from app.components.page_style import CollapsibleGroupCard as _DynamicExpandGroupCard, PageHeader, apply_page_font
+from app.components.page_style import (
+    COMPACT_CONTROL_HEIGHT,
+    CollapsibleGroupCard as _DynamicExpandGroupCard,
+    PageHeader,
+    TaskBusyRing,
+    apply_page_font,
+)
 from app.config import APP_NAME, PROJECT_URL, VERSION
 from app.core.entities import LLMServiceEnum, LOCAL_CLI_LLM_SERVICES, TranslatorServiceEnum
 from app.core.subtitle_processor.local_cli import build_local_cli_url, is_local_cli_url
@@ -41,6 +49,14 @@ class SettingInterface(ScrollArea):
         self.expandLayout = ExpandLayout(self.scrollWidget)
         self.page_header = PageHeader(self.tr("设置"), self.tr("配置语音识别、翻译服务与导出偏好"), self)
         self.settingLabel = self.page_header.title_label
+        self.search_input = SearchLineEdit(self.page_header)
+        self.search_input.setPlaceholderText(self.tr("搜索设置项… (Ctrl+F)"))
+        self.search_input.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.search_input.setMinimumWidth(200)
+        self.search_input.setMaximumWidth(280)
+        self.page_header.actions.addWidget(self.search_input)
+        self._pre_search_expand_state = {}
+        self._search_active = False
 
         self.__initGroups()
         self.__initCards()
@@ -48,7 +64,13 @@ class SettingInterface(ScrollArea):
         self.__initLayout()
         self.__connectSignalToSlot()
         self._refresh_expand_summaries()
+        self._refresh_web_research_summary()
+        self._sync_synthesis_dependencies()
         apply_page_font(self)
+
+        self._find_shortcut = QShortcut(QKeySequence.Find, self)
+        self._find_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._find_shortcut.activated.connect(self._focus_search_input)
 
     def __initGroups(self):
         """初始化所有设置组"""
@@ -409,7 +431,7 @@ class SettingInterface(ScrollArea):
                 config["api_base_cfg"],
                 FIF.LINK,
                 self.tr("Base URL"),
-                self.tr(f"输入 {service.value} Base URL, 需要包含 /v1"),
+                self.tr("输入 {0} Base URL（默认：{1}）").format(service.value, config["default_base"]),
                 config["default_base"],
                 self.llmGroup,
             )
@@ -496,8 +518,8 @@ class SettingInterface(ScrollArea):
                 config["effort_cfg"],
                 FIF.SPEED_HIGH,
                 self.tr("推理强度"),
-                self.tr(f"可选设置 {driver} 推理档位（空表示沿用默认）"),
-                texts=["", "low", "medium", "high"],
+                self.tr(f"可选设置 {driver} 推理档位（默认表示沿用 CLI 默认设置）"),
+                texts=[self.tr("默认"), "low", "medium", "high"],
                 parent=self.llmGroup,
             )
             setattr(self, f"{prefix}_effort_card", effort_card)
@@ -547,6 +569,14 @@ class SettingInterface(ScrollArea):
             self.tr("点击检查 API 连接是否正常，并获取模型列表"),
             self.llmGroup,
         )
+        self.llm_check_busy_ring = TaskBusyRing(self.checkLLMConnectionCard, start=False)
+        self.llm_check_busy_ring.setFixedSize(18, 18)
+        self.llm_check_busy_ring.setStrokeWidth(2)
+        self.llm_check_busy_ring.hide()
+        idx = self.checkLLMConnectionCard.hBoxLayout.indexOf(self.checkLLMConnectionCard.button)
+        if idx >= 0:
+            self.checkLLMConnectionCard.hBoxLayout.insertWidget(idx, self.llm_check_busy_ring, 0, Qt.AlignRight)
+            self.checkLLMConnectionCard.hBoxLayout.insertSpacing(idx + 1, 8)
 
         self.__onLLMServiceChanged(self.llmServiceCard.comboBox.currentText())
 
@@ -651,9 +681,16 @@ class SettingInterface(ScrollArea):
         """
         )
 
+    def _layout_page_header(self):
+        avail_w = max(0, self.width() - 48)
+        self.page_header.setFixedWidth(avail_w)
+        header_h = max(60, self.page_header.sizeHint().height())
+        self.page_header.setGeometry(24, 16, avail_w, header_h)
+        self.setViewportMargins(0, header_h + 28, 0, 20)
+
     def __initLayout(self):
         """初始化布局"""
-        self.page_header.setGeometry(24, 16, self.width() - 48, 60)
+        self._layout_page_header()
 
         self.transcribeGroup.addSettingCard(self.transcribeModelCard)
         self.transcribeGroup.addSettingCard(self.useAsrCacheCard)
@@ -670,18 +707,129 @@ class SettingInterface(ScrollArea):
 
         self.expandLayout.setSpacing(20)
         self.expandLayout.setContentsMargins(24, 0, 24, 24)
-        self.expandLayout.addWidget(self.transcribeGroup)
-        self.expandLayout.addWidget(self.llmGroup)
-        self.expandLayout.addWidget(self.translate_serviceGroup)
-        self.expandLayout.addWidget(self.translateGroup)
-        self.expandLayout.addWidget(self.subtitleGroup)
-        self.expandLayout.addWidget(self.saveGroup)
-        self.expandLayout.addWidget(self.personalGroup)
-        self.expandLayout.addWidget(self.aboutGroup)
+        self._all_groups = [
+            self.transcribeGroup,
+            self.llmGroup,
+            self.translate_serviceGroup,
+            self.translateGroup,
+            self.subtitleGroup,
+            self.saveGroup,
+            self.personalGroup,
+            self.aboutGroup,
+        ]
+        for group in self._all_groups:
+            self.expandLayout.addWidget(group)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.page_header.setGeometry(24, 16, max(0, self.width() - 48), 60)
+        self._layout_page_header()
+
+    def _focus_search_input(self):
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def _card_search_text(self, card) -> str:
+        parts = []
+        for attr in ("titleLabel", "contentLabel"):
+            lbl = getattr(card, attr, None)
+            if lbl is not None and hasattr(lbl, "text"):
+                parts.append(lbl.text())
+        inner = getattr(card, "card", None)
+        if inner is not None:
+            for attr in ("titleLabel", "contentLabel"):
+                lbl = getattr(inner, attr, None)
+                if lbl is not None and hasattr(lbl, "text"):
+                    parts.append(lbl.text())
+        return " ".join(parts).lower()
+
+    @staticmethod
+    def _group_cards(group) -> list:
+        widgets = getattr(group.cardLayout, "_ExpandLayout__widgets", None)
+        if widgets is not None:
+            return list(widgets)
+        return [w for w in group.children() if isinstance(w, QWidget) and w is not group.titleLabel]
+
+    def _filter_settings(self, query: str):
+        needle = (query or "").strip().lower()
+        collapsible_cards = [
+            c for c in (
+                getattr(self, "translateAdvancedCard", None),
+                getattr(self, "subtitleOptimizeAdvancedCard", None),
+                getattr(self, "subtitleAdvancedCard", None),
+                getattr(self, "displayAdvancedCard", None),
+            )
+            if c is not None
+        ]
+        if not needle:
+            if not self._search_active:
+                return
+            self._search_active = False
+            hidden_before = getattr(self, "_pre_search_hidden_cards", set())
+            for group in self._all_groups:
+                group.setVisible(True)
+                for w in self._group_cards(group):
+                    w.setVisible(w not in hidden_before)
+                group.adjustSize()
+            for card in collapsible_cards:
+                for child in getattr(card, "widgets", ()):
+                    child.setVisible(child not in hidden_before)
+                card._adjustViewSize()
+                was_open = self._pre_search_expand_state.get(card, False)
+                card.setExpand(was_open)
+            self._pre_search_expand_state.clear()
+            self._pre_search_hidden_cards = set()
+            self.__onLLMServiceChanged(self.llmServiceCard.comboBox.currentText())
+            self.__onTranslatorServiceChanged(self.translatorServiceCard.comboBox.currentText())
+            self.expandLayout.update()
+            self.scrollWidget.adjustSize()
+            return
+
+        if not self._search_active:
+            self._search_active = True
+            self._pre_search_expand_state = {card: card.isExpand for card in collapsible_cards}
+            hidden_before = set()
+            for group in self._all_groups:
+                for w in self._group_cards(group):
+                    if w.isHidden():
+                        hidden_before.add(w)
+            for card in collapsible_cards:
+                for child in getattr(card, "widgets", ()):
+                    if child.isHidden():
+                        hidden_before.add(child)
+            self._pre_search_hidden_cards = hidden_before
+
+        hidden_before = getattr(self, "_pre_search_hidden_cards", set())
+        for group in self._all_groups:
+            group_title_hit = needle in group.titleLabel.text().lower()
+            any_visible = False
+            for w in self._group_cards(group):
+                if w in hidden_before:
+                    continue
+                if isinstance(w, _DynamicExpandGroupCard):
+                    header_hit = group_title_hit or needle in self._card_search_text(w)
+                    child_hit = False
+                    for child in getattr(w, "widgets", ()):
+                        if child in hidden_before:
+                            continue
+                        hit = header_hit or needle in self._card_search_text(child)
+                        child.setVisible(hit)
+                        if hit:
+                            child_hit = True
+                    show_card = header_hit or child_hit
+                    w.setVisible(show_card)
+                    if show_card:
+                        w._adjustViewSize()
+                        w.setExpand(True)
+                        any_visible = True
+                else:
+                    hit = group_title_hit or needle in self._card_search_text(w)
+                    w.setVisible(hit)
+                    if hit:
+                        any_visible = True
+            group.setVisible(any_visible)
+            group.adjustSize()
+        self.expandLayout.update()
+        self.scrollWidget.adjustSize()
 
     def __connectSignalToSlot(self):
         """连接信号与槽"""
@@ -722,7 +870,9 @@ class SettingInterface(ScrollArea):
         self.targetLanguageCard.comboBox.currentTextChanged.connect(
             signalBus.target_language_changed
         )
+        self.search_input.textChanged.connect(self._filter_settings)
         self.softSubtitleCard.checkedChanged.connect(signalBus.soft_subtitle_changed)
+        self.softSubtitleCard.checkedChanged.connect(self._sync_synthesis_dependencies)
         self.needVideoCard.checkedChanged.connect(signalBus.need_video_changed)
 
         # Keep collapsed ExpandGroupSettingCard summaries up to date
@@ -748,6 +898,32 @@ class SettingInterface(ScrollArea):
         )
         for item in self._summary_cfg_items:
             item.valueChanged.connect(self._refresh_expand_summaries)
+        for item in (cfg.web_research_enabled, cfg.web_search_provider, cfg.web_official_domains):
+            item.valueChanged.connect(self._refresh_web_research_summary)
+
+    def _sync_synthesis_dependencies(self, *_):
+        soft = bool(cfg.soft_subtitle.value)
+        self.needVideoCard.setEnabled(not soft)
+        self.needVideoCard.setContent(
+            self.tr("当前已开启软字幕模式，自动合成视频仅在硬字幕模式下生效")
+            if soft
+            else self.tr("硬字幕模式下，字幕处理完成后自动生成视频")
+        )
+
+    def _refresh_web_research_summary(self, *_):
+        if not hasattr(self, "webResearchCard"):
+            return
+        provider_labels = {
+            "manual": self.tr("仅手动网址"),
+            "searxng": "SearXNG",
+            "tavily": "Tavily",
+            "brave": "Brave Search",
+        }
+        auto_txt = self.tr("自动调查开") if cfg.web_research_enabled.value else self.tr("自动调查关")
+        prov_txt = provider_labels.get(str(cfg.web_search_provider.value or "manual"), self.tr("仅手动网址"))
+        domains = [d.strip() for d in str(cfg.web_official_domains.value or "").split(",") if d.strip()]
+        dom_txt = self.tr(" · {0} 个可信域名").format(len(domains)) if domains else ""
+        self.webResearchCard.setContent(f"{auto_txt} · {prov_txt}{dom_txt}")
 
     def __onTranscribeModelChanged(self, model_text: str):
         cfg.set(cfg.moss_auto_fallback, False)
@@ -894,6 +1070,7 @@ class SettingInterface(ScrollArea):
 
         self.checkLLMConnectionCard.button.setEnabled(False)
         self.checkLLMConnectionCard.button.setText(self.tr("正在检查..."))
+        self.llm_check_busy_ring.show()
 
         self.connection_thread = LLMConnectionThread(api_base, api_key, model)
         self.connection_thread.service = service
@@ -905,6 +1082,7 @@ class SettingInterface(ScrollArea):
         worker = self.connection_thread
         if self._closing or worker is None or self.sender() is not worker:
             return False
+        self.llm_check_busy_ring.hide()
         self.checkLLMConnectionCard.button.setEnabled(True)
         self.checkLLMConnectionCard.button.setText(self.tr("检查连接"))
         self.connection_thread = None
@@ -931,19 +1109,21 @@ class SettingInterface(ScrollArea):
                 service_config["model"].setItems(items)
                 service_config["model"].comboBox.setCurrentText(temp)
 
-            InfoBar.success(
-                self.tr("获取模型列表成功:"),
-                self.tr("一共") + str(len(models)) + self.tr("个模型"),
-                duration=3000,
-                parent=self,
-            )
         if not is_success:
+            if models:
+                InfoBar.success(
+                    self.tr("获取模型列表成功"),
+                    self.tr("共 {0} 个模型").format(len(models)),
+                    duration=3000,
+                    parent=self,
+                )
             InfoBar.error(
                 self.tr("LLM 连接测试错误"), message, duration=3000, parent=self
             )
         else:
+            extra = self.tr(" · 已获取 {0} 个模型").format(len(models)) if models else ""
             InfoBar.success(
-                self.tr("LLM 连接测试成功"), message, duration=3000, parent=self
+                self.tr("LLM 连接测试成功"), f"{message}{extra}", duration=3000, parent=self
             )
 
     def __onLLMServiceChanged(self, service):

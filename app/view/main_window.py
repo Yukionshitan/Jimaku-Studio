@@ -14,6 +14,7 @@ from qfluentwidgets import (
 
 from app.common.config import cfg
 from app.components.page_style import ElidedStatusLabel
+from app.components.ui_state import restore_widget_geometry, save_widget_geometry
 from app.config import APP_NAME, APPDATA_PATH, CACHE_PATH, LOG_PATH
 from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_root
 from app.core.subtitle_media import prune_stale_links
@@ -394,10 +395,11 @@ class MainWindow(FluentWindow):
         self.splashScreen.setIconSize(QSize(106, 106))
         self.splashScreen.raise_()
 
-        # 设置窗口位置, 居中
-        desktop = QApplication.desktop().availableGeometry()
-        w, h = desktop.width(), desktop.height()
-        self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
+        # 恢复上次窗口尺寸和位置，首次打开默认 1050×800 居中
+        if not restore_widget_geometry("main_window", self, restore_pos=True, restore_maximized=True):
+            desktop = QApplication.desktop().availableGeometry()
+            w, h = desktop.width(), desktop.height()
+            self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
 
         self.show()
         QApplication.processEvents()
@@ -413,6 +415,7 @@ class MainWindow(FluentWindow):
     def _begin_shutdown(self):
         if self._exit_confirmed:
             return
+        save_widget_geometry("main_window", self)
         self._exit_confirmed = True
         self._task_timer.stop()
         self.setEnabled(False)

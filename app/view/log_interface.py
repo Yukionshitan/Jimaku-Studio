@@ -10,10 +10,11 @@ import re
 from typing import List, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import QSignalBlocker, Qt, QTimer
-from PyQt5.QtGui import QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor
+from PyQt5.QtGui import QFont, QKeySequence, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QShortcut,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -173,11 +174,12 @@ class _LogSyntaxHighlighter(QSyntaxHighlighter):
         self._search_query = ""
         self._build_formats()
 
-    def set_search_query(self, query: str):
+    def set_search_query(self, query: str, *, rehighlight: bool = True):
         clean = (query or "").strip()
         if clean != self._search_query:
             self._search_query = clean
-            self.rehighlight()
+            if rehighlight:
+                self.rehighlight()
 
     def refresh_theme(self):
         self._build_formats()
@@ -281,6 +283,13 @@ class LogInterface(QWidget):
         self._error_jump_cursor: int = -1
         self._level_filter: str = "ALL"
         self._compact: bool = False
+        self._showing_placeholder: bool = False
+        self._typing_search: bool = False
+
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(120)
+        self._search_debounce.timeout.connect(self._apply_search_filter)
 
         self.timer = QTimer(self)
         self.timer.setInterval(self.POLL_INTERVAL_MS)
@@ -345,10 +354,23 @@ class LogInterface(QWidget):
         self.file_combo.currentIndexChanged.connect(self._on_file_changed)
 
         self.search_input = SearchLineEdit(self.control_card)
-        self.search_input.setPlaceholderText(self.tr("搜索报错信息、模块名或关键字…"))
+        self.search_input.setPlaceholderText(self.tr("搜索报错信息、模块名或关键字… (Ctrl+F)"))
         self.search_input.setMinimumWidth(100)
         self.search_input.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.search_input.textEdited.connect(self._on_search_edited)
         self.search_input.textChanged.connect(self._on_search_changed)
+
+        self.wrap_btn = SoftToggleButton(
+            FIF.ALIGNMENT,
+            self.tr("自动换行"),
+            parent=self.control_card,
+            tone="accent",
+            compact=True,
+            checkable=True,
+        )
+        self.wrap_btn.setChecked(True)
+        self.wrap_btn.toggled.connect(self._on_wrap_toggled)
+        self.wrap_btn.setToolTip(self.tr("切换日志自动换行或横向滚动（便于阅读宽表格和完整堆栈）"))
 
         self.auto_scroll_btn = SoftToggleButton(
             FIF.DOWN,
@@ -376,6 +398,7 @@ class LogInterface(QWidget):
 
         row1.addWidget(self.file_combo)
         row1.addWidget(self.search_input, 1)
+        row1.addWidget(self.wrap_btn)
         row1.addWidget(self.auto_scroll_btn)
         row1.addWidget(self.refresh_btn)
         row1.addWidget(self.clear_view_btn)
@@ -415,12 +438,26 @@ class LogInterface(QWidget):
 
         row2.addStretch(1)
 
+        self.jump_prev_error_btn = TransparentToolButton(FIF.UP, self.control_card)
+        self.jump_prev_error_btn.setFixedSize(26, 26)
+        self.jump_prev_error_btn.setToolTip(self.tr("跳转到更早一条错误"))
+        self.jump_prev_error_btn.clicked.connect(self.jump_next_error)
+        self.jump_prev_error_btn.hide()
+        row2.addWidget(self.jump_prev_error_btn)
+
         self.jump_error_btn = TransparentPushButton(FIF.DOWN, self.tr("定位错误"), self.control_card)
         self.jump_error_btn.setFixedHeight(26)
         self.jump_error_btn.setToolTip(self.tr("在当前视图中依次跳转到错误行（从最新错误开始循环）"))
         self.jump_error_btn.clicked.connect(self.jump_next_error)
         self.jump_error_btn.hide()
         row2.addWidget(self.jump_error_btn)
+
+        self.jump_newer_error_btn = TransparentToolButton(FIF.DOWN, self.control_card)
+        self.jump_newer_error_btn.setFixedSize(26, 26)
+        self.jump_newer_error_btn.setToolTip(self.tr("跳转到更新一条错误"))
+        self.jump_newer_error_btn.clicked.connect(self.jump_prev_error)
+        self.jump_newer_error_btn.hide()
+        row2.addWidget(self.jump_newer_error_btn)
 
         ctrl_lay.addLayout(row2)
 
@@ -460,6 +497,19 @@ class LogInterface(QWidget):
 
         self._apply_theme_styles()
         apply_page_font(self)
+
+        self._find_shortcut = QShortcut(QKeySequence.Find, self)
+        self._find_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._find_shortcut.activated.connect(self._focus_search_input)
+
+    def _focus_search_input(self):
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def _on_wrap_toggled(self, enabled: bool):
+        self.log_text.setLineWrapMode(
+            PlainTextEdit.WidgetWidth if enabled else PlainTextEdit.NoWrap
+        )
 
     def _apply_theme_styles(self):
         secondary = rgba_css(DesignTokens.text_secondary())
@@ -683,8 +733,20 @@ class LogInterface(QWidget):
         self._error_jump_cursor = -1
         self._render_filtered_view(preserve_scroll=False)
 
+    def _on_search_edited(self, _text: str):
+        self._typing_search = True
+        self._search_debounce.start()
+
     def _on_search_changed(self, text: str):
-        self._highlighter.set_search_query(text)
+        if self._typing_search:
+            self._typing_search = False
+            return
+        self._search_debounce.stop()
+        self._apply_search_filter(text)
+
+    def _apply_search_filter(self, text: Optional[str] = None):
+        query = self.search_input.text() if text is None else text
+        self._highlighter.set_search_query(query, rehighlight=False)
         self._error_jump_cursor = -1
         self._render_filtered_view(preserve_scroll=False)
 
@@ -712,11 +774,15 @@ class LogInterface(QWidget):
             selection = (cursor.anchor() - offset, cursor.position() - offset, cursor.selectedText())
 
         self._error_block_numbers = []
+        self._showing_placeholder = False
         if isinstance(self._read_error, FileNotFoundError):
+            self._showing_placeholder = True
             self.log_text.setPlainText(self.tr("暂无日志，开始使用后会自动更新"))
         elif self._read_error is not None:
+            self._showing_placeholder = True
             self.log_text.setPlainText(self.tr("无法读取日志：") + str(self._read_error))
         elif not self._filtered_entries:
+            self._showing_placeholder = True
             if not self._entries:
                 if self._cleared_floor is not None:
                     self.log_text.setPlainText(
@@ -770,13 +836,12 @@ class LogInterface(QWidget):
             self.filter_info_btn.setText(self.tr(f"信息 ({info_cnt})"))
 
         self.copy_errors_btn.setEnabled(err_cnt > 0)
-        self.jump_error_btn.setVisible(bool(self._error_block_numbers))
-        if self._error_block_numbers:
-            self.jump_error_btn.setText(
-                self.tr(f"定位错误 ({len(self._error_block_numbers)})")
-                if not self._compact
-                else self.tr(f"错误({len(self._error_block_numbers)})")
-            )
+        self.copy_view_btn.setEnabled(not self._showing_placeholder and bool(self._filtered_entries))
+        has_errors = bool(self._error_block_numbers)
+        self.jump_error_btn.setVisible(has_errors)
+        self.jump_prev_error_btn.setVisible(has_errors and len(self._error_block_numbers) > 1)
+        self.jump_newer_error_btn.setVisible(has_errors and len(self._error_block_numbers) > 1)
+        self._refresh_jump_error_label()
 
         if self._cleared_floor is not None:
             self.load_full_btn.setText(self.tr("恢复历史"))
@@ -788,6 +853,20 @@ class LogInterface(QWidget):
             self.load_full_btn.show()
         else:
             self.load_full_btn.hide()
+
+    def _refresh_jump_error_label(self):
+        total = len(self._error_block_numbers)
+        if not total:
+            return
+        if 0 <= self._error_jump_cursor < total:
+            pos = total - self._error_jump_cursor
+            self.jump_error_btn.setText(
+                self.tr(f"错误 {pos}/{total}") if self._compact else self.tr(f"定位错误 ({pos}/{total})")
+            )
+        else:
+            self.jump_error_btn.setText(
+                self.tr(f"错误({total})") if self._compact else self.tr(f"定位错误 ({total})")
+            )
 
     def _update_status_strip(self):
         file_name = self._current_file.name if self._current_file else "app.log"
@@ -829,8 +908,15 @@ class LogInterface(QWidget):
         else:
             self.status_badge.setText(self.tr("已加载范围无错误") if window_note else self.tr("运行正常"))
             self.status_badge.set_tone("success")
+            is_live_file = (self._current_file is None or self._current_file.name == "app.log")
+            if not is_live_file:
+                tail_state = self.tr("历史轮转文件（只读）")
+            elif self.auto_scroll_btn.isChecked():
+                tail_state = self.tr("实时自动刷新中")
+            else:
+                tail_state = self.tr("已暂停自动跟随")
             self.status_label.setText(
-                self.tr(f"{file_name} · {size_str}{window_note} · 显示 {shown}/{total} 条 · 实时自动刷新中")
+                self.tr(f"{file_name} · {size_str}{window_note} · 显示 {shown}/{total} 条 · {tail_state}")
             )
 
     # ------------------------------------------------------------------ Actions
@@ -840,15 +926,12 @@ class LogInterface(QWidget):
             self.log_text.moveCursor(QTextCursor.End)
             bar = self.log_text.verticalScrollBar()
             bar.setValue(bar.maximum())
+        self._update_status_strip()
 
-    def jump_next_error(self):
-        """Cycle through ERROR blocks in the current view, starting from the newest error."""
+    def _jump_to_error_index(self, index: int):
         if not self._error_block_numbers:
             return
-        if self._error_jump_cursor < 0:
-            self._error_jump_cursor = len(self._error_block_numbers) - 1
-        else:
-            self._error_jump_cursor = (self._error_jump_cursor - 1) % len(self._error_block_numbers)
+        self._error_jump_cursor = index % len(self._error_block_numbers)
         block_num = self._error_block_numbers[self._error_jump_cursor]
         block = self.log_text.document().findBlockByNumber(block_num)
         if not block.isValid():
@@ -859,6 +942,27 @@ class LogInterface(QWidget):
         cursor.select(QTextCursor.LineUnderCursor)
         self.log_text.setTextCursor(cursor)
         self.log_text.centerCursor()
+        self._refresh_jump_error_label()
+
+    def jump_next_error(self):
+        """Cycle through ERROR blocks in the current view, starting from the newest error."""
+        if not self._error_block_numbers:
+            return
+        if self._error_jump_cursor < 0:
+            target = len(self._error_block_numbers) - 1
+        else:
+            target = (self._error_jump_cursor - 1) % len(self._error_block_numbers)
+        self._jump_to_error_index(target)
+
+    def jump_prev_error(self):
+        """Jump toward newer ERROR blocks in the current view."""
+        if not self._error_block_numbers:
+            return
+        if self._error_jump_cursor < 0:
+            target = 0
+        else:
+            target = (self._error_jump_cursor + 1) % len(self._error_block_numbers)
+        self._jump_to_error_index(target)
 
     def clear_view(self):
         """Non-destructively clear the on-screen log viewer from the current EOF onwards."""
@@ -897,6 +1001,14 @@ class LogInterface(QWidget):
         )
 
     def copy_current_view(self):
+        if self._showing_placeholder or not self._filtered_entries:
+            InfoBar.info(
+                self.tr("当前视图暂无日志"),
+                self.tr("没有可复制的日志记录。"),
+                duration=2200,
+                parent=self,
+            )
+            return
         text = self.log_text.toPlainText().strip()
         if not text:
             return

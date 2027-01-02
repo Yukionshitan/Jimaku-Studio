@@ -43,6 +43,7 @@ from app.components.LanguageSettingDialog import LanguageSettingDialog
 from app.components.page_style import (
     CONTROL_HEIGHT,
     DesignTokens,
+    ElidedStatusLabel,
     PageHeader,
     TaskBusyRing,
     TaskErrorBar,
@@ -85,6 +86,7 @@ class VideoInfoCard(CardWidget):
         self.ocr_job = None
         self.task = None
         self.video_info = None
+        self._thumb_kind = "video"
         self.transcription_interface = parent
         self.setup_ui()
         self.setup_signals()
@@ -92,9 +94,11 @@ class VideoInfoCard(CardWidget):
         _connect_theme_listener(self, self._apply_theme_style)
 
     def setup_ui(self):
-        self.setFixedHeight(self.IDLE_HEIGHT)
+        self.setMinimumHeight(self.IDLE_HEIGHT)
+        self.setMaximumHeight(max(self.IDLE_HEIGHT, self.fontMetrics().lineSpacing() * 3 + 28))
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.layout = QHBoxLayout(self)
-        self.layout.setContentsMargins(14, 10, 14, 10)
+        self.layout.setContentsMargins(14, 8, 14, 8)
         self.layout.setSpacing(14)
 
         self.setup_thumbnail()
@@ -110,20 +114,20 @@ class VideoInfoCard(CardWidget):
         self._set_placeholder_thumbnail()
         self.layout.addWidget(self.video_thumbnail, 0, Qt.AlignVCenter)
 
-    def _set_placeholder_thumbnail(self):
-        self.video_thumbnail.setPixmap(
-            FluentIcon.VIDEO.colored(QColor("#7d8794"), QColor("#98a2b0")).icon().pixmap(26, 26)
-        )
+    def _set_placeholder_thumbnail(self, kind: str = "video"):
+        self._thumb_kind = kind
+        icon = FluentIcon.MUSIC if kind == "audio" else FluentIcon.VIDEO
+        col = DesignTokens.text_muted()
+        self.video_thumbnail.setPixmap(icon.colored(col, col).icon().pixmap(26, 26))
 
     def setup_info_layout(self):
         self.info_layout = QVBoxLayout()
         self.info_layout.setContentsMargins(0, 2, 0, 2)
         self.info_layout.setSpacing(5)
 
-        self.video_title = BodyLabel(self.tr("选择或拖入音视频文件以开始转录"), self)
+        self.video_title = ElidedStatusLabel(self, mode=Qt.ElideMiddle)
         setFont(self.video_title, 14, QFont.DemiBold)
-        self.video_title.setWordWrap(False)
-        self.video_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.video_title.setText(self.tr("选择或拖入音视频文件以开始转录"))
         self.info_layout.addWidget(self.video_title)
 
         self.details_layout = QHBoxLayout()
@@ -210,16 +214,17 @@ class VideoInfoCard(CardWidget):
         self.button_layout.setSpacing(6)
 
         self.open_file_button = PushButton(FluentIcon.FOLDER_ADD, self.tr("选择文件"), self)
-        self.open_file_button.setFixedHeight(34)
+        self.open_file_button.setFixedHeight(CONTROL_HEIGHT)
         setFont(self.open_file_button, 12)
         self.open_file_button.setToolTip(self.tr("选择本地视频或音频文件"))
 
         self.open_folder_button = TransparentToolButton(FluentIcon.FOLDER, self)
-        self.open_folder_button.setFixedSize(34, 34)
+        self.open_folder_button.setFixedSize(CONTROL_HEIGHT, CONTROL_HEIGHT)
         self.open_folder_button.setToolTip(self.tr("打开输出文件夹"))
+        self.open_folder_button.setEnabled(False)
 
         self.start_button = PrimaryPushButton(FluentIcon.PLAY, self.tr("开始转录"), self)
-        self.start_button.setFixedHeight(34)
+        self.start_button.setFixedHeight(CONTROL_HEIGHT)
         self.start_button.setMinimumWidth(98)
         setFont(self.start_button, 12)
         self.start_button.setDisabled(True)
@@ -228,7 +233,7 @@ class VideoInfoCard(CardWidget):
         self.button_layout.addWidget(self.open_folder_button)
         self.button_layout.addWidget(self.start_button)
         self.cancel_button = PushButton(FluentIcon.CLOSE, self.tr("取消转录"), self)
-        self.cancel_button.setFixedHeight(34)
+        self.cancel_button.setFixedHeight(CONTROL_HEIGHT)
         self.cancel_button.hide()
         self.button_layout.addWidget(self.cancel_button)
         self.layout.addLayout(self.button_layout)
@@ -257,6 +262,9 @@ class VideoInfoCard(CardWidget):
             chip.setStyleSheet(chip_qss)
         self.empty_hint_label.setStyleSheet(f"color: {chip_text};")
         self.progress_elapsed.setStyleSheet(f"color: {chip_text};")
+        self.video_title.setStyleSheet(f"color: {rgba_css(DesignTokens.text_primary())};")
+        if self._thumb_kind in ("video", "audio"):
+            self._set_placeholder_thumbnail(self._thumb_kind)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -288,6 +296,7 @@ class VideoInfoCard(CardWidget):
         duration = datetime.timedelta(seconds=int(video_info.duration_seconds))
         self.duration_info.setText(self.tr("时长: ") + f"{duration}")
         self.open_file_button.setText(self.tr("更换文件"))
+        self.open_folder_button.setEnabled(bool(self.task or (self.video_info and self.video_info.file_path)))
         if self.transcription_interface and self.transcription_interface.is_processing:
             self.start_button.setEnabled(False)
         else:
@@ -297,11 +306,10 @@ class VideoInfoCard(CardWidget):
     def update_thumbnail(self, thumbnail_path):
         """更新视频缩略图"""
         if not Path(thumbnail_path).is_file():
-            self.video_thumbnail.setPixmap(
-                FluentIcon.MUSIC.colored(QColor("#7d8794"), QColor("#98a2b0")).icon().pixmap(26, 26)
-            )
+            self._set_placeholder_thumbnail("audio")
             return
 
+        self._thumb_kind = "image"
         pixmap = QPixmap(str(thumbnail_path)).scaled(
             self.video_thumbnail.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
@@ -335,6 +343,7 @@ class VideoInfoCard(CardWidget):
 
     def on_open_folder_clicked(self):
         """打开文件夹按钮点击事件"""
+        target_dir = None
         if self.task and self.task.output_path:
             original_subtitle_save_path = Path(self.task.output_path)
             target_dir = str(
@@ -342,6 +351,9 @@ class VideoInfoCard(CardWidget):
                 if original_subtitle_save_path.exists()
                 else Path(self.task.file_path).parent
             )
+        elif self.video_info and self.video_info.file_path:
+            target_dir = str(Path(self.video_info.file_path).parent)
+        if target_dir and os.path.isdir(target_dir):
             if sys.platform == "win32":
                 os.startfile(target_dir)
             elif sys.platform == "darwin":
@@ -503,7 +515,9 @@ class VideoInfoCard(CardWidget):
         self.progress_status.setToolTip(status)
         self.progress_ring.setValue(value)
         if self.progress_widget.isHidden():
-            self.setFixedHeight(self.ACTIVE_HEIGHT)
+            active_h = max(self.ACTIVE_HEIGHT, self.fontMetrics().lineSpacing() * 5 + 32)
+            self.setMinimumHeight(active_h)
+            self.setMaximumHeight(active_h + 24)
             self.progress_widget.show()
 
     def _set_progress_busy(self, busy):
@@ -567,10 +581,12 @@ class VideoInfoCard(CardWidget):
         self.progress_status.setText(self.tr("转录失败"))
         self.progress_status.setToolTip(error)
         self.task_error.show_error(error)
-        self.setFixedHeight(self.ACTIVE_HEIGHT + self.task_error.sizeHint().height() + 5)
+        err_h = max(self.ACTIVE_HEIGHT, self.fontMetrics().lineSpacing() * 5 + 32) + self.task_error.sizeHint().height() + 8
+        self.setMinimumHeight(err_h)
+        self.setMaximumHeight(err_h + 24)
 
     def on_transcript_finished(self, task):
-        self._finish_transcription(self.tr("转录完成"))
+        self._finish_transcription(self.tr("重新转录"))
         self.on_transcript_progress(100, self.tr("转录完成"))
         self.finished.emit(task)
 
@@ -588,7 +604,9 @@ class VideoInfoCard(CardWidget):
         self.progress_status.setToolTip("")
         self.task_error.clear()
         self.progress_widget.hide()
-        self.setFixedHeight(self.IDLE_HEIGHT)
+        self.setMinimumHeight(self.IDLE_HEIGHT)
+        self.setMaximumHeight(max(self.IDLE_HEIGHT, self.fontMetrics().lineSpacing() * 3 + 28))
+        self.open_folder_button.setEnabled(bool(self.task or (self.video_info and self.video_info.file_path)))
 
     def set_task(self, task):
         """设置任务并更新UI"""

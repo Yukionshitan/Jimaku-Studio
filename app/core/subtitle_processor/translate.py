@@ -16,7 +16,7 @@ from app.core.subtitle_processor.rate_limit import (
     is_unsupported_response_format,
     normalize_llm_credentials,
 )
-from app.core.subtitle_processor.segment_cache import persist_healthy_segment_cache
+from app.core.subtitle_processor.segment_cache import normalize_provider_id, persist_healthy_segment_cache
 from app.core.subtitle_processor.segment_identity import build_request_id_map
 from app.core.subtitle_processor.translation_chunker import ChunkingConfig, chunk_subtitle_rows
 from app.core.subtitle_processor.translation_client import TranslationClient as OpenAI
@@ -251,12 +251,18 @@ class OpenAITranslator(BaseTranslator):
                 out.append(item)
         return out
 
-    def _split_chunks(self, subtitle_dict):
+    def _split_chunks(self, subtitle_dict, *, selected=False):
         """Semantic + timing boundary chunker with parameterized ChunkingConfig."""
+        plan_cache = None
         if self.chunking_config is not None:
             cfg = self.chunking_config
         elif self._is_local_cli:
             max_items = max(1, int(self.batch_num))
+            if selected:
+                max_items = min(max_items, 20)
+            elif getattr(self, "use_cache", False) and self.project_hint:
+                plan_cache = (CACHE_PATH, (self.project_hint, self.source_language, self.target_language,
+                                           self._base_url, self.model))
             cfg = ChunkingConfig(
                 min_items=min(12, max_items),
                 max_items=max_items,
@@ -272,18 +278,15 @@ class OpenAITranslator(BaseTranslator):
                 context_before_lines=self.context_lines,
                 context_after_lines=self.context_lines,
             )
-        return chunk_subtitle_rows(subtitle_dict, cfg)
+        return chunk_subtitle_rows(subtitle_dict, cfg, plan_cache=plan_cache)
 
     def _split_selected_chunks(self, rows, selected_keys):
         if not self._is_local_cli:
             return super()._split_selected_chunks(rows, selected_keys)
-        # Local re-translation uses compact windows even when CLI batch size is large.
-        original_batch = self.batch_num
-        self.batch_num = min(int(self.batch_num), 20)
-        try:
-            return super()._split_selected_chunks(rows, selected_keys)
-        finally:
-            self.batch_num = original_batch
+        # Never load or overwrite the full-track layout for a hand-picked subset.
+        return super()._split_selected_chunks(
+            rows, selected_keys, splitter=lambda selected: self._split_chunks(selected, selected=True),
+        )
 
     def _init_client(self):
         """初始化OpenAI客户端"""
@@ -703,7 +706,7 @@ class OpenAITranslator(BaseTranslator):
 
     def _translate_chunk(
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
-        _skip_segment_cache: bool = False,
+        _parent_plan=None,
     ):
         pipeline = BatchProcessor(
             self, alignment_issues, assess_content_risks, persist_healthy_segment_cache,
@@ -711,7 +714,7 @@ class OpenAITranslator(BaseTranslator):
         return pipeline.run(
             subtitle_chunk, before, after, _bisect_depth=_bisect_depth,
             _known_rows=_known_rows, _validated=_validated,
-            _skip_segment_cache=_skip_segment_cache,
+            _parent_plan=_parent_plan,
         )
 
     @staticmethod
@@ -778,7 +781,7 @@ class OpenAITranslator(BaseTranslator):
             mask_result=mask_result,
         )
 
-    def _bisect_chunk(self, subtitle_chunk, before, after, depth: int, known_rows=None, validated=None):
+    def _bisect_chunk(self, subtitle_chunk, before, after, depth: int, known_rows=None, validated=None, *, parent_plan=None):
         items = list(subtitle_chunk.items())
         known_rows = known_rows or {}
         missing = {k: v for k, v in items if k not in known_rows}
@@ -799,13 +802,13 @@ class OpenAITranslator(BaseTranslator):
         right_before = [*before, *left_chunk.values()]
         left_res = self._translate_chunk(
             left_chunk, before=before, after=left_after, _bisect_depth=depth + 1, _known_rows=known_rows,
-            _validated=validated, _skip_segment_cache=True,
+            _validated=validated, _parent_plan=parent_plan,
         )
         if validated is not None:
             validated.update({k: row for k, row in left_res.items() if k not in known_rows and row and row.translation})
         right_res = self._translate_chunk(
             right_chunk, before=right_before, after=after, _bisect_depth=depth + 1, _known_rows=known_rows,
-            _validated=validated, _skip_segment_cache=True,
+            _validated=validated, _parent_plan=parent_plan,
         )
         merged = {}
         merged.update(left_res)
@@ -885,7 +888,9 @@ class OpenAITranslator(BaseTranslator):
 
     def _cache_params(self, prompt):
         return {
-            "translation_revision": 7,
+            "translation_revision": 8,
+            "provider": normalize_provider_id(self._base_url),
+            "source_language": self.source_language,
             "target_language": self.target_language,
             "is_reflect": self.is_reflect,
             "temperature": self.temperature,

@@ -1,8 +1,11 @@
 """Parameterized semantic & timing boundary chunker for subtitle translation."""
 
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import hashlib
 from itertools import accumulate
+import json
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Sequence
 
@@ -120,15 +123,18 @@ def _collect_after(all_rows: Sequence[Any], end_idx: int, cfg: ChunkingConfig) -
     return collected
 
 
+def _boundary_loss(rows, i, cfg):
+    best = cfg.weight_scene_gap + cfg.weight_terminal_punct
+    return max(0.0, best - _boundary_score(rows[i - 1], rows[i], cfg))
+
+
 def _plan_cuts(rows, tokens, cfg, min_items, max_items, max_tokens):
     """Balance per-process cost and dialogue boundaries over the entire ordered track."""
     n = len(rows)
     prefix = list(accumulate(tokens, initial=0))
     costs = [0.0] * (n + 1)
     cuts = [n] * n
-    best_boundary = cfg.weight_scene_gap + cfg.weight_terminal_punct
-    losses = [0.0] + [max(0.0, best_boundary - _boundary_score(rows[i - 1], rows[i], cfg))
-                      for i in range(1, n)] + [0.0]
+    losses = [0.0] + [_boundary_loss(rows, i, cfg) for i in range(1, n)] + [0.0]
     for start in range(n - 1, -1, -1):
         limit = bisect_right(prefix, prefix[start] + max_tokens, lo=start + 1) - 1
         # Preserve the single oversized row fallback and never exceed either cap otherwise.
@@ -143,9 +149,106 @@ def _plan_cuts(rows, tokens, cfg, min_items, max_items, max_tokens):
     return cuts
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _stable_cuts(rows, tokens, cfg, cuts, cache_dir, scope):
+    """Keep a previous full-track partition only when its dialogue boundaries still fit.
+
+    This file contains hashes, never translations. The caller always rebuilds
+    live neighbours and the translator still checks the complete prompt window.
+    """
+    from app.core.utils.atomic_io import atomic_write_json
+
+    path = Path(cache_dir) / "translation_plans" / (_digest(["cuts-v1", scope, asdict(cfg)]) + ".json")
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    # Request IDs and row numbers can change after a deletion. Match the two
+    # adjacent cues by their actual words, timing and silence on both sides.
+    fingerprints = [_digest([r.get("src"), r.get("start"), r.get("dur"), r.get("gap")]) for r in rows]
+    n = len(rows)
+    ends = []
+    start = 0
+    while start < n:
+        start = cuts[start]
+        ends.append(start)
+
+    def manifest(points):
+        return {
+            "boundaries": [fingerprints[i - 1:i + 1] for i in points[:-1]],
+            "batches": [_digest(fingerprints[a:b]) for a, b in zip([0] + points, points)],
+        }
+
+    fresh = manifest(ends)
+    if previous == fresh:
+        return cuts
+
+    def reuse_previous_partition():
+        if not isinstance(previous, dict):
+            return False
+        pairs, batches = previous.get("boundaries"), previous.get("batches")
+        if (not isinstance(pairs, list) or not isinstance(batches, list)
+                or not 0 < len(pairs) < len(ends) or len(batches) != len(pairs) + 1):
+            return False
+        positions = {fp: i for i, fp in enumerate(fingerprints)}
+        if len(positions) != n:
+            return False
+        points = []
+        for pair in pairs:
+            if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str):
+                return False
+            i = positions.get(pair[1], 0)
+            if not i or fingerprints[i - 1] != pair[0]:
+                return False
+            points.append(i)
+        points.append(n)
+        # A tied weakest cut can still hide several worse cuts elsewhere.
+        if (sum(_boundary_loss(rows, i, cfg) for i in points[:-1])
+                > sum(_boundary_loss(rows, i, cfg) for i in ends[:-1])):
+            return False
+        # Keep only established pause/scene boundaries. Never introduce a
+        # weaker minimum cut than a fresh plan, or split an unfinished clause.
+        weakest = min(_boundary_score(rows[i - 1], rows[i], cfg) for i in ends[:-1])
+        minimum = max(cfg.weight_pause_gap, weakest)
+        for a, b in zip([0] + points, points):
+            if not 0 < b - a <= cfg.max_items or sum(tokens[a:b]) > cfg.max_input_tokens:
+                return False
+            if b < n and (b - a < cfg.min_items or _boundary_score(rows[b - 1], rows[b], cfg) < minimum):
+                return False
+        retained = manifest(points)
+        # Never merge across a new context break. An unchanged batch already
+        # contained exactly these words, timestamps and pauses before the edit.
+        cutoff = cfg.neighbor_cutoff_gap_sec if cfg.neighbor_cutoff_gap_sec > 0 else cfg.scene_gap_sec
+        omitted = {i for i in set(ends[:-1]).difference(points) if _row_gap(rows[i]) >= cutoff}
+        if omitted:
+            for a, b, old, new in zip([0] + points, points, batches, retained["batches"]):
+                if old != new and any(i in omitted for i in range(a + 1, b)):
+                    return False
+        hits = sum(a == b for a, b in zip(batches, retained["batches"]))
+        if hits * 2 <= len(batches) or hits <= sum(a == b for a, b in zip(batches, fresh["batches"])):
+            return False
+        for a, b in zip([0] + points, points):
+            cuts[a] = b
+        return retained
+
+    selected = reuse_previous_partition() or fresh
+    if selected == previous:
+        return cuts
+    try:
+        atomic_write_json(path, selected, keep_backup=False)
+    except OSError:
+        pass  # A layout hint is optional. Never interrupt a translation for it.
+    return cuts
+
+
 def chunk_subtitle_rows(
     subtitle_dict: Dict[str, Any],
     config: ChunkingConfig | None = None,
+    *,
+    plan_cache=None,
 ) -> List[TranslationChunk]:
     """Partition ordered subtitle rows into semantic/timing-aware chunks with cutoff neighbors."""
     cfg = config or ChunkingConfig()
@@ -161,6 +264,8 @@ def chunk_subtitle_rows(
     row_tokens = [estimate_row_tokens(r) for r in rows]
     cuts = (_plan_cuts(rows, row_tokens, cfg, min_items, max_items, max_tokens)
             if cfg.request_cost > 0 else None)
+    if cuts is not None and plan_cache and n > max_items:
+        cuts = _stable_cuts(rows, row_tokens, cfg, cuts, *plan_cache)
 
     chunks: List[TranslationChunk] = []
     start = 0
@@ -222,9 +327,8 @@ def subsplit_chunk(
     *,
     before: Sequence[Any] = (),
     after: Sequence[Any] = (),
-    context_lines: int = 2,
 ) -> List[TranslationChunk]:
-    """Split one deterministic parent chunk into bounded sub-chunks while preserving boundary neighbors."""
+    """Reduce output size only. Keep every sibling as ordered read-only context."""
     keys = list(subtitle_chunk)
     rows = list(subtitle_chunk.values())
     n = len(keys)
@@ -253,16 +357,8 @@ def subsplit_chunk(
     for sc in sub_chunks:
         count = len(sc.keys)
         end = offset + count
-        sub_before = (
-            [*list(before)[-context_lines:], *rows[max(0, offset - context_lines):offset]][-context_lines:]
-            if context_lines > 0
-            else []
-        )
-        sub_after = (
-            [*rows[end:end + context_lines], *list(after)[:context_lines]][:context_lines]
-            if context_lines > 0
-            else []
-        )
+        sub_before = [*before, *rows[:offset]]
+        sub_after = [*rows[end:], *after]
         result.append(
             TranslationChunk(
                 keys=sc.keys,

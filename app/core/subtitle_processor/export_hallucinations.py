@@ -1,12 +1,13 @@
 """High-precision preflight shared by interactive exports and queued delivery."""
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 import hashlib
 import json
 import re
 
 from app.core.bk_asr.asr_evidence import load_project_evidence
-from app.core.bk_asr.asr_verifier import load_project_shadow_verifier
+from app.core.bk_asr.asr_verifier import DETECTOR_POLICY_VERSION, load_project_shadow_verifier
 from app.core.bk_asr.audio_clips import audio_source_signature, verifier_uses_audio
 from app.core.bk_asr.gap_verifier import WHISPER_OUTRO_RE
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions, weak_repetition_regions
@@ -180,9 +181,10 @@ def _weak_runs(data, queue, load_readings):
         span = relisten_span_key(ev.start_ms, ev.end_ms, ev.primary_text)
         result = cache.get(f"{QWEN_FAST_MODE}|{span}")
         reading = ev.secondary_text or ""
-        if (result and result.decode_succeeded and not result.is_merged and
+        if (result and result.decode_succeeded and not result.is_merged and (result.qwen_text or "").strip()
+                and not (result.audio_metrics or {}).get("review_windows") and
                 relisten_span_key(result.start_ms, result.end_ms, result.current_text) == span):
-            reading = result.qwen_text or ""
+            reading = result.qwen_text
         short = normalize(reading)
         original = normalize(ev.primary_text)
         if (not short or short == original or len(short) > 6
@@ -242,26 +244,42 @@ def saved_hallucinations(data, source, media, dismissed, *, track=None):
     return pending_hallucinations(data, queue, dismissed, load_readings=readings)
 
 
+def _has_record(path):
+    return bool(path and (path.is_file() or Path(str(path) + ".bak").is_file()))
+
+
+def require_current_report(report, *, verifying=False):
+    telemetry = getattr(report, "telemetry", None) or {}
+    if (verifying or telemetry.get("secondary_pending")
+            or telemetry.get("detector_policy_version", DETECTOR_POLICY_VERSION) != DETECTOR_POLICY_VERSION):
+        raise VerificationPending()
+
+
+def validate_report_inputs(report, track, signature):
+    """Called once per evidence revision in the editor, and again before disk publication."""
+    require_current_report(report)
+    expected = signature if signature and verifier_uses_audio(track, signature[0]) else None
+    if (report.telemetry.get("audio_source") != expected
+            or not (report.matches_track(track) or report.matches_track_structure(track))):
+        raise VerificationPending()
+
+
 def saved_review_queue(data, source, media, dismissed, *, track=None, verifying=False):
     """Use the matching local report only. Never launch an ASR model at export."""
     if track is None:
-        track, _ = load_project_evidence(source, media)
-    report = None
+        track, evidence_path = load_project_evidence(source, media)
+        if track is None and _has_record(evidence_path):
+            raise VerificationPending()
+    report, path = load_project_shadow_verifier(source, media)
+    if track is None and (report is not None or _has_record(path)):
+        raise VerificationPending()
     regions = ()
     if track is not None:
         regions = unresolved_verification_regions(track.derived_verification.decisions, track.asr_run_id)
-        report, path = load_project_shadow_verifier(source, media)
-        if report:
-            signature = audio_source_signature(source, media)
-            expected = signature if signature and verifier_uses_audio(track, signature[0]) else None
-            if (not (report.matches_track(track) or report.matches_track_structure(track))
-                    or report.telemetry.get("audio_source") != expected):
-                if track.is_reliable_word_timing():
-                    raise VerificationPending()
-                report = None
-        elif (verifying or (path and path.is_file())) and track.is_reliable_word_timing():
-            # A pending refresh or unreadable report is not a clean scan. Plain SRTs
-            # and projects that never ran the optional verifier remain usable.
+        if report is not None:
+            require_current_report(report, verifying=verifying)
+            validate_report_inputs(report, track, audio_source_signature(source, media))
+        elif _has_record(path) or (verifying and track.is_reliable_word_timing()):
             raise VerificationPending()
         if report:
             regions = (*regions, *weak_repetition_regions(report))

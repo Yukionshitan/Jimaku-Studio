@@ -476,6 +476,11 @@ def _fuse_row_review_items(
         )
         primary = asr_items[0]
         if len(asr_items) > 1:
+            # Badges are presentation-only and truncated to four entries. Do
+            # not let an independent transcript hide a required window check.
+            primary.has_alignment_alert = any(
+                it.category == CATEGORY_ALIGNMENT and not it.is_dismissed for it in asr_items[1:]
+            )
             merged_badges = list(primary.meta_badges)
             for secondary in asr_items[1:]:
                 for badge in secondary.meta_badges:
@@ -1071,7 +1076,18 @@ def build_review_queue(
             )
 
     # Failed or unavailable automatic splits still need a visible, row-bound review action.
-    timing_rows = {it.row_index for it in items if it.category == CATEGORY_ALIGNMENT and it.row_index >= 0}
+    audio_hash = getattr(shadow_report, "audio_hash", "")
+    timing_rows = set()
+    for item in items:
+        if item.category != CATEGORY_ALIGNMENT or item.row_index < 0:
+            continue
+        if dismissed and not item.is_dismissed:
+            row = (model_data or {}).get(str(item.row_index + 1), {})
+            item.is_dismissed = _review_dismissal_key(item, row, error_revision, audio_hash) in dismissed
+        # A low-priority observation won't be decoded. Keep the independent
+        # duration check unless the user already dismissed this timing issue.
+        if item.priority != PRIORITY_LOW or item.is_dismissed:
+            timing_rows.add(item.row_index)
     for key, seg in (model_data or {}).items():
         if not key.isdigit() or seg.get("review_status") in ("ignored", "reviewed"):
             continue
@@ -1109,7 +1125,6 @@ def build_review_queue(
         items.extend(_repetition_regions(
             model_data or {}, collapsed_rows, stretched_words, getattr(shadow_report, "asr_run_id", ""),
         ))
-    audio_hash = getattr(shadow_report, "audio_hash", "")
     for item in items:
         key = str(item.row_index + 1)
         row = (model_data or {}).get(key, {})

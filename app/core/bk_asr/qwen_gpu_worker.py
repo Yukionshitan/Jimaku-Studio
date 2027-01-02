@@ -20,6 +20,7 @@ else:
     from vocal_separator_worker import configure_worker_torch_threads, enable_cuda_blocking_sync
 
 DEFAULT_BATCH_SIZE = 8
+REFERENCE_BATCH_SIZE = 4
 MAX_BATCH_SIZE = 16
 SHORT_CLIP_EXPAND_THRESHOLD_SEC = 6.0
 MAX_PADDED_BATCH_SEC = 120.0
@@ -306,9 +307,11 @@ def decode_loaded(
     backend_id: str = "qwen3_1.7b_gpu",
 ) -> None:
     entries = json.loads(manifest.read_text(encoding="utf-8"))
-    buckets = plan_duration_buckets(entries)
+    # Changing padding or neighbours changes some BF16 decodes and even
+    # audition decisions. Keep the production path in original manifest order.
     with output.open("w", encoding="utf-8") as results:
-        for batch in buckets:
+        for start in range(0, len(entries), REFERENCE_BATCH_SIZE):
+            batch = entries[start:start + REFERENCE_BATCH_SIZE]
             for entry, response in zip(batch, transcribe_batch(model, batch), strict=True):
                 row = result_with_readings(entry["index"], response.text.strip(), response.language,
                                            entry["whisper"], converter)

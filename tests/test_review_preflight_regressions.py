@@ -1,5 +1,6 @@
 """Publication, restart and cache invariants for the subtitle review workflow."""
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -28,6 +29,133 @@ from app.view.subtitle_review_interface import SubtitleReviewInterface
 
 
 class PreflightTests(unittest.TestCase):
+    def test_diagnostic_window_cannot_clear_a_whole_line_warning(self):
+        rows, queue, cache = weak_rows()
+        for item in queue:
+            item.raw_ref.secondary_text = "うん"
+        middle = list(cache.values())[1]
+        middle.audio_metrics = {"review_windows": [(0, 2500, "うん")]}
+        for middle.qwen_text in ("", middle.current_text):
+            self.assertEqual(len(export.pending_hallucinations(rows, queue, load_readings=lambda: cache)), 3)
+        middle.audio_metrics = {}
+        self.assertFalse(export.pending_hallucinations(rows, queue, load_readings=lambda: cache))
+
+    def test_pending_corrupt_and_mismatched_evidence_block_both_export_paths(self):
+        track = _track()
+        report = ASRVerifier(secondary_fn=lambda *args: {}).run_shadow(
+            track, secondary_media_path="foo.mp4", targeted_only=True)
+        sig = ["original", "foo.mp4", 123, 444]
+        report.telemetry["audio_source"] = sig
+        rows = data([dict(row(0, "忘れたよ"), segment_id="s1", end_time=1000)])
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        ui.model.update_all(rows)
+        ws = ui.workspace
+        ws.subtitle_path, ws.shadow_report = "demo.srt", report
+        ps = ws.project_service
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            export, "audio_source_signature", return_value=sig
+        ), patch.object(export, "load_project_shadow_verifier", return_value=(report, Path(tmp) / "shadow.json")), patch.object(
+            ps, "relisten_audio_signature", return_value=sig
+        ), patch.object(ps, "verification_regions", return_value=()):
+            with self.assertRaises(export.VerificationPending):
+                export.saved_review_queue(rows, "s", "m", [], track=track, verifying=True)
+            self.assertTrue(report.telemetry["secondary_pending"])
+            for change in ({}, {"secondary_pending": 0, "input_digest": "different"}):
+                report.telemetry.update(change)
+                with self.assertRaises(export.VerificationPending):
+                    export.saved_hallucinations(rows, "s", "m", [], track=track)
+                with self.assertRaises(export.VerificationPending):
+                    ps.pending_export_hallucinations()
+            broken = Path(tmp) / "evidence.json"
+            broken.write_text("{", encoding="utf-8")
+            with patch("app.core.bk_asr.asr_evidence.project_evidence_path", return_value=(broken, "", "", "")):
+                with self.assertRaises(export.VerificationPending):
+                    export.saved_hallucinations(rows, "s", "m", [])
+                broken.write_text('{"asr_run_id":"bad","raw_evidence":"invalid"}', encoding="utf-8")
+                with self.assertRaises(export.VerificationPending):
+                    export.saved_hallucinations(rows, "s", "m", [])
+            broken.write_text('{"evidence":[null]}', encoding="utf-8")
+            self.assertIsNone(type(report).load(broken))
+        ws.subtitle_path = ws.shadow_report = None
+
+    def test_external_edit_supersedes_only_the_conflicting_unsaved_reading_and_refreshes_view(self):
+        from app.core.bk_asr import relisten_cache as rc
+        from app.core.utils.atomic_io import atomic_write_json
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        ui.workspace.subtitle_path = "clip.srt"
+        ps = ui.workspace.project_service
+        rows, _, cache = weak_rows()
+        ui.model.update_all(rows)
+        sig = ["original", "video", 100]
+        for hit in cache.values():
+            hit.acoustic_backend = "cpu"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            ps, "relisten_cache_path", return_value=Path(tmp) / "reads.json"
+        ) as path, patch.object(ps, "relisten_audio_signature", return_value=sig), patch.object(
+            ps, "relisten_verification_spans", return_value=()
+        ), patch.object(ps, "load_compare_cache", return_value={}), patch.object(
+            rc, "expected_acoustic_backend", return_value="cpu"
+        ) as backend:
+            def save(hits):
+                return ps.save_relisten_results(hits, mode=rt.QWEN_FAST_MODE, audio_signature=sig)
+
+            self.assertEqual(save(list(cache.values())), 3)
+            ui.relisten.ensure_audio_loaded(sig)
+            self.assertTrue(ui.relisten.resolve_multipass_for_row(0, sig))
+            backend.return_value = "gpu"
+            ui.relisten.ensure_audio_loaded(sig)
+            self.assertFalse(ui.relisten.resolve_multipass_for_row(0, sig))
+            backend.return_value = "cpu"
+            ui.relisten.ensure_audio_loaded(sig)
+            atomic_write_json(path.return_value, dict(version=1, audio_source=sig, entries={}), keep_backup=False)
+            ui.relisten.ensure_audio_loaded(sig)
+            self.assertFalse(ui.relisten.resolve_multipass_for_row(0, sig))
+            with patch("app.application.project_service.atomic_write_json", side_effect=OSError("disk full")):
+                self.assertFalse(save(list(cache.values())))
+            key, first = next(iter(cache.items()))
+            newer = replace(first, qwen_text="外部の更新")
+            records = {key: dict(kind="multipass", mode=rt.QWEN_FAST_MODE, data=newer.to_dict())}
+            atomic_write_json(path.return_value, dict(version=1, audio_source=sig, entries=records), keep_backup=False)
+            mixed = ps.load_relisten_cache(read_only=True)
+            self.assertEqual(set(mixed), set(cache))
+            self.assertEqual(mixed[key].qwen_text, newer.qwen_text)
+        ui.workspace.subtitle_path = None
+
+    def test_low_priority_collapsed_words_do_not_suppress_duration_check(self):
+        track = _track()
+        track.raw_evidence = type(track.raw_evidence)(words=tuple(
+            replace(word, start_ms=i * 30, end_ms=i * 30 + 30, probability=0.97)
+            for i, word in enumerate(track.raw_evidence.words)))
+        track.subtitle_projection.cues[0].end_ms = 120
+        track.derived_verification.decisions = []
+        report = ASRVerifier().run_shadow(replace(track), run_secondary=False)
+        rows = data([dict(row(0, "忘れたよ"), segment_id="s1", start_time=0, end_time=120)])
+        queue = build_review_queue(rows, shadow_report=report)
+        self.assertEqual(len(plan_audio_checks(queue, rows, {}, {})), 1)
+
+    def test_sparse_recheck_charges_repeated_references_in_every_window(self):
+        from app.core.subtitle_processor.local_cli import build_local_cli_url
+        sent = []
+
+        def collect(**kwargs):
+            sent.append(json.loads(kwargs["messages"][1]["content"]))
+            return response()
+
+        rows = [dict(row(i, "次の会議は来月の火曜日に開催される予定です。資料を持ってきてください。"),
+                     translated_subtitle="下次会议定在下个月的星期二举行，请携带会议所需的相关资料。") for i in range(100)]
+        cfg = NS(llm_model="test", base_url=build_local_cli_url("agy"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sem.app_config, "CACHE_PATH", Path(tmp)):
+            sem.scan_subtitles(rows, language=LANG, context=None, config=cfg, cache_scope="fixture",
+                               client=fake(collect), recheck_only={r["segment_id"] for r in rows[::2]})
+        self.assertEqual(sum(len(req["rows"]) for req in sent), 50)
+        for req in sent:
+            refs = sum(len(w["before"]) + len(w["after"]) for w in req.get("windows", [req]))
+            self.assertLessEqual(len(req["rows"]) + refs, sem.BATCH_ROWS)
+            body = {k: v for k, v in req.items() if k in ("rows", "windows", "before", "after")}
+            self.assertLessEqual(len(json.dumps(body, ensure_ascii=False, separators=(",", ":"))), sem.BATCH_CHARS)
+
     def test_original_and_separated_signatures_use_the_workers_language_policy(self):
         track = _track()
         for language, audio, expected in [
@@ -116,6 +244,63 @@ class PreflightTests(unittest.TestCase):
             ws.project_generation += 1
             self.assertFalse(service.load_relisten_cache())
 
+    def test_cached_readings_refresh_on_file_spans_backend_and_audio_change(self):
+        from app.core.bk_asr import relisten_cache
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        ws = ui.workspace
+        ws.subtitle_path = "clip.srt"
+        service = ws.project_service
+        sig = ["original", "video", 100]
+        _, _, cache = weak_rows()
+        result = next(iter(cache.values()))
+        result.acoustic_backend = "test"
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            service, "relisten_cache_path", return_value=Path(folder) / "reads.json"
+        ) as path, patch.object(service, "relisten_audio_signature", return_value=sig) as audio, patch.object(
+            service, "relisten_verification_spans", return_value=()
+        ), patch.object(relisten_cache, "load_relisten_entries", wraps=relisten_cache.load_relisten_entries) as load:
+            self.assertEqual(service.save_relisten_results([result], mode=rt.QWEN_FAST_MODE, audio_signature=sig), 1)
+            load.reset_mock()
+            def read(backend="test", spans=()):
+                return service.load_relisten_cache(read_only=True, acoustic_backend=backend, verification_spans=spans)
+            self.assertEqual(read(), read())
+            self.assertEqual(load.call_count, 1)
+            self.assertTrue(next(iter(read(spans=((0, 1100),)).values())).unresolved_verification)
+            self.assertFalse(read("foreign"))
+            audio.return_value = ["original", "other"]
+            self.assertFalse(read())
+            audio.return_value = sig
+            self.assertTrue(read())
+            external = path.return_value.with_suffix(".tmp")
+            external.write_text("{}", encoding="utf-8")
+            external.replace(path.return_value)
+            self.assertFalse(read())
+
+    def test_preflight_uses_language_from_current_evidence_stamp(self):
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        ui.model.update_all(data([row(0)]))
+        ws = ui.workspace
+        ws.subtitle_path = "clip.srt"
+        ws.shadow_report = NS(telemetry={"audio_source": None}, evidence=[], audio_hash="")
+        service = ws.project_service
+        track = _track()
+        track.language = "en"
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            service, "relisten_audio_signature", return_value=["original", "audio"]
+        ), patch.object(service, "resolve_media_path", return_value="video"), patch(
+            "app.application.project_service.project_evidence_path", return_value=(Path(folder) / "asr.json",)
+        ) as evidence, patch("app.application.project_service.ASREvidenceTrack.load", return_value=track) as load:
+            service.pending_export_hallucinations()
+            service.pending_export_hallucinations()
+            self.assertEqual(load.call_count, 1)
+            track.language = "ja"
+            evidence.return_value[0].write_text("changed", encoding="utf-8")
+            with self.assertRaises(export.VerificationPending):
+                service.pending_export_hallucinations()
+            self.assertEqual(load.call_count, 2)
+
     def test_previous_report_retains_only_pending_ids_across_reopen_and_retry(self):
         rows = [row(i) for i in range(90)]
         for version in ("semantic-v20", "semantic-v21", sem.SEMANTIC_REVIEW_VERSION):
@@ -161,8 +346,37 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(valid_fast_reading(hit))
         hit.audio_metrics = {"review_windows": [(0, 5000, "はい"), (5000, 11000, ""), (11000, 15500, "")]}
         self.assertTrue(valid_fast_reading(hit))
+        hit.audio_metrics["review_windows"].pop(1)
+        self.assertFalse(valid_fast_reading(hit))
+        hit.audio_metrics["review_windows"] = [(0, 15500, "はい")]
+        self.assertFalse(valid_fast_reading(hit))
+        hit.start_ms, hit.end_ms = 200, 220
+        hit.audio_metrics["review_windows"] = [(0, 1220, "はい")]
+        self.assertTrue(valid_fast_reading(hit))
         rows["1"]["review_status"] = "frozen"
         self.assertFalse(plan_audio_checks(queue, rows, {}, {}))
+
+    def test_fused_recognition_card_retains_timing_check_independent_of_badges(self):
+        rows = data([dict(row(0), end_time=15500)])
+        common = dict(segment_id="s0", start_ms=0, end_ms=15500, primary_text="こんにちは",
+                      secondary_text="はい。")
+        recognition = ASRVerificationEvidence(
+            "r", **common, error_category="recognition_error", suspect_type="hallucination",
+            decision="shadow_candidate_recognition_error", reason_codes=["high_no_speech_prob"])
+        alignment = ASRVerificationEvidence(
+            "a", **common, error_category="alignment_anomaly", suspect_type="alignment_anomaly",
+            decision="shadow_candidate_alignment", reason_codes=["intra_cue_word_gap"])
+        report = NS(evidence=[recognition, alignment], audio_hash="abc")
+        unmerged = build_review_queue(rows, shadow_report=report, deduplicate_asr=False)
+        dismissed = {it.dismissal_key for it in unmerged if it.category == "alignment_anomaly"}
+        self.assertTrue(dismissed)
+        items = build_review_queue(rows, shadow_report=report)
+        item, = [it for it in items if it.source == "verifier"]
+        self.assertEqual(item.category, "recognition_error")
+        item.meta_badges.clear()
+        self.assertEqual(plan_audio_checks(items, rows, {}, {}), [(0, "1", 0, 15500, "こんにちは")])
+        after = build_review_queue(rows, shadow_report=report, dismissed_ids=dismissed)
+        self.assertFalse(plan_audio_checks(after, rows, {}, {}))
 
     def test_attaching_gap_reading_respects_suppression_and_replaces_obsolete_labels(self):
         for decision, dedup in [("shadow_logged", ""), ("shadow_noise_suppressed", ""),

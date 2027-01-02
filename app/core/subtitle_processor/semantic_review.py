@@ -37,10 +37,10 @@ from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v22"
+SEMANTIC_REVIEW_VERSION = "semantic-v23"
 # Only signed project reports with the same row stamps and review policy may
 # seed a scoped recheck. Never import old global disk checkpoints.
-_PROJECT_VERSIONS = (SEMANTIC_REVIEW_VERSION, "semantic-v21", "semantic-v20")
+_PROJECT_VERSIONS = (SEMANTIC_REVIEW_VERSION, "semantic-v22", "semantic-v21", "semantic-v20")
 _UNCERTAIN = "unconfirmed_attribution"  # internal only, never a model response kind
 _UNCERTAIN_LABEL = "疑点归属未确认"
 RARE_HITS = 3
@@ -522,26 +522,34 @@ def _invalidated_ids(report, stamps):
 
 
 def _recheck_batches(lines, positions):
-    """Budget target windows by actual union row/char coverage (no 7x inflation on contiguous runs)."""
-    if not positions:
-        return
-    start = 0
-    covered: set[int] = set()
-    size = 0
+    """Charge repeated neighbours once per serialized window, not once per timeline."""
+    start = count = size = 0
     n_lines = len(lines)
+    costs = {}
+
+    def cost(idx):
+        if idx not in costs:
+            line = lines[idx]
+            # A neighbour may become a target when extending a contiguous window.
+            # Budget the larger representation, including JSON escapes and its id.
+            wire = json.dumps(line, ensure_ascii=False, separators=(",", ":"))
+            costs[idx] = max(len(line[2]) + len(line[3]) + 20, len(wire) + len(str(line[0])) + 2)
+        return costs[idx]
+
     for i, pos in enumerate(positions):
         lo = max(0, pos - CONTEXT_ROWS)
         hi = min(n_lines, pos + CONTEXT_ROWS + 1)
-        added = [idx for idx in range(lo, hi) if idx not in covered]
-        add_chars = sum(len(lines[idx][2]) + len(lines[idx][3]) + 20 for idx in added)
-        if i > start and (len(covered) + len(added) > BATCH_ROWS or size + add_chars > BATCH_CHARS):
+        contiguous = i > start and positions[i - 1] + 1 == pos
+        left = min(n_lines, pos + CONTEXT_ROWS) if contiguous else lo
+        added = sum(cost(j) for j in range(left, hi)) + (0 if contiguous else 40)
+        if i > start and (count + hi - left > BATCH_ROWS or size + added > BATCH_CHARS):
             yield start, i
             start = i
-            covered = set(range(lo, hi))
-            size = sum(len(lines[idx][2]) + len(lines[idx][3]) + 20 for idx in covered)
-        else:
-            covered.update(added)
-            size += add_chars
+            count = size = 0
+            left = lo
+            added = sum(cost(j) for j in range(lo, hi)) + 40
+        count += hi - left
+        size += added
     if start < len(positions):
         yield start, len(positions)
 

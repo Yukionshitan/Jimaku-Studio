@@ -197,27 +197,31 @@ class CacheManager(BaseManager):
 
     def get_segment_translation(self, cache_key: str) -> Optional[Dict[str, Any]]:
         """获取单条字幕级翻译缓存（按完整上下文快照指纹精确匹配）"""
-        if not cache_key:
-            return None
+        return self.get_segment_translations([cache_key]).get(cache_key) if cache_key else None
+
+    def get_segment_translations(self, keys) -> Dict[str, Dict[str, Any]]:
+        """Read one translation window in a single session, indexed by exact cache key."""
+        keys = list(dict.fromkeys(k for k in keys if k))
+        if not keys:
+            return {}
+        hits = {}
         try:
             with self.db_manager.get_session() as session:
-                entry = (
-                    session.query(SegmentTranslationCache)
-                    .filter_by(cache_key=cache_key)
-                    .first()
-                )
-                if entry is None:
-                    return None
-                return {
-                    "source_text": str(entry.source_text or ""),
-                    "corrected_text": str(entry.corrected_text) if entry.corrected_text is not None else None,
-                    "translated_text": str(entry.translated_text or ""),
-                    "translation_basis": str(entry.translation_basis or "source"),
-                    "basis_text_hash": str(entry.basis_text_hash or ""),
-                }
+                for start in range(0, len(keys), 500):
+                    entries = session.query(SegmentTranslationCache).filter(
+                        SegmentTranslationCache.cache_key.in_(keys[start:start + 500]))
+                    for entry in entries:
+                        hits[entry.cache_key] = {
+                            "source_text": str(entry.source_text or ""),
+                            "corrected_text": str(entry.corrected_text) if entry.corrected_text is not None else None,
+                            "translated_text": str(entry.translated_text or ""),
+                            "translation_basis": str(entry.translation_basis or "source"),
+                            "basis_text_hash": str(entry.basis_text_hash or ""),
+                        }
+            return hits
         except Exception as e:
             self.logger.error(f"Error getting segment translation cache: {str(e)}")
-            return None
+            return {}
 
     def set_segment_translation(
         self,
@@ -232,21 +236,20 @@ class CacheManager(BaseManager):
         basis_text_hash: str = "",
     ) -> None:
         """写入或更新单条字幕级翻译缓存（仅应写入健康行）"""
-        if not cache_key or not translated_text:
-            return
+        self.set_segment_translations([dict(
+            cache_key=cache_key, model_name=model_name, target_language=target_language,
+            source_text=source_text, corrected_text=corrected_text, translated_text=translated_text,
+            translation_basis=translation_basis, basis_text_hash=basis_text_hash,
+        )])
+
+    def set_segment_translations(self, records) -> int:
+        """Upsert the healthy rows of one window together without splitting the transaction."""
+        entries = [r for r in records if r.get("cache_key") and r.get("translated_text")]
+        if not entries:
+            return 0
         try:
             with self.db_manager.get_session() as session:
-                stmt = insert(SegmentTranslationCache).values(
-                    cache_key=cache_key,
-                    model_name=model_name,
-                    target_language=target_language,
-                    source_text=source_text,
-                    corrected_text=corrected_text,
-                    translated_text=translated_text,
-                    translation_basis=translation_basis,
-                    basis_text_hash=basis_text_hash,
-                    created_at=datetime.utcnow(),
-                )
+                stmt = insert(SegmentTranslationCache.__table__)
                 stmt = stmt.on_conflict_do_update(
                     index_elements=["cache_key"],
                     set_={
@@ -257,10 +260,11 @@ class CacheManager(BaseManager):
                         "created_at": stmt.excluded.created_at,
                     },
                 )
-                session.execute(stmt)
-                session.commit()
+                session.execute(stmt, entries)
+            return len(entries)
         except Exception as e:
             self.logger.error(f"Error setting segment translation cache: {str(e)}")
+            return 0
 
     def update_usage_stats(
         self, operation_type: str, service_name: str, token_count: int = 0

@@ -1,5 +1,5 @@
 """Request planning, reply recovery, validation and cache policy for a single LLM chunk."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from string import Template
 from typing import TYPE_CHECKING, Callable, Dict, Optional, List, Any, Sequence, Set
 import json
@@ -37,6 +37,10 @@ class ChunkPlan:
     params: dict
     cached_partial_rows: dict
     seg_request: Optional[TranslationRequest]
+    # Retries use the parent's exact prompt, source window and cache identity.
+    # Only the owner writes results, including any exclusions found by children.
+    child: bool = False
+    excluded: set = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -68,12 +72,12 @@ class BatchProcessor:
 
     def run(
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
-        _skip_segment_cache: bool = False,
+        _parent_plan=None,
     ):
         self.translator._check_running()
         plan = self._prepare_chunk(
             subtitle_chunk, before, after, _known_rows, _validated,
-            _skip_segment_cache=_skip_segment_cache,
+            _parent_plan=_parent_plan,
         )
         active_keys = [key for key in subtitle_chunk if key not in plan.cached_partial_rows]
         if not active_keys:
@@ -105,9 +109,16 @@ class BatchProcessor:
         )
 
     def _prepare_chunk(
-        self, subtitle_chunk, before, after, _known_rows, _validated, *, _skip_segment_cache: bool = False,
+        self, subtitle_chunk, before, after, _known_rows, _validated, *, _parent_plan=None,
     ) -> ChunkPlan:
         all_keys = list(subtitle_chunk)
+        known_rows = _known_rows or {}
+        cached_partial_rows = {k: known_rows[k] for k in all_keys if k in known_rows}
+        if _validated:
+            cached_partial_rows.update({k: _validated[k] for k in all_keys if k in _validated and k not in known_rows})
+        if _parent_plan is not None:
+            return replace(_parent_plan, subtitle_chunk=subtitle_chunk, before=before, after=after,
+                           cached_partial_rows=cached_partial_rows, child=True)
         raw_texts_by_key = {k: self.translator._source_text(subtitle_chunk[k]) for k in all_keys}
         neighbor_texts = [self.translator._source_text(r) for r in (*before, *after)]
 
@@ -145,17 +156,10 @@ class BatchProcessor:
 
         # Phase 2B two-layer per-segment cache: freeze BatchContextSnapshot BEFORE lookup
         use_segment_cache = (
-            not _skip_segment_cache
-            and (
-                isinstance(self.translator.cache_manager, CacheManager)
-                or getattr(self.translator.cache_manager, "_use_segment_cache", False) is True
-            )
+            isinstance(self.translator.cache_manager, CacheManager)
+            or getattr(self.translator.cache_manager, "_use_segment_cache", False) is True
         )
         seg_request = None
-        known_rows = _known_rows or {}
-        cached_partial_rows = {k: known_rows[k] for k in all_keys if k in known_rows}
-        if _validated:
-            cached_partial_rows.update({k: _validated[k] for k in all_keys if k in _validated and k not in known_rows})
         if use_segment_cache:
             eff_base = self.translator._base_url
             exact_dnt_slots = [mask_res.exact_spans_by_row.get(k, ()) for k in all_keys]
@@ -247,7 +251,7 @@ class BatchProcessor:
         keys = list(request.active_chunk)
         target_req_ids = [request.key_to_req_id[k] for k in keys]
         cached = None
-        if plan.seg_request is None:
+        if plan.seg_request is None and not plan.child:
             cached = (
                 self.translator.cache_manager.get_llm_result(request.content, self.translator.model, **plan.params)
                 if self.translator.use_cache
@@ -344,7 +348,6 @@ class BatchProcessor:
             max_sub_items,
             before=plan.before,
             after=plan.after,
-            context_lines=self.translator.context_lines,
         )
         merged = dict(plan.cached_partial_rows)
         for sub in sub_chunks:
@@ -357,7 +360,7 @@ class BatchProcessor:
                 _bisect_depth=1,
                 _known_rows=sub_known,
                 _validated=validated,
-                _skip_segment_cache=True,
+                _parent_plan=plan,
             )
             merged.update(sub_res)
             if validated is not None:
@@ -366,26 +369,28 @@ class BatchProcessor:
                     for k, row in sub_res.items()
                     if k not in sub_known and row and row.translation and not (row.review_note or "").strip()
                 })
-        if plan.seg_request is not None and self.translator.use_cache:
+        if not plan.child and plan.seg_request is not None and self.translator.use_cache:
             self.persist_healthy_segment_cache(
                 request=plan.seg_request,
                 subtitle_chunk=plan.subtitle_chunk,
                 rows=merged,
                 cache_manager=self.translator.cache_manager,
+                excluded_keys=plan.excluded,
             )
         return merged
 
     def _bisect_and_cache(self, plan: ChunkPlan, depth, validated):
         bisected = self.translator._bisect_chunk(
-            plan.subtitle_chunk, plan.before, plan.after, depth, plan.cached_partial_rows, validated,
+            plan.subtitle_chunk, plan.before, plan.after, depth, plan.cached_partial_rows, validated, parent_plan=plan,
         )
         merged = {**plan.cached_partial_rows, **bisected}
-        if plan.seg_request is not None and self.translator.use_cache:
+        if not plan.child and plan.seg_request is not None and self.translator.use_cache:
             self.persist_healthy_segment_cache(
                 request=plan.seg_request,
                 subtitle_chunk=plan.subtitle_chunk,
                 rows=merged,
                 cache_manager=self.translator.cache_manager,
+                excluded_keys=plan.excluded,
             )
         return merged
 
@@ -685,21 +690,21 @@ class BatchProcessor:
     def _cache_batch_result(self, plan: ChunkPlan, request: ActiveRequest, rows, refresh_cache,
                             auto_skipped_keys, remaining, l2_risks, source_locked_keys):
         merged_rows = {**plan.cached_partial_rows, **rows}
+        if not self.translator.use_cache:
+            return merged_rows
+        unhealthy_keys = (set(auto_skipped_keys) | source_locked_keys
+                          | {request.key_at_pos[pos] for pos in set(remaining) | set(l2_risks)})
+        if plan.child:
+            plan.excluded.update(unhealthy_keys)
+            return merged_rows
         if plan.seg_request is not None:
-            if self.translator.use_cache:
-                unhealthy_keys = (
-                    set(auto_skipped_keys)
-                    | {request.key_at_pos[pos] for pos in remaining}
-                    | {request.key_at_pos[pos] for pos in l2_risks}
-                    | source_locked_keys
-                )
-                self.persist_healthy_segment_cache(
-                    request=plan.seg_request,
-                    subtitle_chunk=plan.subtitle_chunk,
-                    rows=merged_rows,
-                    cache_manager=self.translator.cache_manager,
-                    excluded_keys=unhealthy_keys,
-                )
+            self.persist_healthy_segment_cache(
+                request=plan.seg_request,
+                subtitle_chunk=plan.subtitle_chunk,
+                rows=merged_rows,
+                cache_manager=self.translator.cache_manager,
+                excluded_keys=unhealthy_keys,
+            )
         else:
             saved_items = [
                 {

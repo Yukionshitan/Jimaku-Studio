@@ -283,11 +283,9 @@ def plan_audio_checks(items, data, pending, advisories):
             if not item.region_members and item.segment_id and item.segment_id != row.get("segment_id"):
                 continue
             duration = row["end_time"] - row["start_time"]
-            needs_windows = (
-                item.category == CATEGORY_ALIGNMENT
-                or item.item_id.startswith("heur-duration:")
-                or any(b in (item.meta_badges or ()) for b in ("极短字幕", "超长字幕"))
-            ) and (0 < duration < 300 or duration >= 10000)
+            needs_windows = (item.category == CATEGORY_ALIGNMENT or item.has_alignment_alert) and (
+                0 < duration < 300 or duration >= 10000
+            )
             # A verifier's entire-cue transcript cannot establish window coverage.
             # Only a validated fast-cache entry can skip these diagnostic clips.
             if has_secondary and not needs_windows:

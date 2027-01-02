@@ -21,7 +21,7 @@ from typing import Any, List, Optional, Set
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
-from app.core.bk_asr.asr_evidence import ASREvidenceTrack, load_project_evidence, project_evidence_path
+from app.core.bk_asr.asr_evidence import ASREvidenceTrack, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio, verifier_uses_audio
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions, weak_repetition_regions
 from app.core.bk_asr.asr_verifier import (
@@ -49,6 +49,7 @@ from app.core.bk_asr.row_retranscriber import (
 from app.core.subtitle_media import find_media, remember_media
 from app.core.subtitle_processor.export_hallucinations import (
     VerificationPending, pending_hallucinations, review_draft_path, saved_review_queue,
+    require_current_report, validate_report_inputs,
 )
 from app.core.subtitle_processor.review_queue import build_review_queue
 from app.core.subtitle_processor.segment_identity import new_segment_id
@@ -187,9 +188,14 @@ class ProjectService:
         self._loaded_subtitle_inputs: tuple | None = None
         self._reviewed_output_inputs: tuple | None = None
         self._relisten_evidence_stamp = None
+        self._relisten_track = None
+        self._validated_shadow = None
+        self._verifies_original_audio = None
         self._reading_snapshot = None
         self._unsaved_audio = None
         self._unsaved_fast = {}
+        self._unsaved_stamp = None
+        self._reading_revision = 0
         self._verification_regions = None
 
     def _current_draft_path(self) -> Optional[Path]:
@@ -300,9 +306,13 @@ class ProjectService:
         try:
             stamp = _evidence_stamp(path)
         except OSError:
+            self._relisten_evidence_stamp = self._relisten_track = None
             return None
         if stamp != self._relisten_evidence_stamp:
             track = ASREvidenceTrack.load(path)
+            self._relisten_track = track
+            self._validated_shadow = None
+            self._verifies_original_audio = verifier_uses_audio(track, "original") if track else None
             self._verification_regions = (
                 unresolved_verification_regions(track.derived_verification.decisions, track.asr_run_id) if track else None
             )
@@ -320,18 +330,37 @@ class ProjectService:
     def _session_audio_key(self, source):
         return (self.workspace.project_generation, self.workspace.subtitle_path, tuple(source or ()))
 
-    def remember_unsaved_fast(self, results, source):
-        from app.core.bk_asr.relisten_cache import valid_fast_reading
+    def relisten_cache_revision(self):
+        """Check once at a UI operation boundary, never once per row in a batch."""
+        from app.core.bk_asr.relisten_cache import expected_acoustic_backend
+        path = self.relisten_cache_path()
+        return (self.workspace.project_generation, path, _file_stamp(path) if path else None,
+                expected_acoustic_backend(None), self._reading_revision)
+
+    @staticmethod
+    def _fast_record(records, key, backend):
+        # Include legacy entries without a backend prefix.
+        return (records.get(key), records.get(f"backend:{backend}|{key}"))
+
+    def remember_unsaved_fast(self, results, source, *, previous=None):
+        from app.core.bk_asr.relisten_cache import read_relisten_records, valid_fast_reading
         if not source:
             return
         key = self._session_audio_key(source)
         if key != self._unsaved_audio:
             self._unsaved_audio = key
             self._unsaved_fast.clear()
+        if previous is None:
+            previous = read_relisten_records(self.relisten_cache_path(), source)
         for result in results:
             if valid_fast_reading(result) and not result.is_merged:
                 span = relisten_span_key(result.start_ms, result.end_ms, result.current_text)
-                self._unsaved_fast[f"{QWEN_FAST_MODE}|{span}"] = result
+                lookup = f"{QWEN_FAST_MODE}|{span}"
+                backend = result.acoustic_backend
+                self._unsaved_fast[lookup, backend] = result, self._fast_record(previous, lookup, backend)
+        self._unsaved_stamp = None
+        self._reading_revision += 1
+        self._reading_snapshot = None
 
     def load_relisten_cache(
         self,
@@ -342,7 +371,7 @@ class ProjectService:
         read_only: bool = False,
     ) -> dict[str, MultiPassRowResult | RowRetranscribeResult]:
         """Load persisted re-listen results keyed by ``<mode>|<span_key>``."""
-        from app.core.bk_asr.relisten_cache import expected_acoustic_backend, load_relisten_entries
+        from app.core.bk_asr.relisten_cache import expected_acoustic_backend, load_relisten_entries, read_relisten_records
         path = self.relisten_cache_path(media_path=media_path)
         if not self._unsaved_fast and (path is None or not path.is_file()):
             return {}
@@ -351,7 +380,16 @@ class ProjectService:
         spans = verification_spans if verification_spans is not None else self.relisten_verification_spans(media_path)
         # Only observers share the parsed entries. Dialogs and rescorers need
         # independent, mutable candidates and must never contaminate this snapshot.
-        stamp = _file_stamp(path) if read_only and path else None
+        local = self._unsaved_fast and self._session_audio_key(source) == self._unsaved_audio
+        revision = (path, _file_stamp(path) if path else None) if read_only or local else None
+        stamp = revision[1] if read_only else None
+        records = None
+        if local and revision != self._unsaved_stamp:
+            records = read_relisten_records(path, source)
+            for identity, (_, old) in list(self._unsaved_fast.items()):
+                if self._fast_record(records, *identity) != old:
+                    del self._unsaved_fast[identity]
+            self._unsaved_stamp = revision
         if callable(spans):
             spans = spans()
         if spans is not None:
@@ -360,11 +398,12 @@ class ProjectService:
         if stamp and self._reading_snapshot and self._reading_snapshot[0] == key:
             cache = self._reading_snapshot[1].copy()
         else:
-            cache = load_relisten_entries(path, source, acoustic_backend=backend, verification_spans=spans)
+            cache = load_relisten_entries(path, source, acoustic_backend=backend, verification_spans=spans,
+                                          records=records)
             if stamp and cache and _file_stamp(path) == stamp:
                 self._reading_snapshot = key, cache.copy()
-        if self._unsaved_fast and self._session_audio_key(source) == self._unsaved_audio:
-            for key, result in self._unsaved_fast.items():
+        if local:
+            for (key, _), (result, _) in self._unsaved_fast.items():
                 if acoustic_cache_compatible(result, backend):
                     cache[key] = with_verification_spans(result, spans)
         return cache
@@ -407,6 +446,7 @@ class ProjectService:
             except (OSError, ValueError):
                 existing_entries = {}
 
+        previous = existing_entries.copy() if mode == QWEN_FAST_MODE else None
         saved = 0
         for item in results:
             if not isinstance(item, (MultiPassRowResult, RowRetranscribeResult)) or not item.decode_succeeded:
@@ -445,13 +485,13 @@ class ProjectService:
         except OSError as exc:
             logger.warning("保存重听缓存失败 %s：%s", path, exc)
             if mode == QWEN_FAST_MODE:
-                self.remember_unsaved_fast(results, source)
+                self.remember_unsaved_fast(results, source, previous=previous)
             return 0
         if mode == QWEN_FAST_MODE and self._session_audio_key(source) == self._unsaved_audio:
             for result in results:
                 if isinstance(result, MultiPassRowResult) and result.decode_succeeded and not result.is_merged:
                     span = relisten_span_key(result.start_ms, result.end_ms, result.current_text)
-                    self._unsaved_fast.pop(f"{mode}|{span}", None)
+                    self._unsaved_fast.pop((f"{mode}|{span}", result.acoustic_backend), None)
         self._reading_snapshot = None
         self.workspace.relisten_cache_changed.emit()
         return saved
@@ -871,31 +911,39 @@ class ProjectService:
             return []
         ws.sync_segment_index()
         # Export can happen before the background verifier has populated the page.
-        if ws.shadow_report is not None and ws.shadow_verification_running:
-            raise VerificationPending()
         telemetry = getattr(ws.shadow_report, "telemetry", {}) or {}
-        if telemetry.get("detector_policy_version", DETECTOR_POLICY_VERSION) != DETECTOR_POLICY_VERSION:
-            raise VerificationPending()
-        if "audio_source" in telemetry:
-            sig = self.relisten_audio_signature()
-            expected = sig
-            if sig and ws.subtitle_path:
-                track, _ = load_project_evidence(
-                    ws.subtitle_path,
-                    self.resolve_media_path(persist_to_workspace=False),
-                )
-                if track is not None:
-                    expected = sig if verifier_uses_audio(track, sig[0]) else None
-            if telemetry["audio_source"] != expected:
-                raise VerificationPending()
+        if ws.shadow_report is not None:
+            require_current_report(ws.shadow_report, verifying=ws.shadow_verification_running)
         if ws.shadow_report is None and ws.subtitle_path:
             queue = saved_review_queue(
                 self.model._data, ws.subtitle_path, self.resolve_media_path(persist_to_workspace=False),
                 ws.dismissed_review_ids, verifying=ws.shadow_verification_running,
             )
         else:
+            # The evidence stamp covers both the primary file and its backup.
+            # Read language policy and regions from that same snapshot.
+            regions = self.verification_regions()
+            if ws.subtitle_path and hasattr(ws.shadow_report, "matches_track"):
+                if self._relisten_track is None or self._relisten_evidence_stamp is None:
+                    raise VerificationPending()
+                report = ws.shadow_report
+                sig = self.relisten_audio_signature()
+                identity = (self._relisten_evidence_stamp, report.asr_run_id, report.audio_hash,
+                            report.verifier_version, report.projection_digest, telemetry.get("input_digest"),
+                            telemetry.get("projection_structure"), telemetry.get("projection_bound"),
+                            telemetry.get("detector_policy_version"), repr(telemetry.get("audio_source")), repr(sig))
+                if identity != self._validated_shadow:
+                    validate_report_inputs(report, self._relisten_track, sig)
+                    self._validated_shadow = identity
+            elif "audio_source" in telemetry:
+                sig = self.relisten_audio_signature()
+                expected = sig
+                if sig and sig[0] == "original" and regions is not None and self._verifies_original_audio is False:
+                    expected = None
+                if telemetry["audio_source"] != expected:
+                    raise VerificationPending()
             queue = build_review_queue(
-                self.model._data, shadow_report=ws.shadow_report, verification_regions=self.verification_regions() or (),
+                self.model._data, shadow_report=ws.shadow_report, verification_regions=regions or (),
                 dismissed_ids=ws.dismissed_review_ids, deduplicate_asr=False,
             )
         return pending_hallucinations(self.model._data, queue, ws.dismissed_review_ids,

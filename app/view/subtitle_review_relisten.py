@@ -92,6 +92,7 @@ class RelistenController(QObject):
         self.split_write_guards = None
         self.split_target_item_id: str = ""
         self.persisted_relisten_audio = None
+        self._persisted_revision = None
         self.split_audio_signature = None
 
     def reset_for_project(self) -> None:
@@ -102,6 +103,7 @@ class RelistenController(QObject):
         self.multipass_cache.clear()
         self.persisted_relisten_cache = {}
         self.persisted_relisten_audio = None
+        self._persisted_revision = None
         self.auto_gap_cache.clear()
         self.multipass_target = None
         self.multipass_audio_signature = None
@@ -113,16 +115,21 @@ class RelistenController(QObject):
         return self.persisted_relisten_cache if signature == self.persisted_relisten_audio else {}
 
     def ensure_audio_loaded(self, signature):
-        if signature != self.persisted_relisten_audio:
+        if (signature != self.persisted_relisten_audio or
+                (self.workspace.subtitle_path and self._persisted_revision != self.project_service.relisten_cache_revision())):
             self.reload_persisted_relisten_cache(refresh_inspector=False)
-
-    def has_gap_readings(self) -> bool:
-        return bool(self.auto_gap_cache or self.persisted_relisten_cache)
 
     def gap_reading(self, start, end, signature):
         key = f"{QWEN_FAST_MODE}|{relisten_span_key(start, end, '')}"
         cached = self.auto_gap_cache.get(key)
         if cached and cached[0] == signature:
+            if not self.workspace.subtitle_path:
+                # Untitled projects have no disk revision to reload. Validate
+                # the session reading directly instead of clearing it on access.
+                from app.core.bk_asr.relisten_cache import expected_acoustic_backend
+                from app.core.bk_asr.row_retranscriber import acoustic_cache_compatible
+                if not acoustic_cache_compatible(cached[1], expected_acoustic_backend()):
+                    return None
             return cached[1]
         return self.persisted_for_audio(signature).get(key)
 
@@ -161,7 +168,13 @@ class RelistenController(QObject):
         )
 
     def reload_persisted_relisten_cache(self, *_args, refresh_inspector: bool = True) -> None:
-        self.persisted_relisten_audio = self.project_service.relisten_audio_signature()
+        revision = self.project_service.relisten_cache_revision()
+        signature = self.project_service.relisten_audio_signature()
+        if revision != self._persisted_revision or self.persisted_relisten_audio != signature:
+            self.auto_gap_cache.clear()
+            self.multipass_cache.clear()
+        self._persisted_revision = revision
+        self.persisted_relisten_audio = signature
         self.persisted_relisten_cache = self.project_service.load_relisten_cache()
         self.persisted_compare_cache = self.project_service.load_compare_cache()
         if self.persisted_relisten_cache:
@@ -185,6 +198,9 @@ class RelistenController(QObject):
             self.view._update_inspector(self.view._selected_item, keep_gap_text=True)
 
     def resolve_multipass_for_row(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Optional[tuple[tuple, MultiPassRowResult]]:
+        if audio_signature is _CURRENT_AUDIO:
+            audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+            self.ensure_audio_loaded(audio_signature)
         current_key = self.multipass_key(row_index, audio_signature)
         if current_key is None:
             return None
@@ -936,6 +952,9 @@ class RelistenController(QObject):
 
     def cache_status_for_row(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Tuple[bool, bool]:
         """Return `(has_qwen_fast_cache, has_legacy_only_cache)` for one subtitle row."""
+        if audio_signature is _CURRENT_AUDIO:
+            audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+            self.ensure_audio_loaded(audio_signature)
         current_key = self.multipass_key(row_index, audio_signature)
         if current_key is None:
             return False, False
@@ -1005,6 +1024,7 @@ class RelistenController(QObject):
         audio_rows = set()
         by_row: dict[int, RelistenCandidateRow] = {}
         audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+        self.ensure_audio_loaded(audio_signature)
 
         def _ensure_candidate(row_index: int) -> Optional[RelistenCandidateRow]:
             if row_index in by_row:

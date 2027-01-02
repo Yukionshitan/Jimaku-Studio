@@ -205,6 +205,7 @@ class AgentReviewController(QObject):
         signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
         if not signature:
             return {}
+        self.relisten.ensure_audio_loaded(signature)
         cache = self.relisten.persisted_for_audio(signature)
 
         def resolve(idx):
@@ -335,9 +336,11 @@ class AgentReviewController(QObject):
 
     def attach_gap_readings(self, items):
         from app.core.subtitle_processor.review_detection import attach_gap_readings
-        if not self.relisten.has_gap_readings():
+        if not any(item.source == "verifier" and item.row_index < 0 for item in items):
             return
         signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+        if signature and self.workspace.subtitle_path:
+            self.relisten.ensure_audio_loaded(signature)
         if signature:
             attach_gap_readings(items, lambda start, end: self.relisten.gap_reading(start, end, signature))
 
@@ -429,7 +432,7 @@ class AgentReviewController(QObject):
         if signature != self.project_service.relisten_audio_signature(media):
             self.view.task_progress.fail(self.view.tr("原声已变化，已丢弃过期重听结果"))
             return
-        if saved < len(valid):
+        if saved < len(valid) and not self.project_service.relisten_cache_path(media_path=media):
             self.project_service.remember_unsaved_fast(valid, signature)
         self.relisten.cache_detection_results(valid, signature)
         self.view._refresh_queue()
@@ -500,6 +503,7 @@ class AgentReviewController(QObject):
             candidate_rows = selected if len(selected) >= 2 else range(self.model.rowCount())
         mp_by_row = {}
         audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
+        self.relisten.ensure_audio_loaded(audio_signature)
         for row_idx in candidate_rows:
             resolved = self.relisten.resolve_multipass_for_row(row_idx, audio_signature)
             if resolved is None:

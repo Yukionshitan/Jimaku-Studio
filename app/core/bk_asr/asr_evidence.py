@@ -713,7 +713,7 @@ class ASREvidenceTrack:
                     if is_bak:
                         logger.warning("主 ASR 证据文件损坏，已从备份恢复：%s", candidate)
                     return track
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                 logger.warning("读取 ASR 证据文件失败 %s: %s", candidate, exc)
         return None
 

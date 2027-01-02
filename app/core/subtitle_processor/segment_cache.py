@@ -18,13 +18,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from app.core.bk_asr.asr_data import normalize_basis_text
+from app.core.storage.cache_manager import CacheManager
 from app.core.subtitle_processor.translation_alignment import (
     TranslationRow,
     make_translation_row,
 )
 
 SEGMENT_CACHE_PROMPT_VERSION = "v2.3-ordered-window"
-CLI_SEGMENT_CACHE_PROMPT_VERSION = "v2.4-compact-window"
+CLI_SEGMENT_CACHE_PROMPT_VERSION = "v2.5-full-split-context"
 
 
 def _gap_bucket(row: Any) -> str:
@@ -103,6 +104,15 @@ class BatchContextSnapshot:
             ],
             "after": [_row_norm_text(r) for r in after],
         }
+        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
+        local = is_local_cli_url(base_url)
+        if local:
+            # Compact CLI requests include pause and duration on both sides.
+            # Preserve relative timing even when an edit stays in one gap bucket.
+            window_payload["timing"] = [
+                [row.get("gap"), row.get("dur")] if isinstance(row, dict) else None
+                for row in (*before, *batch_rows, *after)
+            ]
         if any(dnt_slots):
             # Include exact un-normalized protected substrings so NFKC/whitespace folding
             # never causes a false cache hit across distinct DNT literals.
@@ -110,8 +120,7 @@ class BatchContextSnapshot:
         window_hash = hashlib.sha256(
             json.dumps(window_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
-        from app.core.subtitle_processor.local_cli.spec import is_local_cli_url
-        version = CLI_SEGMENT_CACHE_PROMPT_VERSION if is_local_cli_url(base_url) else SEGMENT_CACHE_PROMPT_VERSION
+        version = CLI_SEGMENT_CACHE_PROMPT_VERSION if local else SEGMENT_CACHE_PROMPT_VERSION
         return cls(
             window_context_hash=window_hash,
             source_language=(source_language or "").strip().lower(),
@@ -168,30 +177,30 @@ def build_translation_request(
 ) -> TranslationRequest:
     """Query per-segment cache for each slot in the frozen BatchContextSnapshot."""
     req = TranslationRequest(snapshot=snapshot)
-    keys = list(subtitle_chunk.keys())
-    for slot_idx, key in enumerate(keys):
+    for slot_idx, key in enumerate(subtitle_chunk):
         if key in readonly_keys:
             continue
-        src = _row_norm_text(subtitle_chunk[key])
+        if not use_cache:
+            req.missing_keys.append(key)
+            continue
+        req.segment_keys[key] = snapshot.segment_cache_key(slot_idx, _row_norm_text(subtitle_chunk[key]))
+    if not req.segment_keys:
+        return req
+    # Respect custom backends that implement or override only the single-key API.
+    lookup = cache_manager.get_segment_translation
+    if getattr(lookup, "__func__", None) is CacheManager.get_segment_translation:
+        lookup = cache_manager.get_segment_translations(req.segment_keys.values()).get
+    for key, ckey in req.segment_keys.items():
+        hit = lookup(ckey)
+        if not isinstance(hit, dict) or not str(hit.get("translated_text") or "").strip():
+            req.missing_keys.append(key)
+            continue
         raw_src = (
             str(subtitle_chunk[key].get("src", ""))
             if isinstance(subtitle_chunk[key], dict)
             else str(subtitle_chunk[key] or "")
         )
-        ckey = snapshot.segment_cache_key(slot_idx, src)
-        req.segment_keys[key] = ckey
-        if not use_cache:
-            req.missing_keys.append(key)
-            continue
-        hit = cache_manager.get_segment_translation(ckey)
-        if isinstance(hit, dict) and str(hit.get("translated_text") or "").strip():
-            req.cached_rows[key] = make_translation_row(
-                raw_src,
-                hit.get("corrected_text"),
-                hit["translated_text"],
-            )
-        else:
-            req.missing_keys.append(key)
+        req.cached_rows[key] = make_translation_row(raw_src, hit.get("corrected_text"), hit["translated_text"])
     return req
 
 
@@ -205,9 +214,11 @@ def persist_healthy_segment_cache(
 ) -> int:
     """Persist ONLY healthy rows (no L1 failure, no unresolved L2 risk, not skipped)."""
     excluded = excluded_keys or set()
-    written = 0
+    records = []
     for key, ckey in request.segment_keys.items():
-        if key in excluded or key not in rows:
+        # Exact hits are read-only. L3 may have source-locked their displayed
+        # translation, which must never replace the original batch result.
+        if key in request.cached_rows or key in excluded or key not in rows:
             continue
         row = rows[key]
         if not (row.translation or "").strip() or (row.review_note or "").strip():
@@ -220,8 +231,8 @@ def persist_healthy_segment_cache(
         proposed_corr = (
             row.corrected_text if row.translation_basis == "proposed_correction" else None
         )
-        cache_manager.set_segment_translation(
-            ckey,
+        records.append(dict(
+            cache_key=ckey,
             model_name=request.snapshot.model_name,
             target_language=request.snapshot.target_language,
             source_text=raw_src,
@@ -229,6 +240,12 @@ def persist_healthy_segment_cache(
             translated_text=row.translation,
             translation_basis=row.translation_basis or "source",
             basis_text_hash=row.basis_text_hash,
-        )
-        written += 1
-    return written
+        ))
+    if not records:
+        return 0
+    write = cache_manager.set_segment_translation
+    if getattr(write, "__func__", None) is CacheManager.set_segment_translation:
+        return cache_manager.set_segment_translations(records)
+    for record in records:
+        write(record.pop("cache_key"), **record)
+    return len(records)

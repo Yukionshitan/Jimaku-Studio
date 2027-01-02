@@ -9,6 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import isolated_app_data  # noqa: F401  # must import before app modules
 from qt_test_support import IsolatedQtTestCase
@@ -192,6 +193,49 @@ class TestLocalCLITranslatorAndGeminiIsolation(IsolatedQtTestCase):
             self.assertEqual(translator2.metrics.cache_hits, 48)
         finally:
             translator2.stop()
+
+    def test_ambiguous_reading_sees_parent_context_and_obeys_cache_policy_on_every_split(self):
+        from tests.test_translation_core_v2 import _resp
+
+        def run(driver, *, enabled=True, model="same-split-model", shrink=True):
+            seq = [f"これは第{i + 1}節の例文です。" for i in range(48)]
+            seq[24], seq[39] = "川に新しい橋がかかった。", "あのはしは長かったね。"
+            data = ASRData([ASRDataSeg(src, i * 2000, i * 2000 + 1500, segment_id=f"seg_{i+1:04d}")
+                            for i, src in enumerate(seq)])
+
+            def reply(**kwargs):
+                raw = kwargs["messages"][-1]["content"]
+                targets = json.loads(raw)["targets"]
+                if shrink and len(targets) > 12:
+                    return _resp('{"items":[', finish_reason="length")
+                answer = "那座桥真长啊。" if "川に新しい橋" in raw else "那双筷子真长啊。"
+                return _resp({"items": [dict(id=t["id"], corrected_text=None,
+                    translation=answer if t["src"].startswith("あのはし") else f"这是第{int(t['start']/2+1)}节的例句。")
+                    for t in targets]})
+
+            with patch.object(OpenAITranslator, "_init_client"), patch(
+                "app.core.subtitle_processor.translate.CACHE_PATH", self.tmp_dir
+            ):
+                tr = OpenAITranslator(thread_num=1, batch_num=24, source_language="ja", target_language="简体中文",
+                                      model=model, base_url=build_local_cli_url(driver), api_key="fake",
+                                      use_cache=enabled, project_hint="split-disambiguation")
+                tr.client = Mock()
+                tr.client.chat.completions.create.side_effect = reply
+                try:
+                    with patch.object(tr.cache_manager, "set_llm_result") as write:
+                        result = tr.translate_subtitle(data)
+                    self.assertEqual(result.segments[39].translated_text, "那座桥真长啊。")
+                    if not enabled:
+                        write.assert_not_called()
+                    return tr.metrics.cache_hits
+                finally:
+                    tr.stop()
+
+        self.assertEqual(run("agy", enabled=False), 0)
+        self.assertEqual(run("agy", enabled=False, model=""), 0)
+        self.assertEqual(run("agy"), 0)
+        self.assertEqual(run("agy", shrink=False), 48)
+        self.assertEqual(run("codex"), 0)
 
     def test_cli_quota_error_aborts_immediately_as_fatal_error(self):
         fake = _write_fake_translator_cli(self.tmp_dir, "agy", mode="quota")

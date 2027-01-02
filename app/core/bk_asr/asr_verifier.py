@@ -1449,9 +1449,10 @@ class ASRVerifierReport:
                 continue
             try:
                 payload = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(payload, dict) and "evidence" in payload:
+                if (isinstance(payload, dict) and isinstance(payload.get("evidence"), list)
+                        and all(isinstance(record, dict) for record in payload["evidence"])):
                     return cls.from_dict(payload)
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                 logger.warning("读取 Shadow ASRVerifier 持久化文件失败 %s: %s", candidate, exc)
         return None
 

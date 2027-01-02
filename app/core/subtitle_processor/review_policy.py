@@ -285,6 +285,8 @@ class ReviewQueueItem:
     text_only_issue: bool = False
     related_rows: tuple[int, ...] = ()
     candidate_b_is_correction: bool = False
+    # A recognition warning can be the visible card for a separate timing issue.
+    has_alignment_alert: bool = False
 
     def preview_text(self, *, compact=False) -> str:
         alternative = self.candidate_b_text if self.candidate_b_text != self.official_text else ""

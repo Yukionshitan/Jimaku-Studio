@@ -225,9 +225,9 @@ class BaseTranslator(ABC):
             for i in range(0, len(items), self.batch_num)
         ]
 
-    def _split_selected_chunks(self, rows, selected_keys):
+    def _split_selected_chunks(self, rows, selected_keys, *, splitter=None):
         selected_rows = {k: row for k, row in rows.items() if k in selected_keys}
-        chunks = self._split_chunks(selected_rows)
+        chunks = (splitter or self._split_chunks)(selected_rows)
         if self.context_lines:
             all_keys = list(rows)
             positions = {key: pos for pos, key in enumerate(all_keys)}

@@ -302,8 +302,11 @@ class GpuQwenTests(unittest.TestCase):
         output_path = self.root / "out.jsonl"
         manifest_path.write_text(json.dumps(manifest_entries, ensure_ascii=False), encoding="utf-8")
 
+        seen = []
+
         class _FakeModel:
             def transcribe(self, audio, language, context):
+                seen.append(len(audio))
                 return [
                     SimpleNamespace(text=f"txt:{Path(f).stem}", language="Japanese")
                     for f in audio
@@ -316,6 +319,8 @@ class GpuQwenTests(unittest.TestCase):
         decode_loaded(_FakeModel(), _FakeKakasi(), manifest_path, output_path, backend_id="qwen3_1.7b_gpu")
         rows = [json.loads(line) for line in output_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         by_index = {row["index"]: row for row in rows}
+        self.assertEqual([row["index"] for row in rows], [entry["index"] for entry in manifest_entries])
+        self.assertEqual(seen, [len(manifest_entries[i:i + 4]) for i in range(0, len(manifest_entries), 4)])
         self.assertEqual(len(by_index), len(manifest_entries))
         self.assertEqual(by_index[9]["text"], "txt:long")
         self.assertEqual(by_index[100]["text"], "txt:short_0")
